@@ -1,0 +1,15 @@
+  89855  pull (credit slot exists)
+  157962  settle, agreed, first job of fresh parties
+  89564  settle, agreed, steady state
+  115030  settle, escalated, first for the trusted provider
+  98010  settle, escalated, steady state
+  90594  settleBatch, 1 agreed job
+  412047  settleBatch, 10 agreed jobs
+  1847917  settleBatch, 50 agreed jobs
+  35896  batch marginal per agreed job
+  477817  settleBatch, 10 escalated jobs
+  468849  pullAndSettleBatch, 1 voucher + 10 agreed jobs
+  79134  withdraw (recipient holds no tokens yet)
+  62034  withdraw (recipient holds tokens)
+  92726  closeChannel
+  33936  lock
