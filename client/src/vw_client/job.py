@@ -117,7 +117,7 @@ def run_job(
     if agreed:
         answer_text = sealed[pair[0]][0]
     else:
-        if job.state is not JobState.REVEALED:
+        if len(revealed) < 2:  # a mismatch escalates at once; only a missing reveal waits for the deadline
             backend.wait_until(reveal_deadline)
         backend.escalate(job_id)
         answer_text = _solve(providers_by_address[trusted_address], task_prompt)

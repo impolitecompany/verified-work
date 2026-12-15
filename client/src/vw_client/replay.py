@@ -21,7 +21,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .backend import MemoryBackend
+from .backend import LocalBackend, MemoryBackend
 from .canonical import answer_hash, canonical, keccak256, task_class_id
 from .clock import ManualClock
 from .job import run_job
@@ -185,8 +185,17 @@ def best_pairs(calls: Calls, pool: tuple[str, ...], types: dict[int, str]) -> di
 
 
 def run_replay(
-    path: Path = DEFAULT_CALLS, seed: int = 0, mode: str = "ranked", pool: tuple[str, ...] = POOLS[3]
+    path: Path = DEFAULT_CALLS,
+    seed: int = 0,
+    mode: str = "ranked",
+    pool: tuple[str, ...] = POOLS[3],
+    *,
+    backend: LocalBackend | None = None,
+    addresses: dict[str, Address] | None = None,
+    limit: int | None = None,
 ) -> ReplayRun:
+    """With no `backend`, a fresh MemoryBackend. Otherwise any LocalBackend (ChainBackend on Anvil), with
+    `addresses` naming its accounts for "caller" and for every model. `limit` keeps the first N tasks."""
     if mode not in ("ranked", "best-pair"):
         raise ValueError(f"unknown mode {mode!r}")
     calls = load_calls(path, (*pool, TRUSTED_MODEL))
@@ -201,13 +210,17 @@ def run_replay(
     labels = sorted(set(types.values())) if mode == "best-pair" else ["all"]
     classes = {label: task_class_id(f"replay:{label}") for label in labels}
 
-    caller, trusted = model_address("caller"), model_address(TRUSTED_MODEL)
-    backend = MemoryBackend(
-        model_address("treasury"), FEE_BPS, ManualClock(), chain_id=CHAIN_ID,
-        evaluator_address=model_address("evaluator"),
-    )  # fmt: skip
+    task_ids = task_ids[:limit] if limit is not None else task_ids
+    book = addresses or {name: model_address(name) for name in ("caller", *pool, TRUSTED_MODEL)}
+    caller, trusted = book["caller"], book[TRUSTED_MODEL]
+    if backend is None:
+        backend = MemoryBackend(
+            model_address("treasury"), FEE_BPS, ManualClock(), chain_id=CHAIN_ID,
+            evaluator_address=model_address("evaluator"),
+        )  # fmt: skip
     backend.mint(caller, BUDGET * len(task_ids))
-    names = {model_address(model): model for model in (*pool, TRUSTED_MODEL)}
+    names = {book[model]: model for model in (*pool, TRUSTED_MODEL)}
+    before = {address: backend.balance_of(address) for address in names}
     providers = {
         address: ScriptedProvider({f"task:{t}": a for t, a in calls.answers[model].items()})
         for address, model in names.items()
@@ -242,9 +255,10 @@ def run_replay(
             run.providers.append(
                 ProviderRow(model, record.address, task_class, label, record.jobs, record.passes, record.price)
             )
-    run.earned = {model: backend.balance_of(address) for address, model in names.items()}
+    run.earned = {model: backend.balance_of(address) - before[address] for address, model in names.items()}
     run.trusted_only_usd = sum(calls.usd[TRUSTED_MODEL].get(t, 0.0) for t in task_ids)
-    assert backend.escrow == 0 and backend.total_supply() == BUDGET * len(task_ids)
+    if isinstance(backend, MemoryBackend):
+        assert backend.escrow == 0
     return run
 
 

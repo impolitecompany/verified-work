@@ -1,11 +1,18 @@
 [project]
 name = "vw-client"
+license = "GPL-3.0-only"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "pycryptodome>=4.8.0",
+    "pycryptodome>=3.20",
+]
+
+[project.optional-dependencies]
+# Real chain backend (vw_client.chain). Install with: pip install "vw-client[chain]"
+chain = [
+    "web3>=7,<8",
 ]
 
 [build-system]
@@ -16,3 +23,18 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.2.0",
 ]
+chain = [
+    "web3>=7,<8",
+]
+
+[tool.uv]
+# `uv run pytest` installs web3 too, so the Anvil tests run whenever anvil is installed.
+default-groups = ["dev", "chain"]
+
+[tool.pytest.ini_options]
+markers = [
+    "chain: needs a local anvil node, web3 and the forge artifacts (skipped when one is missing)",
+]
+
+[tool.ruff]
+line-length = 120

@@ -1,5 +1,6 @@
 [project]
 name = "vw-auditor"
+license = "GPL-3.0-only"
 version = "0.0.1"
 description = "Off-chain auditor and batch-receipt tooling for the verified work market prototype"
 readme = "README.md"
