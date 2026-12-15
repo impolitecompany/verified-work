@@ -10,15 +10,7 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from vw_client import (
-    JobState,
-    MemoryBackend,
-    NotEnoughProviders,
-    PairHistory,
-    PairingPolicy,
-    ProviderAnswer,
-    run_job,
-)
+from vw_client import JobState, MemoryBackend, NotEnoughProviders, PairingPolicy, ProviderAnswer, run_job
 from vw_client.canonical import answer_hash, canonical, keccak256, task_class_id
 from vw_client.clock import ManualClock
 from vw_client.replay import model_address
@@ -26,6 +18,7 @@ from vw_client.replay import model_address
 from .config import Settings, nano_to_usd
 from .errors import ApiError
 from .providers import ModelAnswer, Providers, SpendCapExceeded, Task, UnknownPrompt
+from .selection_state import shared_state
 from .store import Store
 
 STATUS = {JobState.PASSED: "agreed", JobState.RESOLVED: "resolved", JobState.REFUNDED: "no_answer"}
@@ -172,8 +165,8 @@ class Pipeline:
             chain_id=0,  # no chain: the backend is the in-memory reference
             evaluator_address=model_address("vw-service:evaluator"),
         )
-        # Pairing by expected agreement keeps its pair records here; None selects the SPEC v0.1 rule.
-        self.history: PairHistory | None = PairHistory() if settings.pairing == "agreement" else None
+        # Selection statistics are not held here: they are rebuilt per job from the per-key rows in
+        # SQLite (selection_state.py), so they survive restarts and no single caller owns them.
         self.policy = PairingPolicy(settings.pair_explore_bps, settings.pair_min_jobs, settings.pair_prior_weight)
         # The operator's allowlist is the whole registry: callers cannot add task classes.
         self._classes = {name: task_class_id(f"vw-service:{name}") for name in settings.task_classes}
@@ -264,8 +257,12 @@ class Pipeline:
         max_price: int | None,
         key_id: int | None,
         evaluation_id: str | None = None,
+        train: bool = False,
     ) -> JobReport:
         """Runs the job, debits the key for what the job charged, stores the receipt.
+
+        Every job is selected for from the shared statistics, read-only. Only a keyed job run with
+        `train=True` (a plain `/v1/answers` call) is added to them afterwards, within the key's limits.
 
         Raises ApiError 402 before running if the key cannot cover the budget, and 429 or 503
         (nothing charged, no receipt) if the job got no answer because a spend cap stopped the calls.
@@ -281,10 +278,13 @@ class Pipeline:
             self.backend.mint(caller, budget)  # the backend's token stands in for escrow; SQLite holds real credit
             offered = {address: _Adapter(calls, model) for model, address in self._addresses.items()}
             trusted_address = self._addresses[providers.trusted_model]
+            class_id = self._classes[class_name]
+            history, reputation = shared_state(self.store, self.settings, class_name, class_id, self._addresses)
             try:
                 result = run_job(
-                    self.backend, caller, prompt, self._classes[class_name], budget, offered, trusted_address,
-                    self._rng, history=self.history, policy=self.policy,
+                    self.backend, caller, prompt, class_id, budget, offered, trusted_address, self._rng,
+                    history=history if self.settings.pairing == "agreement" else None, policy=self.policy,
+                    reputation=reputation, record=False,
                 )  # fmt: skip
             except NotEnoughProviders:
                 raise ApiError(500, "no_provider_pair", "no pair of low-cost providers fits the budget") from None
@@ -339,6 +339,17 @@ class Pipeline:
             self.store.save_receipt(
                 receipt_id, key_id, status, charged if key_id is not None else 0, report.receipt_body()
             )
+            if train and key_id is not None:
+                low_cost = (names[result.provider_a], names[result.provider_b])
+                judged = [
+                    (names[o.provider], o.matched_final)
+                    for o in self.backend.outcomes(result.job_id)
+                    if names[o.provider] in low_cost
+                ]
+                self.store.train_record(
+                    key_id, class_name, low_cost, result.state is JobState.PASSED, judged,
+                    self.settings.train_jobs_per_key_per_class_per_day,
+                )  # fmt: skip
             return report
 
     # ---- trial budget ------------------------------------------------------------------

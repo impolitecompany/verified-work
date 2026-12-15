@@ -352,7 +352,8 @@ def create_app(
         check_prompt(body.prompt)
         pipeline.task_class_for(body.task_class)
         calls = pipeline.begin(body.prompt, key.id)
-        report = pipeline.run(calls, task_class=body.task_class, max_price=body.max_price, key_id=key.id)
+        # The only route whose jobs add to the shared selection statistics.
+        report = pipeline.run(calls, task_class=body.task_class, max_price=body.max_price, key_id=key.id, train=True)
         log_job(request, report, key.id)
         return answer_body(report)
 

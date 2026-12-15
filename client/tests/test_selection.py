@@ -316,3 +316,37 @@ def test_selection_eval_on_recorded_data() -> None:
         online["agreement_rule"]["correct_share"]["mean"] >= reference["trusted_alone"]["correct_share"]["mean"] - 0.01
     )
     assert cost(online["agreement_rule"]["thirds"][2]) < cost(online["agreement_rule"]["thirds"][0])  # it learns
+
+
+def test_run_job_can_select_from_given_reputation_without_recording(world: World) -> None:
+    world.backend.set_price(C, CLASS, PRICE_A)
+    world.backend.mint(CALLER, 100 * BUDGET)
+    right = ScriptedProvider(default="42")
+    providers: dict[bytes, Provider] = {A: right, B: right, C: right, TRUSTED: right}
+    policy = PairingPolicy(explore_bps=0, min_jobs=3)
+    # The caller's own statistics say A and C are proven and good and B is proven and bad.
+    reputation = {A: (50, 50), B: (50, 0), C: (50, 50)}
+    history = PairHistory([PairRecord(CLASS, A, C, 20, 20)])
+    before = history.records()
+    for seed in range(15):
+        result = run_job(
+            world.backend, CALLER, "q", CLASS, BUDGET, providers, TRUSTED, random.Random(seed),
+            history=history, policy=policy, reputation=reputation, record=False,
+        )  # fmt: skip
+        assert {result.provider_a, result.provider_b} == {A, C}
+    assert history.records() == before  # read-only: fifteen jobs added nothing
+    assert world.stats(B) == (0, 0)  # the backend's own record was not what selection used
+    # A provider the mapping does not name counts as unproven, so the minimum-evidence step tries it.
+    result = run_job(
+        world.backend, CALLER, "q", CLASS, BUDGET, providers, TRUSTED, random.Random(0),
+        history=history, policy=policy, reputation={A: (50, 50), C: (50, 50)}, record=False,
+    )  # fmt: skip
+    assert B in {result.provider_a, result.provider_b}
+    # The v0.1 rule honours the mapping too: B, with a failing record, ranks last of three but stays eligible.
+    picked = Counter()
+    for seed in range(60):
+        r = run_job(
+            world.backend, CALLER, "q", CLASS, BUDGET, providers, TRUSTED, random.Random(seed), reputation=reputation
+        )
+        picked[frozenset({r.provider_a, r.provider_b})] += 1
+    assert len(picked) == 3

@@ -12,7 +12,7 @@ import json
 import secrets
 import sqlite3
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -66,6 +66,30 @@ CREATE TABLE IF NOT EXISTS windows (
     window_start INTEGER NOT NULL,
     count INTEGER NOT NULL,
     PRIMARY KEY (scope, subject, window_start)
+);
+CREATE TABLE IF NOT EXISTS train_pairs (
+    key_id INTEGER NOT NULL REFERENCES keys(id),
+    task_class TEXT NOT NULL,
+    first TEXT NOT NULL,
+    second TEXT NOT NULL,
+    jobs INTEGER NOT NULL,
+    agreed INTEGER NOT NULL,
+    PRIMARY KEY (key_id, task_class, first, second)
+);
+CREATE TABLE IF NOT EXISTS train_providers (
+    key_id INTEGER NOT NULL REFERENCES keys(id),
+    task_class TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    jobs INTEGER NOT NULL,
+    passes INTEGER NOT NULL,
+    PRIMARY KEY (key_id, task_class, provider)
+);
+CREATE TABLE IF NOT EXISTS train_days (
+    key_id INTEGER NOT NULL REFERENCES keys(id),
+    task_class TEXT NOT NULL,
+    day TEXT NOT NULL,
+    jobs INTEGER NOT NULL,
+    PRIMARY KEY (key_id, task_class, day)
 );
 CREATE TABLE IF NOT EXISTS spend (
     day TEXT NOT NULL,
@@ -128,6 +152,7 @@ class Store:
         con = sqlite3.connect(self.path, timeout=10.0, isolation_level=None)
         try:
             con.execute("PRAGMA foreign_keys = ON")
+            con.execute("PRAGMA synchronous = NORMAL")  # safe with WAL: a crash cannot corrupt, only lose the tail
             con.execute("BEGIN IMMEDIATE")
             yield con
             con.execute("COMMIT")
@@ -359,6 +384,73 @@ class Store:
                 (scope, subject, start, amount),
             )
         return True
+
+    # ---- selection training, one row per key ---------------------------------------------
+
+    def train_record(
+        self,
+        key_id: int,
+        task_class: str,
+        pair: tuple[str, str],
+        agreed: bool,
+        outcomes: Sequence[tuple[str, bool]],
+        daily_cap: int,
+    ) -> bool:
+        """Adds one job of `key_id` to the selection statistics, unless the key has reached `daily_cap`
+        jobs for this class today. `outcomes` are (provider, passed) for the providers that got an
+        outcome record. All or nothing; returns whether it counted."""
+        first, second = sorted(pair)
+        day = self.today()
+        with self._tx() as con:
+            row = con.execute(
+                "SELECT jobs FROM train_days WHERE key_id = ? AND task_class = ? AND day = ?", (key_id, task_class, day)
+            ).fetchone()
+            if (0 if row is None else int(row[0])) >= daily_cap:
+                return False
+            con.execute(
+                "INSERT INTO train_days (key_id, task_class, day, jobs) VALUES (?, ?, ?, 1)"
+                " ON CONFLICT (key_id, task_class, day) DO UPDATE SET jobs = jobs + 1",
+                (key_id, task_class, day),
+            )
+            con.execute(
+                "INSERT INTO train_pairs (key_id, task_class, first, second, jobs, agreed) VALUES (?, ?, ?, ?, 1, ?)"
+                " ON CONFLICT (key_id, task_class, first, second)"
+                " DO UPDATE SET jobs = jobs + 1, agreed = agreed + excluded.agreed",
+                (key_id, task_class, first, second, int(agreed)),
+            )
+            for provider, passed in outcomes:
+                con.execute(
+                    "INSERT INTO train_providers (key_id, task_class, provider, jobs, passes) VALUES (?, ?, ?, 1, ?)"
+                    " ON CONFLICT (key_id, task_class, provider)"
+                    " DO UPDATE SET jobs = jobs + 1, passes = passes + excluded.passes",
+                    (key_id, task_class, provider, int(passed)),
+                )
+        return True
+
+    def train_rows(self, task_class: str) -> tuple[list[tuple[str, str, int, int]], list[tuple[str, int, int]]]:
+        """Every key's rows for a class: (first, second, jobs, agreed) and (provider, jobs, passes)."""
+        with self._tx() as con:
+            pairs = con.execute(
+                "SELECT first, second, jobs, agreed FROM train_pairs WHERE task_class = ?"
+                " ORDER BY key_id, first, second",
+                (task_class,),
+            ).fetchall()
+            providers = con.execute(
+                "SELECT provider, jobs, passes FROM train_providers WHERE task_class = ? ORDER BY key_id, provider",
+                (task_class,),
+            ).fetchall()
+        return (
+            [(str(r[0]), str(r[1]), int(r[2]), int(r[3])) for r in pairs],
+            [(str(r[0]), int(r[1]), int(r[2])) for r in providers],
+        )
+
+    def train_dump(self) -> list[tuple[Any, ...]]:
+        """Every training row, for tests and inspection."""
+        with self._tx() as con:
+            out: list[tuple[Any, ...]] = []
+            for table in ("train_pairs", "train_providers", "train_days"):
+                out += [(table, *row) for row in con.execute(f"SELECT * FROM {table} ORDER BY 1, 2, 3, 4")]
+        return out
 
     # ---- model spend -------------------------------------------------------------------
 

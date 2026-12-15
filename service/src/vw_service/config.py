@@ -127,6 +127,10 @@ class Settings:
     pair_explore_bps: int = 500
     pair_min_jobs: int = 3
     pair_prior_weight: int = 8
+    # Limits on how far one API key can move the shared selection statistics (see selection_state.py).
+    train_jobs_per_key_per_class_per_day: int = 200
+    train_key_share_bps: int = 2500
+    train_share_min_keys: int = 4
     # Keyed evaluations on metered (live) providers pay for the two single-model baseline calls at
     # model cost plus this margin.
     baseline_margin_bps: int = 2000
@@ -157,7 +161,18 @@ class Settings:
                 raise ConfigError(f"task class {name!r} must match {TASK_CLASS_PATTERN}")
         if not 0 <= self.pair_explore_bps <= 10_000:
             raise ConfigError("pair_explore_bps must be within 0..10000")
-        for name in ("trial_runs_per_ip_per_day", "trial_daily_spend_cap_nano", "pair_min_jobs", "baseline_margin_bps"):
+        if self.pairing == "agreement" and self.pair_explore_bps == 0:
+            # Without exploration a wrong or poisoned estimate could never be corrected.
+            raise ConfigError("agreement pairing refuses to start with VW_PAIR_EXPLORE_BPS at 0")
+        if not 0 < self.train_key_share_bps <= 10_000 or self.train_share_min_keys < 2:
+            raise ConfigError("train_key_share_bps must be within 1..10000 and train_share_min_keys at least 2")
+        if self.train_key_share_bps * self.train_share_min_keys < 10_000:
+            raise ConfigError("train_key_share_bps times train_share_min_keys must reach 10000, or no key could count")
+        non_negative = (
+            "trial_runs_per_ip_per_day", "trial_daily_spend_cap_nano", "pair_min_jobs", "baseline_margin_bps",
+            "train_jobs_per_key_per_class_per_day",
+        )  # fmt: skip
+        for name in non_negative:
             if getattr(self, name) < 0:
                 raise ConfigError(f"{name} must not be negative")
         positive = (
@@ -193,6 +208,11 @@ class Settings:
             pair_min_jobs=_int(env, "VW_PAIR_MIN_JOBS", cls.pair_min_jobs),
             pair_prior_weight=_int(env, "VW_PAIR_PRIOR_WEIGHT", cls.pair_prior_weight),
             baseline_margin_bps=_int(env, "VW_BASELINE_MARGIN_BPS", cls.baseline_margin_bps),
+            train_jobs_per_key_per_class_per_day=_int(
+                env, "VW_TRAIN_JOBS_PER_KEY_PER_CLASS_PER_DAY", cls.train_jobs_per_key_per_class_per_day
+            ),
+            train_key_share_bps=_int(env, "VW_TRAIN_KEY_SHARE_BPS", cls.train_key_share_bps),
+            train_share_min_keys=_int(env, "VW_TRAIN_SHARE_MIN_KEYS", cls.train_share_min_keys),
             rate_per_key_per_minute=_int(env, "VW_RATE_PER_KEY_PER_MINUTE", cls.rate_per_key_per_minute),
             rate_per_ip_per_minute=_int(env, "VW_RATE_PER_IP_PER_MINUTE", cls.rate_per_ip_per_minute),
             cors_origins=_list(env.get("VW_CORS_ORIGINS", "")),

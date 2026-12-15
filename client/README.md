@@ -220,11 +220,14 @@ Reading it honestly:
 ## run_job
 
 `run_job(backend, caller, task_prompt, task_class, budget, providers_by_address, trusted_address, rng,
-*, commit_window=300, reveal_window=300, history=None, policy=None) -> JobResult`
+*, commit_window=300, reveal_window=300, history=None, policy=None, reputation=None, record=True)
+-> JobResult`
 
 Without `history` the pair comes from the SPEC section 5 rule, exactly as before. With a `PairHistory`
 it comes from `select_pair_by_agreement` under `policy` (default `PairingPolicy()`), and the settled
-job is added to the history.
+job is added to the history. `reputation` (provider -> `(jobs, passes)`) replaces the backend's own
+records for selection, and `record=False` leaves the history untouched: a caller that curates its own
+statistics, as the service does, selects from them read-only and decides separately what may add to them.
 
 1. Ranks the backend's provider records for the task class with `backend.fee_bps`, restricted to
    addresses the caller has a `Provider` for and excluding the trusted provider.

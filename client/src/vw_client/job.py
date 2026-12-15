@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .backend import Backend
 from .canonical import answer_hash, canonical, commitment, keccak256
@@ -78,6 +78,8 @@ def run_job(
     reveal_window: int = 300,
     history: PairHistory | None = None,
     policy: PairingPolicy | None = None,
+    reputation: Mapping[Address, tuple[int, int]] | None = None,
+    record: bool = True,
 ) -> JobResult:
     """Raises NotEnoughProviders (nothing opened) if no pair of ranked providers can be used.
 
@@ -87,12 +89,23 @@ def run_job(
     With a `PairHistory` it is chosen by `select_pair_by_agreement` under `policy`, and the settled
     job is added to the history. A provider that raises is a missing answer, as before; the
     exception and each call's reported cost are in `JobResult.calls`.
+
+    `reputation` maps a provider to the (jobs, passes) to select with, in place of the backend's
+    own record; a provider it does not name counts as (0, 0). Prices still come from the backend.
+    `record=False` leaves `history` untouched. Together they let a caller select from statistics it
+    curates itself (for example ones that exclude untrusted traffic) and decide separately whether a
+    job may add to them.
     """
     if trusted_address not in providers_by_address:
         raise JobError("trusted_address has no entry in providers_by_address")
     fee_bps = backend.fee_bps
     trusted_price = backend.price_of(trusted_address, task_class)
     records = [r for r in backend.provider_records(task_class) if r.address in providers_by_address]
+    if reputation is not None:
+        records = [
+            replace(r, jobs=reputation.get(r.address, (0, 0))[0], passes=reputation.get(r.address, (0, 0))[1])
+            for r in records
+        ]
     max_total_cost = budget - all_in(trusted_price, fee_bps)
     if history is None:
         first, second = select_pair(
@@ -158,7 +171,7 @@ def run_job(
         if answer_text is None:
             backend.wait_until(job.trusted_deadline)
     final = backend.settle(job_id)
-    if history is not None:
+    if history is not None and record:
         history.observe(task_class, pair[0], pair[1], final.state is JobState.PASSED)
 
     return JobResult(

@@ -452,7 +452,8 @@ def test_baseline_calls_are_free_on_recorded_style_providers(service: Service) -
 def test_pairing_learns_to_avoid_the_provider_that_disagrees(make_service: MakeService, tmp_path: Path) -> None:
     def build(pairing: str, name: str) -> Service:
         providers = FakeProviders(low_cost_models=("low-a", "low-b", "low-c"))
-        service = make_service(providers, pairing=pairing, pair_explore_bps=0, db_path=str(tmp_path / name))
+        explore = 1 if pairing == "agreement" else 0  # agreement pairing refuses to run without exploration
+        service = make_service(providers, pairing=pairing, pair_explore_bps=explore, db_path=str(tmp_path / name))
         for index in range(40):
             providers.script(f"q{index}", "right", "right", trusted="right")
             providers.answers.setdefault("low-c", {})[f"q{index}"] = f"wrong-{index}"

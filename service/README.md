@@ -11,26 +11,27 @@ no external review. Do not put it on the public internet as it is.
 Each request runs one job through `vw_client.run_job` on a `MemoryBackend` that the service holds, so
 the payment rules are exactly the ones in `../SPEC.md` section 2. The pair of low-cost models is
 chosen by expected agreement (`vw_client.selection`, described in `../client/README.md`), per task
-class, learning from the jobs the process has run.
+class, from statistics that billed `/v1/answers` jobs build up in the database.
 
 ## Measured on the recorded tasks (synthetic tasks, n = 180)
 
-All 180 recorded tasks through `POST /v1/evaluations` on a fresh process (cold start, tasks in id
-order, default pool of five low-cost models, one task class per task type), five runs with different
-random seeds:
+Default pool of five low-cost models, one task class per task type, tasks in id order, five runs with
+different random seeds. Only billed `/v1/answers` jobs train provider selection (see Security), so the
+result depends on how much such history the database holds:
 
 | | Correct | Model cost, 180 tasks (USD) | Per job (USD) | Passed by agreement |
 |---|---|---|---|---|
-| Pipeline, agreement pairing (default) | 177 of 180 in every run (98.3%) | 0.495 to 0.640, mean 0.553 | 0.0031 | 106 to 123, mean 117 |
-| Pipeline, SPEC v0.1 pairing (`VW_PAIRING=spec`) | 175 to 177 | 0.686 to 0.784, mean 0.726 | 0.0040 | 83 to 101, mean 92 |
-| Trusted model alone (`claude-sonnet-5-5`) | 175 of 180 (97.2%) | 0.969 | 0.0054 | n/a |
-| One low-cost model alone (`openai-gpt-oss-120b`) | 151 of 180 (83.9%) | 0.047 | 0.0003 | n/a |
+| 180 `/v1/answers` calls from one key, starting with an empty database | 176 to 177 | 0.482 to 0.626, mean 0.528 | 0.0029 | 115 to 127 |
+| `/v1/evaluations` on an empty database (nothing learned: pairs are random) | 176 to 177 | 0.750 to 0.891, mean 0.833 | 0.0046 | 47 to 64 |
+| `/v1/evaluations` after those 180 answers (same tasks, so selection was learned in-sample) | 176 to 177 | 0.429 to 0.593, mean 0.475 | 0.0026 | 124 to 136 |
+| Trusted model alone (`claude-sonnet-5-5`) | 175 (97.2%) | 0.969 | 0.0054 | n/a |
+| One low-cost model alone (`openai-gpt-oss-120b`) | 151 (83.9%) | 0.047 | 0.0003 | n/a |
 
-So on this data the default pipeline is as accurate as the trusted model at a bit over half its model
-cost. It is not as cheap as the best pair per task type chosen with hindsight (0.425 USD for the 180):
-the pipeline starts with no history and pays to learn which pair agrees, and what it learns is lost
-when the process restarts. `../client/README.md` has the held-out numbers and the learning curve.
-These are synthetic tasks; no real workload has been tested.
+So on this data the pipeline is as accurate as the trusted model, at a bit over half its model cost
+once it has history, and at about 85% of it with none. A new deployment therefore shows its worst
+numbers on the evaluation page until keyed traffic has trained it. It does not reach the best pair per
+task type chosen with hindsight (0.425 USD for the 180). `../client/README.md` has the held-out numbers
+and the learning curve. These are synthetic tasks; no real workload has been tested.
 
 ## Run locally
 
@@ -213,7 +214,10 @@ writes to the environment.
 | `VW_RECORDED_LOW_COST_MODELS` | the client replay's pool of five | recorded mode: comma-separated recorded model names forming the low-cost pool |
 | `VW_TASK_CLASSES` | `default,arith,string,trace` | the task classes callers may name; the first is the default. This is the whole registry |
 | `VW_PAIRING` | `agreement` | `agreement` (pairing by expected agreement) or `spec` (SPEC v0.1: random pair of the top three) |
-| `VW_PAIR_EXPLORE_BPS` | `500` | share of jobs given to a random pair, in basis points |
+| `VW_PAIR_EXPLORE_BPS` | `500` | share of jobs given to a random pair, in basis points. Agreement pairing refuses to start with 0 |
+| `VW_TRAIN_JOBS_PER_KEY_PER_CLASS_PER_DAY` | `200` | how many of one key's jobs per task class per UTC day count towards the selection statistics |
+| `VW_TRAIN_KEY_SHARE_BPS` | `2500` | the most one key may supply of the evidence for a pair or provider, once enough keys have contributed |
+| `VW_TRAIN_SHARE_MIN_KEYS` | `4` | how many contributing keys it takes for the share limit to apply |
 | `VW_PAIR_MIN_JOBS` | `3` | jobs a provider gets in a class before the rule starts exploiting |
 | `VW_PAIR_PRIOR_WEIGHT` | `8` | how many jobs of pair history the individual pass rates count for |
 | `VW_BASELINE_LOW_COST_MODEL` | first of the pool | the model used for "one low-cost model alone" in evaluations |
@@ -255,6 +259,36 @@ key's daily cap or the daily cap for everyone. Afterwards the cost from
 the reported token usage is booked; if usage is missing or the call failed after it was sent, the worst
 case is booked.
 
+## Security
+
+- Task classes are an operator allowlist; callers cannot create shared state by naming new ones.
+- Unkeyed use is bounded per address (one trial run per job or evaluation item) and by a shared daily
+  budget of real model cost. Addresses come from `X-Forwarded-For` only when `VW_BEHIND_PROXY` is set.
+- In live mode every call is checked against a per-prompt cap, the calling key's daily cap and the
+  daily cap for everyone before it is sent, and keyed evaluations pay for their extra baseline calls.
+- Provider selection reads shared statistics (pair agreement and provider pass counts per task class).
+  What may write to them is restricted, because whoever writes steers which providers everyone gets:
+  - `/v1/try`, unkeyed evaluations and keyed evaluations are selected for from the statistics but
+    never add to them. Evaluations are excluded even with a key because the caller supplies both the
+    prompts and the expected answers.
+  - Only billed `/v1/answers` jobs add to them, and each key's contribution is kept on its own rows in
+    SQLite. A key stops counting after `VW_TRAIN_JOBS_PER_KEY_PER_CLASS_PER_DAY` jobs in a class in a
+    day (it is still served and billed). When at least `VW_TRAIN_SHARE_MIN_KEYS` keys have contributed
+    evidence for a pair or a provider, each key's part is cut down until none supplies more than
+    `VW_TRAIN_KEY_SHARE_BPS` of what is counted.
+  - Exploration cannot be switched off in agreement mode, so a wrong estimate keeps being retested.
+- What remains:
+  - With fewer than four contributing keys only the daily count limit applies: a deployment with one
+    or two customers can still be steered by one of them, at up to 200 jobs per class per day and at
+    the price of those jobs. The limit is per day, not for all time, so a patient key accumulates.
+  - One person with several keys is several keys. Keys come from the operator, which is the only
+    defence here; there is no check that keys belong to different people.
+  - The on-chain version of this problem is not solved here: anyone can pay to open jobs that shape
+    the public reputation records. There it is bounded by the fee an attacker pays per job, and it is
+    analysed elsewhere.
+  - Pairing by agreement rewards two providers that always return the same answer. Here the
+    "providers" are model names in one process, so nothing can exploit it; nothing here would detect it.
+
 ## What is real and what is a placeholder
 
 Real:
@@ -281,12 +315,11 @@ Placeholder:
 
 - No checkout, no self-serve signup, no refunds, no invoices, no key rotation beyond `revoke-key`.
 - Recorded mode answers 180 fixed prompts and nothing else.
-- What the pairing rule has learned (provider records and pair history) lives in process memory, so
-  every restart is a cold start and pays the learning cost again. The rule's parameters were chosen on
-  the same 180 synthetic tasks they are measured on.
-- Pairing by agreement rewards two providers that always return the same answer. Here the "providers"
-  are model names in one process so nothing can exploit it, but nothing here would detect it either.
-- One process only. The backend, provider records and job ids live in memory and are lost on restart;
+- The pairing rule's parameters were chosen on the same 180 synthetic tasks they are measured on.
+  Selection statistics are read from SQLite and recomputed for every job, which is fine at this size
+  and would need caching at volume. Nothing ever expires old evidence.
+- One process only. The backend and job ids live in memory and are lost on restart (selection
+  statistics, credit and receipts are in SQLite and are not);
   the memory backend keeps every job for the life of the process. All jobs run one at a time behind a
   lock, so live mode would be slow under load. Credit is checked and debited under that lock; two
   processes on one database could overdraw the hold check (never the balance itself).
