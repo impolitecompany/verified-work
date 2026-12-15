@@ -1,0 +1,11 @@
+# The build context is the repository root. Only the two Python packages go in.
+*
+!client/pyproject.toml
+!client/README.md
+!client/src
+!service/pyproject.toml
+!service/uv.lock
+!service/README.md
+!service/src
+**/__pycache__
+**/*.pyc

@@ -166,7 +166,7 @@ class Pipeline:
             evaluator_address=model_address("vw-service:evaluator"),
         )
         # Selection statistics are not held here: they are rebuilt per job from the per-key rows in
-        # SQLite (selection_state.py), so they survive restarts and no single caller owns them.
+        # the database (selection_state.py), so they survive restarts and no single caller owns them.
         self.policy = PairingPolicy(settings.pair_explore_bps, settings.pair_min_jobs, settings.pair_prior_weight)
         # The operator's allowlist is the whole registry: callers cannot add task classes.
         self._classes = {name: task_class_id(f"vw-service:{name}") for name in settings.task_classes}
@@ -262,7 +262,8 @@ class Pipeline:
         """Runs the job, debits the key for what the job charged, stores the receipt.
 
         Every job is selected for from the shared statistics, read-only. Only a keyed job run with
-        `train=True` (a plain `/v1/answers` call) is added to them afterwards, within the key's limits.
+        `train=True` (a plain `/v1/answers` call) is added to them afterwards, within the key's limits,
+        and only if it was charged, ended agreed or resolved, and no call in it was stopped by a spend cap.
 
         Raises ApiError 402 before running if the key cannot cover the budget, and 429 or 503
         (nothing charged, no receipt) if the job got no answer because a spend cap stopped the calls.
@@ -339,7 +340,10 @@ class Pipeline:
             self.store.save_receipt(
                 receipt_id, key_id, status, charged if key_id is not None else 0, report.receipt_body()
             )
-            if train and key_id is not None:
+            # Only a job the caller paid for, that ended with an answer, and that no spend cap cut short
+            # says anything about the providers worth learning from.
+            capped = any(isinstance(call.error, SpendCapExceeded) for call in result.calls)
+            if train and key_id is not None and charged > 0 and status in ("agreed", "resolved") and not capped:
                 low_cost = (names[result.provider_a], names[result.provider_b])
                 judged = [
                     (names[o.provider], o.matched_final)
@@ -348,7 +352,9 @@ class Pipeline:
                 ]
                 self.store.train_record(
                     key_id, class_name, low_cost, result.state is JobState.PASSED, judged,
-                    self.settings.train_jobs_per_key_per_class_per_day,
+                    daily_cap=self.settings.train_jobs_per_key_per_class_per_day,
+                    window_cap=self.settings.train_jobs_per_key_per_class_per_window,
+                    window_days=self.settings.train_window_days,
                 )  # fmt: skip
             return report
 

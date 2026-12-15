@@ -23,7 +23,7 @@ result depends on how much such history the database holds:
 |---|---|---|---|---|
 | 180 `/v1/answers` calls from one key, starting with an empty database | 176 to 177 | 0.482 to 0.626, mean 0.528 | 0.0029 | 115 to 127 |
 | `/v1/evaluations` on an empty database (nothing learned: pairs are random) | 176 to 177 | 0.750 to 0.891, mean 0.833 | 0.0046 | 47 to 64 |
-| `/v1/evaluations` after those 180 answers (same tasks, so selection was learned in-sample) | 176 to 177 | 0.429 to 0.593, mean 0.475 | 0.0026 | 124 to 136 |
+| `/v1/evaluations` after those 180 answers (same tasks, so selection was learned in-sample) | 176 to 177 | 0.429 to 0.593, mean 0.489 | 0.0027 | 123 to 136 |
 | Trusted model alone (`claude-sonnet-5-5`) | 175 (97.2%) | 0.969 | 0.0054 | n/a |
 | One low-cost model alone (`openai-gpt-oss-120b`) | 151 (83.9%) | 0.047 | 0.0003 | n/a |
 
@@ -47,8 +47,44 @@ uv run pytest -q
 uvx ruff check . && uv run --with mypy mypy --strict src
 ```
 
-The database is `vw_service.sqlite3` in the working directory unless `VW_DB_PATH` (or `--db` for the
-admin CLI) says otherwise. Run a single process: the job backend lives in process memory.
+The database is `vw_service.sqlite3` in the working directory unless `VW_DB_PATH`, a database URL (see
+Deploy) or `--db` for the admin CLI says otherwise. Run a single process: the job backend lives in
+process memory.
+
+## Deploy
+
+`Dockerfile` builds the service on `python:3.12-slim` with uv, runs it as a non-root user, listens on
+`PORT` (8000 without it) and has a health check on `/healthz`. The build context is the repository
+root, because the service depends on `../client`:
+
+```
+docker build -f service/Dockerfile -t vw-service .
+docker run -p 8000:8000 -e DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/NAME vw-service
+docker exec CONTAINER python -m vw_service.admin create-key --label first    # same environment, same database
+```
+
+What a deployment has to provide:
+
+| Variable | Needed | Why |
+|---|---|---|
+| `PORT` | set by most platforms | the port to listen on |
+| `DATABASE_URL` (or `VW_DATABASE_URL`, which wins) | yes, wherever the filesystem does not survive a deploy | a `postgres://` or `postgresql://` URL. Without it the image writes SQLite to `/data/vw_service.sqlite3`, and keys, credit, receipts and selection statistics are lost with the container unless `/data` is a persistent volume |
+| `VW_BEHIND_PROXY=1` | yes, behind the platform's router | otherwise every caller shares the router's address, and with it one rate limit and one trial allowance. Set `VW_TRUSTED_PROXY_HOPS` to the number of proxies in front |
+| `VW_CORS_ORIGINS` | if a web page on another origin calls the API | comma-separated origins |
+| `AGENT_ECONOMY_DIR` | recorded mode only | the recorded model calls are not in this repository or in the image. Mount a checkout of github.com/koko1123/agent-economy at `/agent-economy` (where the image looks by default) or point this at one. Without it the service starts, `/healthz` says `"providers_ready": false`, and every answer request gets 503 `providers_unavailable` |
+| `VW_MODE=live` and the `VW_LIVE_*` variables | live mode only | see Configuration; the service refuses to start if a spend cap is missing |
+
+Storage is behind one small interface (`db.py`): SQLite by default, Postgres (psycopg 3) when the URL
+says so. Every statement is written once, in SQL both accept, so the SQLite tests exercise the SQL
+that Postgres runs. The tests in `tests/test_backends.py` run on both engines and skip the Postgres
+half unless `VW_TEST_POSTGRES_URL` names a local server. Tables are created at startup; there are no
+migrations. On Postgres the service keeps one connection, reopens it if the server drops it, and takes
+one advisory lock per write transaction, so check-then-write steps (rate windows, training caps) stay
+exact across connections. `/healthz` returns 503 while the database does not answer.
+
+Run one instance. Two instances on one Postgres database keep the money and the limits correct, but
+each has its own in-memory job backend, and an instance that starts marks the other's unfinished
+evaluations as failed.
 
 ## Units
 
@@ -69,8 +105,10 @@ an `X-Request-Id` header. `POST` bodies need a `Content-Length` and are limited 
 
 ```
 curl -s http://127.0.0.1:8000/healthz
-{"status":"ok","version":"0.1.0","mode":"recorded","providers_ready":true}
+{"status":"ok","version":"0.1.0","mode":"recorded","providers_ready":true,"database":"sqlite"}
 ```
+
+503 with `"status":"database_unreachable"` while the database does not answer.
 
 `providers_ready` is false when recorded mode cannot find its data; the answering endpoints then
 return 503 `providers_unavailable`.
@@ -209,7 +247,8 @@ writes to the environment.
 | Variable | Default | Meaning |
 |---|---|---|
 | `VW_MODE` | `recorded` | `recorded` or `live`. Live must be asked for explicitly |
-| `VW_DB_PATH` | `vw_service.sqlite3` | SQLite file |
+| `VW_DB_PATH` | `vw_service.sqlite3` | SQLite file, used when no database URL is given |
+| `VW_DATABASE_URL`, else `DATABASE_URL` | none | `postgres://`, `postgresql://` or `sqlite:///PATH`. Holds a password: it is never logged |
 | `AGENT_ECONOMY_DIR` | sibling `agent-economy` | read by `vw_client.replay`: where the recorded calls live |
 | `VW_RECORDED_LOW_COST_MODELS` | the client replay's pool of five | recorded mode: comma-separated recorded model names forming the low-cost pool |
 | `VW_TASK_CLASSES` | `default,arith,string,trace` | the task classes callers may name; the first is the default. This is the whole registry |
@@ -218,6 +257,9 @@ writes to the environment.
 | `VW_TRAIN_JOBS_PER_KEY_PER_CLASS_PER_DAY` | `200` | how many of one key's jobs per task class per UTC day count towards the selection statistics |
 | `VW_TRAIN_KEY_SHARE_BPS` | `2500` | the most one key may supply of the evidence for a pair or provider, once enough keys have contributed |
 | `VW_TRAIN_SHARE_MIN_KEYS` | `4` | how many contributing keys it takes for the share limit to apply |
+| `VW_TRAIN_FEW_KEYS_JOBS_PER_KEY` | `50` | below that many keys: the most jobs one key counts for, per pair and per provider, within the window |
+| `VW_TRAIN_WINDOW_DAYS` | `30` | rolling window in UTC days; older evidence does not count and is deleted |
+| `VW_TRAIN_JOBS_PER_KEY_PER_CLASS_PER_WINDOW` | `1000` | how many of one key's jobs per task class count within the window |
 | `VW_PAIR_MIN_JOBS` | `3` | jobs a provider gets in a class before the rule starts exploiting |
 | `VW_PAIR_PRIOR_WEIGHT` | `8` | how many jobs of pair history the individual pass rates count for |
 | `VW_BASELINE_LOW_COST_MODEL` | first of the pool | the model used for "one low-cost model alone" in evaluations |
@@ -271,16 +313,26 @@ case is booked.
   - `/v1/try`, unkeyed evaluations and keyed evaluations are selected for from the statistics but
     never add to them. Evaluations are excluded even with a key because the caller supplies both the
     prompts and the expected answers.
-  - Only billed `/v1/answers` jobs add to them, and each key's contribution is kept on its own rows in
-    SQLite. A key stops counting after `VW_TRAIN_JOBS_PER_KEY_PER_CLASS_PER_DAY` jobs in a class in a
-    day (it is still served and billed). When at least `VW_TRAIN_SHARE_MIN_KEYS` keys have contributed
-    evidence for a pair or a provider, each key's part is cut down until none supplies more than
-    `VW_TRAIN_KEY_SHARE_BPS` of what is counted.
+  - Only `/v1/answers` jobs that were charged and ended agreed or resolved add to them. A job that
+    got no answer, or in which a spend cap stopped a call, teaches nothing.
+  - Each key's contribution is kept on its own rows in the database, one per UTC day. A key stops
+    counting after `VW_TRAIN_JOBS_PER_KEY_PER_CLASS_PER_DAY` jobs in a class in a day and after
+    `VW_TRAIN_JOBS_PER_KEY_PER_CLASS_PER_WINDOW` within the window (it is still served and billed).
+  - Evidence older than `VW_TRAIN_WINDOW_DAYS` days does not count and is deleted, so a key cannot
+    build up influence by waiting, and a past mistake ages out.
+  - When at least `VW_TRAIN_SHARE_MIN_KEYS` keys have contributed evidence for a pair or a provider,
+    each key's part is cut down until none supplies more than `VW_TRAIN_KEY_SHARE_BPS` of what is
+    counted. With fewer keys, each key counts for at most `VW_TRAIN_FEW_KEYS_JOBS_PER_KEY` jobs per
+    pair and per provider.
+  - Revoking a key removes its evidence from the statistics at the next job. The rows are kept.
   - Exploration cannot be switched off in agreement mode, so a wrong estimate keeps being retested.
 - What remains:
-  - With fewer than four contributing keys only the daily count limit applies: a deployment with one
-    or two customers can still be steered by one of them, at up to 200 jobs per class per day and at
-    the price of those jobs. The limit is per day, not for all time, so a patient key accumulates.
+  - With fewer than four contributing keys a single key is still a large part of the evidence, just a
+    bounded one: 50 jobs per pair and per provider. With one customer, that customer is all of it.
+  - When a fourth key first contributes to a pair, the share rule takes over and every key is cut to
+    about the smallest contribution, so the counted evidence can drop sharply (three keys at 50 jobs
+    and a fourth at 1 count as 4 jobs). Selection then leans on the prior until the small keys catch
+    up. It costs money, not correctness, and any key holder can cause it.
   - One person with several keys is several keys. Keys come from the operator, which is the only
     defence here; there is no check that keys belong to different people.
   - The on-chain version of this problem is not solved here: anyone can pay to open jobs that shape
@@ -316,10 +368,10 @@ Placeholder:
 - No checkout, no self-serve signup, no refunds, no invoices, no key rotation beyond `revoke-key`.
 - Recorded mode answers 180 fixed prompts and nothing else.
 - The pairing rule's parameters were chosen on the same 180 synthetic tasks they are measured on.
-  Selection statistics are read from SQLite and recomputed for every job, which is fine at this size
-  and would need caching at volume. Nothing ever expires old evidence.
+  Selection statistics are read from the database and recomputed for every job, which is fine at this
+  size and would need caching at volume.
 - One process only. The backend and job ids live in memory and are lost on restart (selection
-  statistics, credit and receipts are in SQLite and are not);
+  statistics, credit and receipts are in the database and are not);
   the memory backend keeps every job for the life of the process. All jobs run one at a time behind a
   lock, so live mode would be slow under load. Credit is checked and debited under that lock; two
   processes on one database could overdraw the hold check (never the balance itself).
@@ -334,11 +386,12 @@ Placeholder:
   debit run under the one process lock.
 - No prompt encryption. Prompts are held in memory for the request and not stored or logged, but in
   live mode they go to the upstream provider in the clear.
-- Rate limiting is a fixed window in SQLite with one write per request. Addresses are stored as SHA-256
+- Rate limiting is a fixed window in the database with one write per request. Addresses are stored as SHA-256
   hashes, which is weak protection for IPv4.
 - Answers are compared exactly after canonicalisation: `6997.` and `6997` are different answers.
-- No audit sampling, no batched lane, no chain backend, no metrics endpoint, no deployment files, no
-  external review.
+- No audit sampling, no batched lane, no chain backend, no metrics endpoint, no schema migrations, no
+  connection pool, no external review. The image has been built and run locally only; it has not been
+  deployed anywhere.
 
 ## Licence
 

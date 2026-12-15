@@ -131,13 +131,16 @@ def create_app(
     """`providers` and `rng` are injection points for tests; by default both follow `settings`."""
     configure()
     settings = settings or Settings.from_env(os.environ)
-    store = Store(settings.db_path)
+    store = Store(settings.database)
     store.fail_interrupted_evaluations()
     reason = ""
     if providers is _DEFAULT:
         providers, reason = build_providers(settings, store)
     pipeline = Pipeline(settings, store, providers, reason, rng)
-    log(logger, "startup", mode=settings.mode, providers_ready=providers is not None, version=__version__)
+    log(
+        logger, "startup", mode=settings.mode, providers_ready=providers is not None, database=store.kind,
+        version=__version__,
+    )  # fmt: skip
 
     app = FastAPI(title="Verified work market API", version=__version__)
     app.state.settings = settings
@@ -300,8 +303,17 @@ def create_app(
     # ---- routes ------------------------------------------------------------------------
 
     @app.get("/healthz")
-    def healthz() -> dict[str, Any]:
-        return {"status": "ok", "version": __version__, "mode": settings.mode, "providers_ready": providers is not None}
+    def healthz() -> JSONResponse:
+        """200 only while the database answers, so a platform health check sees a lost database."""
+        reachable = store.ping()
+        body = {
+            "status": "ok" if reachable else "database_unreachable",
+            "version": __version__,
+            "mode": settings.mode,
+            "providers_ready": providers is not None,
+            "database": store.kind,
+        }
+        return JSONResponse(body, status_code=200 if reachable else 503)
 
     @app.get("/v1/info")
     def info(_: IpSubject) -> dict[str, Any]:

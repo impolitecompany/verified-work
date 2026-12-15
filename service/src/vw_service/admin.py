@@ -5,7 +5,8 @@
     python -m vw_service.admin list-keys
     python -m vw_service.admin revoke-key --key-id N
 
-The database is `--db PATH`, else VW_DB_PATH from the process environment, else the default.
+The database is `--db PATH_OR_URL`, else VW_DATABASE_URL, DATABASE_URL or VW_DB_PATH from the process
+environment, else the default SQLite file.
 """
 
 from __future__ import annotations
@@ -14,14 +15,15 @@ import argparse
 import os
 import sys
 
-from .config import ConfigError, Settings, micro_to_usd_str, usd_to_micro
+from .config import ConfigError, Settings, database_url_from, micro_to_usd_str, usd_to_micro
+from .db import DatabaseError
 from .payments import ManualPayments
 from .store import Store
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="vw_service.admin", description=__doc__.splitlines()[0])
-    parser.add_argument("--db", default=None, help="SQLite path (default: VW_DB_PATH or vw_service.sqlite3)")
+    parser.add_argument("--db", default=None, help="SQLite path or database URL (default: from the environment)")
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("create-key", help="create an API key; the key is printed once")
     create.add_argument("--label", required=True)
@@ -34,7 +36,12 @@ def main(argv: list[str]) -> int:
     revoke.add_argument("--key-id", type=int, required=True)
     args = parser.parse_args(argv)
 
-    store = Store(args.db or os.environ.get("VW_DB_PATH") or Settings.db_path)
+    target = args.db or database_url_from(os.environ) or os.environ.get("VW_DB_PATH") or Settings.db_path
+    try:
+        store = Store(target)
+    except DatabaseError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     if args.command == "create-key":
         key_id, raw_key = store.create_key(args.label)
         print(f"key_id: {key_id}")

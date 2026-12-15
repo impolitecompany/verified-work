@@ -17,6 +17,8 @@ from decimal import ROUND_CEILING, Decimal, InvalidOperation
 
 from vw_client.model import MAX_FEE_BPS, all_in
 
+from .db import POSTGRES_SCHEMES, SQLITE_SCHEME
+
 MICRO = 1_000_000
 NANO = 1_000_000_000
 MODES = ("recorded", "live")
@@ -110,6 +112,8 @@ class LiveSettings:
 class Settings:
     mode: str = "recorded"
     db_path: str = "vw_service.sqlite3"
+    # postgres://..., postgresql://... or sqlite:///PATH. Empty: SQLite at db_path. May hold a password.
+    database_url: str = field(default="", repr=False)
     pricing: Pricing = field(default_factory=Pricing)
     # Trial (no key) limits.
     trial_runs_per_ip_per_day: int = 5
@@ -131,6 +135,9 @@ class Settings:
     train_jobs_per_key_per_class_per_day: int = 200
     train_key_share_bps: int = 2500
     train_share_min_keys: int = 4
+    train_window_days: int = 30  # evidence older than this no longer counts
+    train_jobs_per_key_per_class_per_window: int = 1000
+    train_few_keys_jobs_per_key: int = 50  # per pair or provider, while fewer than train_share_min_keys keys count
     # Keyed evaluations on metered (live) providers pay for the two single-model baseline calls at
     # model cost plus this margin.
     baseline_margin_bps: int = 2000
@@ -168,9 +175,12 @@ class Settings:
             raise ConfigError("train_key_share_bps must be within 1..10000 and train_share_min_keys at least 2")
         if self.train_key_share_bps * self.train_share_min_keys < 10_000:
             raise ConfigError("train_key_share_bps times train_share_min_keys must reach 10000, or no key could count")
+        if self.database_url and not self.database_url.startswith((*POSTGRES_SCHEMES, SQLITE_SCHEME)):
+            raise ConfigError("the database URL must start with postgres://, postgresql:// or sqlite:///")
         non_negative = (
             "trial_runs_per_ip_per_day", "trial_daily_spend_cap_nano", "pair_min_jobs", "baseline_margin_bps",
-            "train_jobs_per_key_per_class_per_day",
+            "train_jobs_per_key_per_class_per_day", "train_jobs_per_key_per_class_per_window",
+            "train_few_keys_jobs_per_key",
         )  # fmt: skip
         for name in non_negative:
             if getattr(self, name) < 0:
@@ -178,10 +188,16 @@ class Settings:
         positive = (
             "max_prompt_chars", "max_expected_chars", "max_body_bytes", "eval_max_items", "trial_eval_max_items",
             "rate_per_key_per_minute", "rate_per_ip_per_minute", "trusted_proxy_hops", "pair_prior_weight",
+            "train_window_days",
         )  # fmt: skip
         for name in positive:
             if getattr(self, name) <= 0:
                 raise ConfigError(f"{name} must be positive")
+
+    @property
+    def database(self) -> str:
+        """What `Store` opens: the database URL if one was given, else the SQLite path."""
+        return self.database_url or self.db_path
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Settings:
@@ -195,6 +211,7 @@ class Settings:
         return cls(
             mode=mode,
             db_path=env.get("VW_DB_PATH", cls.db_path),
+            database_url=database_url_from(env),
             pricing=pricing,
             trial_runs_per_ip_per_day=_int(env, "VW_TRIAL_RUNS_PER_IP_PER_DAY", cls.trial_runs_per_ip_per_day),
             trial_daily_spend_cap_nano=usd_to_nano(env.get("VW_TRIAL_DAILY_SPEND_CAP_USD", "1.00")),
@@ -213,6 +230,11 @@ class Settings:
             ),
             train_key_share_bps=_int(env, "VW_TRAIN_KEY_SHARE_BPS", cls.train_key_share_bps),
             train_share_min_keys=_int(env, "VW_TRAIN_SHARE_MIN_KEYS", cls.train_share_min_keys),
+            train_window_days=_int(env, "VW_TRAIN_WINDOW_DAYS", cls.train_window_days),
+            train_jobs_per_key_per_class_per_window=_int(
+                env, "VW_TRAIN_JOBS_PER_KEY_PER_CLASS_PER_WINDOW", cls.train_jobs_per_key_per_class_per_window
+            ),
+            train_few_keys_jobs_per_key=_int(env, "VW_TRAIN_FEW_KEYS_JOBS_PER_KEY", cls.train_few_keys_jobs_per_key),
             rate_per_key_per_minute=_int(env, "VW_RATE_PER_KEY_PER_MINUTE", cls.rate_per_key_per_minute),
             rate_per_ip_per_minute=_int(env, "VW_RATE_PER_IP_PER_MINUTE", cls.rate_per_ip_per_minute),
             cors_origins=_list(env.get("VW_CORS_ORIGINS", "")),
@@ -264,6 +286,11 @@ def _live_from_env(env: Mapping[str, str]) -> LiveSettings:
         trusted_out_nano_per_mtok=usd_to_nano(env["VW_LIVE_TRUSTED_USD_PER_MTOK_OUT"]),
         max_tokens=_int(env, "VW_LIVE_MAX_TOKENS", LiveSettings.max_tokens),
     )
+
+
+def database_url_from(env: Mapping[str, str]) -> str:
+    """VW_DATABASE_URL, else the DATABASE_URL that managed platforms inject, else "" (SQLite at VW_DB_PATH)."""
+    return env.get("VW_DATABASE_URL", "").strip() or env.get("DATABASE_URL", "").strip()
 
 
 def _int(env: Mapping[str, str], name: str, default: int) -> int:
