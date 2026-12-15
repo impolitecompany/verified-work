@@ -1,0 +1,231 @@
+"""The caller side of the market: what to sign, and how to check what was settled.
+
+This SDK opens nothing on-chain and sends no transaction. It produces the EIP-712 documents a
+wallet signs (a JobAuthorization per job, a channel voucher to fund them), signs them when given a
+key, and verifies that the settlement recorded for a job is the one the caller authorized.
+
+    account = CallerAccount(Signer(key), Domain(chain_id, settlement_address))
+    proposal = market.propose(prompt, task_class, budget)          # the relayer picks the pair
+    for auth in proposal.authorizations:
+        account.check(auth, prompt=prompt, budget=budget, ...)      # never sign what was not asked for
+    receipt = market.answer(proposal, [account.sign(auth) for auth in proposal.authorizations])
+    verify_settlement(auth, event)                                  # against the JobSettled event
+
+Funding is a TIP-1034 channel whose payee is the settlement contract; opening it and calling `lock`
+are transactions the caller sends with its own wallet. `voucher_typed_data` is what the caller signs
+to let the relayer pull from that channel.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from .canonical import answer_hash, keccak256, task_class_id
+from .model import Address
+from .settlement import (
+    FLAG_MATCHED_A,
+    FLAG_MATCHED_B,
+    ZERO32,
+    Domain,
+    JobAuthorization,
+    JobSettled,
+    Outcome,
+    Signer,
+    authorization_typed_data,
+    from_hex,
+    to_hex,
+    word,
+)
+from .settlement_backend import RESERVE_ADDRESS, ChannelDescriptor, voucher_digest
+
+JOB_SETTLED_TOPIC = keccak256(
+    b"JobSettled(bytes32,address,address,address,address,address,bytes32,bytes32,bytes32,uint256)"
+)
+_AMOUNT_MASK = (1 << 60) - 1
+
+
+def pack_result(event: JobSettled) -> int:
+    """The `result` word of a `JobSettled` event, as the contract packs it."""
+    return (
+        int(event.outcome) | event.flags << 8 | event.paid_a << 16 | event.paid_b << 76
+        | event.paid_trusted << 136 | event.fee << 196
+    )  # fmt: skip
+
+
+def unpack_result(result: int) -> tuple[Outcome, int, int, int, int, int]:
+    """outcome, flags, paidA, paidB, paidTrusted, fee: the contract's `decodeResult`."""
+    return (
+        Outcome(result & 0xFF), result >> 8 & 0xFF, result >> 16 & _AMOUNT_MASK, result >> 76 & _AMOUNT_MASK,
+        result >> 136 & _AMOUNT_MASK, result >> 196,
+    )  # fmt: skip
+
+
+class CallerError(Exception):
+    """An authorization or a settlement is not what the caller asked for."""
+
+
+def voucher_typed_data(descriptor: ChannelDescriptor, cumulative_amount: int, chain_id: int) -> dict[str, Any]:
+    """The EIP-712 document for a cumulative channel voucher (TIP-1034)."""
+    return {
+        "types": {
+            "EIP712Domain": [
+                {"type": "string", "name": "name"},
+                {"type": "string", "name": "version"},
+                {"type": "uint256", "name": "chainId"},
+                {"type": "address", "name": "verifyingContract"},
+            ],
+            "Voucher": [{"type": "bytes32", "name": "channelId"}, {"type": "uint96", "name": "cumulativeAmount"}],
+        },
+        "primaryType": "Voucher",
+        "domain": {
+            "name": "TIP20 Channel Reserve",
+            "version": "1",
+            "chainId": chain_id,
+            "verifyingContract": to_hex(RESERVE_ADDRESS),
+        },
+        "message": {"channelId": to_hex(descriptor.channel_id(chain_id)), "cumulativeAmount": cumulative_amount},
+    }
+
+
+@dataclass(frozen=True)
+class CallerAccount:
+    signer: Signer
+    domain: Domain
+
+    @property
+    def address(self) -> Address:
+        return self.signer.address
+
+    def typed_data(self, auth: JobAuthorization) -> dict[str, Any]:
+        return authorization_typed_data(self.domain, auth)
+
+    def sign(self, auth: JobAuthorization) -> bytes:
+        if auth.caller != self.address:
+            raise CallerError("the authorization names another caller")
+        return self.signer.sign_digest(self.domain.digest(auth.job_key()))
+
+    def sign_voucher(self, descriptor: ChannelDescriptor, cumulative_amount: int) -> bytes:
+        if descriptor.signer != self.address:
+            raise CallerError("the channel's vouchers are signed by another key")
+        if descriptor.payee != self.domain.verifying_contract:
+            raise CallerError("the channel does not pay the settlement contract")
+        return self.signer.sign_digest(voucher_digest(descriptor.channel_id(self.domain.chain_id), cumulative_amount, self.domain.chain_id))
+
+    def check(
+        self,
+        auth: JobAuthorization,
+        *,
+        prompt: str,
+        task_class: str,
+        token: Address,
+        budget: int,
+        max_fee_bps: int,
+        latest_expiry: int,
+        used_nonces: Sequence[int] = (),
+    ) -> None:
+        """Raises unless `auth` is a job this caller asked for, within what it allowed. A relayer
+        proposes authorizations; this is what stands between a proposal and a signature."""
+        problems = []
+        if auth.caller != self.address:
+            problems.append("names another caller")
+        if auth.token != token:
+            problems.append("spends another token")
+        if auth.spec_hash != keccak256(prompt.encode("utf-8")):
+            problems.append("is for another prompt")
+        if auth.task_class != task_class_id(task_class):
+            problems.append("is for another task class")
+        if auth.budget > budget:
+            problems.append("has a larger budget")
+        if auth.max_fee_bps > max_fee_bps:
+            problems.append("allows a larger fee")
+        if auth.expiry > latest_expiry or auth.reveal_deadline >= auth.expiry:
+            problems.append("stays valid too long")
+        if auth.nonce in used_nonces:
+            problems.append("reuses a nonce")
+        if len({auth.caller, auth.provider_a, auth.provider_b, auth.trusted_provider}) != 4:
+            problems.append("does not name four distinct parties")
+        if problems:
+            raise CallerError("the proposed authorization " + ", ".join(problems))
+
+
+def verify_settlement(auth: JobAuthorization, event: JobSettled, *, answer: str | None = None) -> None:
+    """Raises unless `event` is the settlement of `auth` and is within what `auth` allowed.
+
+    With `answer`, also checks that the text the caller was given is the answer that was settled.
+    The event must come from the settlement contract itself (see `find_settlement`); this function
+    checks its content, not where it came from.
+    """
+    if event.job_key != auth.job_key():
+        raise CallerError("the event is for another job")
+    expected = (auth.caller, auth.token, auth.provider_a, auth.provider_b, auth.trusted_provider, auth.task_class, auth.spec_hash)
+    found = (event.caller, event.token, event.provider_a, event.provider_b, event.trusted_provider, event.task_class, event.spec_hash)
+    if expected != found:
+        raise CallerError("the event does not match the authorization")
+    if event.charged > auth.budget:
+        raise CallerError("the job was charged more than its budget")
+    if event.outcome is Outcome.UNRESOLVED and (event.charged or event.final_hash != ZERO32):
+        raise CallerError("an unresolved job must cost nothing")
+    if event.outcome is Outcome.AGREED and event.flags & (FLAG_MATCHED_A | FLAG_MATCHED_B) != (FLAG_MATCHED_A | FLAG_MATCHED_B):
+        raise CallerError("an agreed job must have two matching answers")
+    if answer is not None and answer_hash(answer) != event.final_hash:
+        raise CallerError("the answer given is not the answer that was settled")
+
+
+def decode_job_settled(log: Mapping[str, Any]) -> JobSettled:
+    """A `JobSettled` event from a JSON-RPC log object."""
+    topics = [from_hex(topic, 32) for topic in log["topics"]]
+    if len(topics) != 3 or topics[0] != JOB_SETTLED_TOPIC:
+        raise CallerError("not a JobSettled log")
+    data = from_hex(log["data"])
+    if len(data) != 8 * 32:
+        raise CallerError("unexpected JobSettled data length")
+    words = [data[i : i + 32] for i in range(0, len(data), 32)]
+
+    try:
+        outcome, flags, paid_a, paid_b, paid_trusted, fee = unpack_result(int.from_bytes(words[7], "big"))
+    except ValueError:
+        raise CallerError("unknown outcome in a JobSettled log") from None
+    return JobSettled(
+        job_key=topics[1], caller=topics[2][12:], token=words[0][12:], provider_a=words[1][12:],
+        provider_b=words[2][12:], trusted_provider=words[3][12:], task_class=words[4], spec_hash=words[5],
+        final_hash=words[6], outcome=outcome, flags=flags, paid_a=paid_a, paid_b=paid_b,
+        paid_trusted=paid_trusted, fee=fee,
+    )  # fmt: skip
+
+
+def encode_job_settled(event: JobSettled, address: Address) -> dict[str, Any]:
+    """The log object `decode_job_settled` reads; for tests and for backends that keep events."""
+    values = (
+        event.token, event.provider_a, event.provider_b, event.trusted_provider, event.task_class, event.spec_hash,
+        event.final_hash, pack_result(event),
+    )  # fmt: skip
+    return {
+        "address": to_hex(address),
+        "topics": [to_hex(JOB_SETTLED_TOPIC), to_hex(event.job_key), to_hex(word(event.caller))],
+        "data": to_hex(b"".join(word(value) for value in values)),
+    }
+
+
+def find_settlement(rpc: Any, settlement: Address, auth: JobAuthorization, from_block: int | str = 0) -> JobSettled | None:
+    """Reads the chain (one `eth_getLogs`) for the job's `JobSettled` event, emitted by `settlement`
+    and nobody else, and verifies it against the authorization. None while the job is not settled."""
+    logs = rpc(
+        "eth_getLogs",
+        [
+            {
+                "address": to_hex(settlement),
+                "topics": [to_hex(JOB_SETTLED_TOPIC), to_hex(auth.job_key())],
+                "fromBlock": hex(from_block) if isinstance(from_block, int) else from_block,
+                "toBlock": "latest",
+            }
+        ],
+    )
+    for log in logs:
+        if from_hex(log["address"], 20) != settlement:
+            continue
+        event = decode_job_settled(log)
+        verify_settlement(auth, event)
+        return event
+    return None

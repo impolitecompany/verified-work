@@ -9,9 +9,10 @@ dependencies = [
     "fastapi>=0.115",
     "httpx>=0.27",
     "psycopg[binary]>=3.2",
+    "pycryptodome>=3.20",
     "pydantic>=2.7",
     "uvicorn>=0.30",
-    "vw-client",
+    "vw-client[market,mpp]",
 ]
 
 [build-system]

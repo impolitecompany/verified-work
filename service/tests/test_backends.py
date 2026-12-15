@@ -383,3 +383,24 @@ def test_healthz_reports_a_lost_database(make_service: MakeService, monkeypatch:
     monkeypatch.setattr(service.store, "ping", lambda: False)
     lost = service.client.get("/healthz")
     assert lost.status_code == 503 and lost.json()["status"] == "database_unreachable"
+
+
+def test_market_columns_are_migrated_on_postgres_too(postgres_url: str) -> None:
+    """A failed probe must not spoil the transaction that then adds the column."""
+    import psycopg
+    from test_market_store import ADDRESS, OLD_SCHEMA
+
+    from vw_service.market_store import MIGRATIONS, MarketStore
+    from vw_service.token_vault import TokenCipher
+
+    with psycopg.connect(postgres_url, autocommit=True) as con:
+        for statement in OLD_SCHEMA.split(";"):
+            if statement.strip():
+                con.execute(statement)
+    database = open_database(postgres_url)
+    store = MarketStore(database, token_cipher=TokenCipher(bytes(32)))
+    assert store.migrated == [f"{table}.{column}" for table, column, _ in MIGRATIONS]
+    (row,) = store.providers()
+    assert row.address == ADDRESS and row.access_token == ""
+    assert [job.job_key for job in store.due()] == ["0x01"]
+    assert MarketStore(database).migrated == []

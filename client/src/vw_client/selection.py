@@ -13,7 +13,7 @@ Pure functions and exact arithmetic, like ranking.py.
 from __future__ import annotations
 
 import random
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations
@@ -94,6 +94,11 @@ def expected_charge(agreement: Fraction, cost_a: int, cost_b: int, trusted_cost:
     return agreement * (cost_a + cost_b) + (1 - agreement) * (trusted_cost + max(cost_a, cost_b))
 
 
+def different_families(families: Mapping[Address, str], a: Address, b: Address) -> bool:
+    family_a, family_b = families.get(a), families.get(b)
+    return family_a is None or family_b is None or family_a != family_b
+
+
 def select_pair_by_agreement(
     records: Sequence[ProviderRecord],
     history: PairHistory,
@@ -106,6 +111,7 @@ def select_pair_by_agreement(
     max_total_cost: int | None = None,
     exclude: Collection[Address] = (),
     policy: PairingPolicy = PairingPolicy(),
+    families: Mapping[Address, str] | None = None,
 ) -> tuple[ProviderRecord, ProviderRecord]:
     """The pair for one job. Raises NotEnoughProviders if no pair of eligible providers fits the cost cap.
 
@@ -119,13 +125,18 @@ def select_pair_by_agreement(
        uniformly at random.
     4. Exploitation: otherwise take the candidate pair with the lowest `expected_charge`.
     Ties in 2 and 4 are broken uniformly at random.
+
+    `families` names each provider's vendor family. When given, only pairs from two different
+    families are candidates: two models from one vendor tend to make the same mistake, and their
+    agreement is then not evidence. A provider it does not name is a family of its own.
     """
     pool = sorted(eligible(records, task_class, budget, fee_bps, exclude), key=lambda r: r.address)
     cost = {r.address: all_in(r.price, fee_bps) for r in pool}
     pairs = [
         pair
         for pair in combinations(pool, 2)
-        if max_total_cost is None or cost[pair[0].address] + cost[pair[1].address] <= max_total_cost
+        if (max_total_cost is None or cost[pair[0].address] + cost[pair[1].address] <= max_total_cost)
+        and (families is None or different_families(families, pair[0].address, pair[1].address))
     ]
     if not pairs:
         raise NotEnoughProviders(f"no usable pair among {len(pool)} eligible providers")

@@ -1,0 +1,671 @@
+{
+ "fetched": "2026-12-15",
+ "note": "Services of category 'ai' with a chat, messages or responses endpoint, trimmed to the fields used here. Refresh with: python -m vw_client.mpp_directory refresh",
+ "services": [
+  {
+   "endpoints": [
+    {
+     "method": "GET",
+     "path": "/v0/inboxes/:inbox_id/messages",
+     "payment": {}
+    },
+    {
+     "method": "GET",
+     "path": "/v0/inboxes/:inbox_id/messages/:message_id",
+     "payment": {}
+    },
+    {
+     "method": "GET",
+     "path": "/v0/inboxes/:inbox_id/messages/:message_id/attachments/:attachment_id",
+     "payment": {}
+    },
+    {
+     "method": "GET",
+     "path": "/v0/inboxes/:inbox_id/messages/:message_id/raw",
+     "payment": {}
+    },
+    {
+     "method": "PATCH",
+     "path": "/v0/inboxes/:inbox_id/messages/:message_id",
+     "payment": {}
+    },
+    {
+     "method": "POST",
+     "path": "/v0/inboxes/:inbox_id/messages/send",
+     "payment": {
+      "amount": "10000",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "intent": "charge",
+      "method": "tempo"
+     }
+    },
+    {
+     "method": "POST",
+     "path": "/v0/inboxes/:inbox_id/messages/:message_id/reply",
+     "payment": {
+      "amount": "10000",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "intent": "charge",
+      "method": "tempo"
+     }
+    },
+    {
+     "method": "POST",
+     "path": "/v0/inboxes/:inbox_id/messages/:message_id/reply-all",
+     "payment": {
+      "amount": "10000",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "intent": "charge",
+      "method": "tempo"
+     }
+    },
+    {
+     "method": "POST",
+     "path": "/v0/inboxes/:inbox_id/messages/:message_id/forward",
+     "payment": {
+      "amount": "10000",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "intent": "charge",
+      "method": "tempo"
+     }
+    }
+   ],
+   "id": "agentmail",
+   "integration": "first-party",
+   "methods": {
+    "tempo": {
+     "assets": [
+      "0x20c000000000000000000000b9537d11c60e8b50"
+     ],
+     "intents": [
+      "charge"
+     ]
+    }
+   },
+   "name": "AgentMail",
+   "realm": "mpp.api.agentmail.to",
+   "serviceUrl": "https://mpp.api.agentmail.to",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/x402/v1/chat/completions",
+     "payment": {
+      "amountHint": "$0.001 or more, by model and output limit",
+      "currency": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "charge",
+      "method": "evm"
+     }
+    },
+    {
+     "method": "POST",
+     "path": "/x402/v1/messages",
+     "payment": {
+      "amountHint": "$0.001 or more, by model and output limit",
+      "currency": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "charge",
+      "method": "evm"
+     }
+    },
+    {
+     "method": "POST",
+     "path": "/x402/v1/responses",
+     "payment": {
+      "amountHint": "$0.001 or more, by model and output limit",
+      "currency": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "charge",
+      "method": "evm"
+     }
+    }
+   ],
+   "id": "architect-inference",
+   "integration": "first-party",
+   "methods": {
+    "evm": {
+     "assets": [
+      "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+     ],
+     "intents": [
+      "charge"
+     ]
+    }
+   },
+   "name": "Architect Inference",
+   "realm": "router.inference.architect.co",
+   "serviceUrl": "https://router.inference.architect.co",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/mpp/v1/chat/completions",
+     "payment": {
+      "amountHint": "Model + token dependent, see inference.boundless.network/pricing",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "session",
+      "method": "tempo"
+     }
+    },
+    {
+     "method": "POST",
+     "path": "/mpp/v1/responses",
+     "payment": {
+      "amountHint": "Model + token dependent, see inference.boundless.network/pricing",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "session",
+      "method": "tempo"
+     }
+    }
+   ],
+   "id": "boundless",
+   "integration": "first-party",
+   "methods": {
+    "tempo": {
+     "assets": [
+      "0x20c000000000000000000000b9537d11c60e8b50"
+     ],
+     "intents": [
+      "session"
+     ]
+    }
+   },
+   "name": "Boundless",
+   "realm": "api.inference.boundless.network",
+   "serviceUrl": "https://api.inference.boundless.network",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/api/responses",
+     "payment": {
+      "amountHint": "$0.01 \u2013 $0.25 depending on research effort",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "charge",
+      "method": "tempo"
+     }
+    }
+   ],
+   "id": "parallel",
+   "integration": "first-party",
+   "methods": {
+    "tempo": {
+     "assets": [
+      "0x20c000000000000000000000b9537d11c60e8b50"
+     ],
+     "intents": [
+      "charge"
+     ]
+    }
+   },
+   "name": "Parallel",
+   "realm": "parallelmpp.dev",
+   "serviceUrl": "https://parallelmpp.dev",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/deepseek/chat",
+     "payment": {
+      "amountHint": "Model + token dependent (~$0.004\u2013$0.025)",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "charge",
+      "method": "tempo"
+     }
+    }
+   ],
+   "id": "deepseek",
+   "integration": "third-party",
+   "methods": {
+    "tempo": {
+     "assets": [
+      "0x20c000000000000000000000b9537d11c60e8b50"
+     ],
+     "intents": [
+      "charge"
+     ]
+    }
+   },
+   "name": "DeepSeek",
+   "realm": "deepseek.mpp.paywithlocus.com",
+   "serviceUrl": "https://deepseek.mpp.paywithlocus.com",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/grok/chat",
+     "payment": {
+      "amountHint": "Model-dependent (~$0.001\u2013$0.02)",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "charge",
+      "method": "tempo"
+     }
+    }
+   ],
+   "id": "grok",
+   "integration": "third-party",
+   "methods": {
+    "tempo": {
+     "assets": [
+      "0x20c000000000000000000000b9537d11c60e8b50"
+     ],
+     "intents": [
+      "charge"
+     ]
+    }
+   },
+   "name": "Grok",
+   "realm": "grok.mpp.paywithlocus.com",
+   "serviceUrl": "https://grok.mpp.paywithlocus.com",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/groq/chat",
+     "payment": {
+      "amountHint": "$0.005 \u2013 $0.10 (varies by model and tokens)",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "charge",
+      "method": "tempo"
+     }
+    }
+   ],
+   "id": "groq",
+   "integration": "third-party",
+   "methods": {
+    "tempo": {
+     "assets": [
+      "0x20c000000000000000000000b9537d11c60e8b50"
+     ],
+     "intents": [
+      "charge"
+     ]
+    }
+   },
+   "name": "Groq",
+   "realm": "groq.mpp.paywithlocus.com",
+   "serviceUrl": "https://groq.mpp.paywithlocus.com",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/mistral/chat",
+     "payment": {
+      "amountHint": "$0.005 \u2013 $0.10 (varies by model and tokens)",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "charge",
+      "method": "tempo"
+     }
+    }
+   ],
+   "id": "mistral",
+   "integration": "third-party",
+   "methods": {
+    "tempo": {
+     "assets": [
+      "0x20c000000000000000000000b9537d11c60e8b50"
+     ],
+     "intents": [
+      "charge"
+     ]
+    }
+   },
+   "name": "Mistral AI",
+   "realm": "mistral.mpp.paywithlocus.com",
+   "serviceUrl": "https://mistral.mpp.paywithlocus.com",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/perplexity/chat",
+     "payment": {
+      "amountHint": "Model-dependent (~$0.005\u2013$0.02)",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "charge",
+      "method": "tempo"
+     }
+    }
+   ],
+   "id": "perplexity",
+   "integration": "third-party",
+   "methods": {
+    "tempo": {
+     "assets": [
+      "0x20c000000000000000000000b9537d11c60e8b50"
+     ],
+     "intents": [
+      "charge"
+     ]
+    }
+   },
+   "name": "Perplexity",
+   "realm": "perplexity.mpp.paywithlocus.com",
+   "serviceUrl": "https://perplexity.mpp.paywithlocus.com",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/v1/chat/completions",
+     "payment": {
+      "amountHint": "$0.002 to $0.152 per call, quoted from the model, input and max_tokens",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "charge",
+      "method": "tempo"
+     }
+    },
+    {
+     "method": "POST",
+     "path": "/v1/chat/completions/_t/:tier",
+     "payment": {
+      "amountHint": "$0.002 to $0.152 per call, quoted from the model, input and max_tokens",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "charge",
+      "method": "tempo"
+     }
+    }
+   ],
+   "id": "telnyx-ai-audio",
+   "integration": "first-party",
+   "methods": {
+    "evm": {
+     "assets": [
+      "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+     ],
+     "intents": [
+      "charge"
+     ]
+    },
+    "tempo": {
+     "assets": [
+      "0x20c000000000000000000000b9537d11c60e8b50",
+      "0x20c0000000000000000000006a37DA5C996874BE"
+     ],
+     "intents": [
+      "charge"
+     ]
+    }
+   },
+   "name": "Telnyx AI and Audio",
+   "realm": "x402.telnyx.com",
+   "serviceUrl": "https://x402.telnyx.com",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/v1/chat/completions",
+     "payment": {
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "dynamic": true,
+      "intent": "charge",
+      "method": "tempo"
+     }
+    }
+   ],
+   "id": "orth-baseten",
+   "integration": "third-party",
+   "methods": {
+    "tempo": {
+     "assets": [
+      "0x20c000000000000000000000b9537d11c60e8b50"
+     ],
+     "intents": [
+      "charge"
+     ]
+    }
+   },
+   "name": "Baseten Model APIs",
+   "realm": "mpp.orthogonal.com",
+   "serviceUrl": "https://mpp.orthogonal.com/baseten",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/v0/inboxes/:inbox_id/messages/send",
+     "payment": {
+      "amount": "10000",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "intent": "charge",
+      "method": "tempo",
+      "unitType": "request"
+     }
+    },
+    {
+     "method": "POST",
+     "path": "/v0/inboxes/:inbox_id/messages/:message_id/reply-all",
+     "payment": {
+      "amount": "10000",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "intent": "charge",
+      "method": "tempo",
+      "unitType": "request"
+     }
+    },
+    {
+     "method": "POST",
+     "path": "/v0/inboxes/:inbox_id/messages/:message_id/reply",
+     "payment": {
+      "amount": "10000",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "intent": "charge",
+      "method": "tempo",
+      "unitType": "request"
+     }
+    },
+    {
+     "method": "POST",
+     "path": "/v0/inboxes/:inbox_id/messages/:message_id/forward",
+     "payment": {
+      "amount": "10000",
+      "currency": "0x20c000000000000000000000b9537d11c60e8b50",
+      "decimals": 6,
+      "intent": "charge",
+      "method": "tempo",
+      "unitType": "request"
+     }
+    }
+   ],
+   "id": "orth-agentmail",
+   "integration": "third-party",
+   "methods": {
+    "tempo": {
+     "assets": [
+      "0x20c000000000000000000000b9537d11c60e8b50"
+     ],
+     "intents": [
+      "charge"
+     ]
+    }
+   },
+   "name": "AgentMail via Orthogonal",
+   "realm": "mpp.orthogonal.com",
+   "serviceUrl": "https://mpp.orthogonal.com/agentmail",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/v1/messages",
+     "payment": {
+      "currency": "0x20c0000000000000000000006a37DA5C996874BE",
+      "decimals": 6,
+      "intent": "session",
+      "method": "tempo"
+     }
+    },
+    {
+     "method": "POST",
+     "path": "/v1/chat/completions",
+     "payment": {
+      "currency": "0x20c0000000000000000000006a37DA5C996874BE",
+      "decimals": 6,
+      "intent": "session",
+      "method": "tempo"
+     }
+    },
+    {
+     "method": "POST",
+     "path": "/v1/responses",
+     "payment": {
+      "currency": "0x20c0000000000000000000006a37DA5C996874BE",
+      "decimals": 6,
+      "intent": "session",
+      "method": "tempo"
+     }
+    }
+   ],
+   "id": "anthropic",
+   "integration": "third-party",
+   "methods": {
+    "tempo": {
+     "assets": [
+      "0x20c0000000000000000000006a37DA5C996874BE",
+      "0x20c000000000000000000000b9537d11c60e8b50",
+      "0x20c0000000000000000000000000000000000000"
+     ],
+     "intents": [
+      "session",
+      "charge"
+     ]
+    }
+   },
+   "name": "Anthropic",
+   "realm": "mpp.tempo.xyz",
+   "serviceUrl": "https://anthropic.mpp.tempo.xyz",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/v1/responses",
+     "payment": {
+      "currency": "0x20c0000000000000000000006a37DA5C996874BE",
+      "decimals": 6,
+      "intent": "session",
+      "method": "tempo"
+     }
+    },
+    {
+     "method": "POST",
+     "path": "/v1/chat/completions",
+     "payment": {
+      "currency": "0x20c0000000000000000000006a37DA5C996874BE",
+      "decimals": 6,
+      "intent": "session",
+      "method": "tempo"
+     }
+    }
+   ],
+   "id": "openai",
+   "integration": "third-party",
+   "methods": {
+    "tempo": {
+     "assets": [
+      "0x20c0000000000000000000006a37DA5C996874BE",
+      "0x20c000000000000000000000b9537d11c60e8b50",
+      "0x20c0000000000000000000000000000000000000"
+     ],
+     "intents": [
+      "session",
+      "charge"
+     ]
+    }
+   },
+   "name": "OpenAI",
+   "realm": "mpp.tempo.xyz",
+   "serviceUrl": "https://openai.mpp.tempo.xyz",
+   "status": "active"
+  },
+  {
+   "endpoints": [
+    {
+     "method": "POST",
+     "path": "/v1/chat/completions",
+     "payment": {
+      "currency": "0x20c0000000000000000000006a37DA5C996874BE",
+      "decimals": 6,
+      "intent": "session",
+      "method": "tempo"
+     }
+    }
+   ],
+   "id": "openrouter",
+   "integration": "third-party",
+   "methods": {
+    "tempo": {
+     "assets": [
+      "0x20c0000000000000000000006a37DA5C996874BE",
+      "0x20c000000000000000000000b9537d11c60e8b50",
+      "0x20c0000000000000000000000000000000000000"
+     ],
+     "intents": [
+      "session",
+      "charge"
+     ]
+    }
+   },
+   "name": "OpenRouter",
+   "realm": "mpp.tempo.xyz",
+   "serviceUrl": "https://openrouter.mpp.tempo.xyz",
+   "status": "active"
+  }
+ ],
+ "source": "https://mpp.dev/api/services",
+ "total_services_in_directory": 143,
+ "version": 1
+}

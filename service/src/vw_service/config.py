@@ -21,7 +21,9 @@ from .db import POSTGRES_SCHEMES, SQLITE_SCHEME
 
 MICRO = 1_000_000
 NANO = 1_000_000_000
-MODES = ("recorded", "live")
+MODES = ("recorded", "live", "market")
+MARKET_BACKENDS = ("chain", "memory")
+OUSD = "0x20c0000000000000000000006a37da5c996874be"  # Tempo mainnet and testnet, 6 decimals
 PAIRINGS = ("agreement", "spec")
 TASK_CLASS_PATTERN = r"^[a-z0-9][a-z0-9_.-]{0,31}$"
 
@@ -109,6 +111,46 @@ class LiveSettings:
 
 
 @dataclass(frozen=True)
+class MarketConfig:
+    """The provider market (`VW_MODE=market`). Holds no secret: the custodial caller key is named by
+    an environment variable and read once, when the app is built."""
+
+    settlement_address: str  # the WorkSettlement proxy, 0x + 40 hex
+    backend: str = "chain"  # "chain": simulate against an RPC node and hand unsigned batches to the operator
+    rpc_url: str = field(default="", repr=False)  # may carry an API key in its path
+    token: str = OUSD
+    custodial_key_env: str = "VW_MARKET_CUSTODIAL_KEY"  # the NAME of the variable; empty: no custodial path
+    token_key_env: str = "VW_MARKET_TOKEN_KEY"  # the NAME of the variable holding the key that encrypts provider tokens
+    watch_seconds: int = 30  # how often the service flushes and watches deadlines on its own; 0: never
+    post_margin: int = 300  # seconds before the end of a trusted window at which an unsettled answer is posted
+    auto_approve: bool = False
+    cross_family: bool = True
+    ladder: bool = True
+    allow_loopback_http: bool = False
+    flush_inline: bool = True
+    reveal_window: int = 120
+    max_fee_bps: int = 200
+    memory_fee_bps: int = 200  # backend "memory" only
+    operator_key_ids: tuple[int, ...] = ()  # API keys that are the operator's own (demo, measurement)
+    operator_callers: tuple[str, ...] = ()  # caller addresses that are the operator's own
+    stats_cache_seconds: int = 60
+
+    def __post_init__(self) -> None:
+        if self.backend not in MARKET_BACKENDS:
+            raise ConfigError(f"VW_MARKET_BACKEND must be one of {MARKET_BACKENDS}")
+        for name, value in (("VW_MARKET_SETTLEMENT_ADDRESS", self.settlement_address), ("VW_MARKET_TOKEN", self.token)):
+            if not re.fullmatch(r"0x[0-9a-fA-F]{40}", value):
+                raise ConfigError(f"{name} must be an address: 0x and 40 hex digits")
+        for caller in self.operator_callers:
+            if not re.fullmatch(r"0x[0-9a-fA-F]{40}", caller):
+                raise ConfigError("VW_MARKET_OPERATOR_CALLERS must be addresses")
+        if self.backend == "chain" and not self.rpc_url:
+            raise ConfigError("market mode with the chain backend needs VW_MARKET_RPC_URL")
+        if not 0 <= self.max_fee_bps <= MAX_FEE_BPS or self.reveal_window < 10 or self.stats_cache_seconds < 0:
+            raise ConfigError("market fee, reveal window or stats cache setting out of range")
+
+
+@dataclass(frozen=True)
 class Settings:
     mode: str = "recorded"
     db_path: str = "vw_service.sqlite3"
@@ -153,12 +195,15 @@ class Settings:
     # Recorded mode only: which recorded models form the low-cost pool. Empty: the client replay's pool of five.
     recorded_low_cost_models: tuple[str, ...] = ()
     live: LiveSettings | None = None
+    market: MarketConfig | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
             raise ConfigError(f"VW_MODE must be one of {MODES}, got {self.mode!r}")
         if self.mode == "live" and self.live is None:
             raise ConfigError("live mode needs the VW_LIVE_* settings, including both daily spend caps")
+        if self.mode == "market" and self.market is None:
+            raise ConfigError("market mode needs the VW_MARKET_* settings, at least VW_MARKET_SETTLEMENT_ADDRESS")
         if self.pairing not in PAIRINGS:
             raise ConfigError(f"VW_PAIRING must be one of {PAIRINGS}, got {self.pairing!r}")
         if not self.task_classes or len(set(self.task_classes)) != len(self.task_classes):
@@ -243,7 +288,39 @@ class Settings:
             baseline_low_cost_model=env.get("VW_BASELINE_LOW_COST_MODEL") or None,
             recorded_low_cost_models=_list(env.get("VW_RECORDED_LOW_COST_MODELS", "")),
             live=_live_from_env(env) if mode == "live" else None,
+            market=_market_from_env(env) if mode == "market" else None,
         )
+
+
+def _market_from_env(env: Mapping[str, str]) -> MarketConfig:
+    address = env.get("VW_MARKET_SETTLEMENT_ADDRESS", "").strip()
+    if not address:
+        raise ConfigError("market mode needs VW_MARKET_SETTLEMENT_ADDRESS")
+    try:
+        key_ids = tuple(int(part) for part in _list(env.get("VW_MARKET_OPERATOR_KEY_IDS", "")))
+    except ValueError:
+        raise ConfigError("VW_MARKET_OPERATOR_KEY_IDS must be a comma-separated list of key ids") from None
+    return MarketConfig(
+        settlement_address=address,
+        backend=env.get("VW_MARKET_BACKEND", "chain").strip().lower(),
+        rpc_url=env.get("VW_MARKET_RPC_URL", "").strip(),
+        token=env.get("VW_MARKET_TOKEN", OUSD).strip(),
+        custodial_key_env=env.get("VW_MARKET_CUSTODIAL_KEY_ENV", "VW_MARKET_CUSTODIAL_KEY").strip(),
+        token_key_env=env.get("VW_MARKET_TOKEN_KEY_ENV", "VW_MARKET_TOKEN_KEY").strip(),
+        watch_seconds=_int(env, "VW_MARKET_WATCH_SECONDS", 30),
+        post_margin=_int(env, "VW_MARKET_POST_MARGIN", 300),
+        auto_approve=_flag(env, "VW_MARKET_AUTO_APPROVE"),
+        cross_family=env.get("VW_MARKET_CROSS_FAMILY", "1").strip().lower() not in ("0", "false", "no", "off"),
+        ladder=env.get("VW_MARKET_LADDER", "1").strip().lower() not in ("0", "false", "no", "off"),
+        allow_loopback_http=_flag(env, "VW_MARKET_ALLOW_LOOPBACK_HTTP"),
+        flush_inline=env.get("VW_MARKET_FLUSH_INLINE", "1").strip().lower() not in ("0", "false", "no", "off"),
+        reveal_window=_int(env, "VW_MARKET_REVEAL_WINDOW", 120),
+        max_fee_bps=_int(env, "VW_MARKET_MAX_FEE_BPS", 200),
+        memory_fee_bps=_int(env, "VW_MARKET_MEMORY_FEE_BPS", 200),
+        operator_key_ids=key_ids,
+        operator_callers=_list(env.get("VW_MARKET_OPERATOR_CALLERS", "")),
+        stats_cache_seconds=_int(env, "VW_MARKET_STATS_CACHE_SECONDS", 60),
+    )
 
 
 def _live_from_env(env: Mapping[str, str]) -> LiveSettings:

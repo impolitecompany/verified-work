@@ -147,6 +147,11 @@ class Store:
                 if statement.strip():
                     con.execute(statement)
 
+    @property
+    def database(self) -> Database:
+        """The engine, for the other stores that live in the same database."""
+        return self._db
+
     def now(self) -> int:
         return int(self._clock())
 

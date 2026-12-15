@@ -1,0 +1,311 @@
+"""Run a reference provider from a config file.
+
+    python -m vw_client.provider_cli check    --config provider.json   # build everything, start nothing
+    python -m vw_client.provider_cli serve    --config provider.json   # serve the provider protocol
+    python -m vw_client.provider_cli register --config provider.json   # sign and POST the registration
+
+The config names environment variables; it never holds a secret itself:
+
+    {
+      "key_env": "VW_PROVIDER_KEY",              provider signing key (commit, reveal, quotes, registration)
+      "chain_id": 42431,
+      "settlement": "0x...",                     the WorkSettlement proxy
+      "token": "0x20c0000000000000000000006a37da5c996874be",
+      "fee_bps": 200,                            the contract's fee, to gross bids up
+      "task_classes": ["arith", "string", "trace"],
+      "roles": ["low_cost"],                     or ["trusted"]
+      "family": "openai",                        the vendor family of the model
+      "listen": {"host": "127.0.0.1", "port": 8101},
+      "public_endpoint": "https://provider.example.com",
+      "relayer": "https://relayer.example.com",
+      "rpc_url_env": "VW_PROVIDER_RPC_URL",      NAME of the variable holding a JSON-RPC URL (read-only use)
+      "limits_per_caller": {"new_jobs_per_minute": 120, "max_open_exposure": 5000000, "max_open_jobs": 500},
+      "bid": {"margin_bps": 2000},
+      "access": { ... one of the three below ... }
+    }
+
+    access, bought over MPP (a wrapped provider). All three limits are required; without them it refuses to start:
+      {"kind": "mpp", "service": "openrouter", "model": "openai/gpt-oss-120b", "intent": "charge",
+       "max_tokens": 1024, "payer_key_env": "TEMPO_PRIVATE_KEY", "root_account": null,
+       "limits": {"daily_cap": 2000000, "per_call_max": 20000, "session_deposit_cap": 1000000}}
+    access, an OpenAI-compatible endpoint paid with an API key:
+      {"kind": "openai", "base_url": "https://...", "api_key_env": "UPSTREAM_API_KEY", "model": "...",
+       "usd_per_mtok_in": 0.09, "usd_per_mtok_out": 0.36, "max_tokens": 1024}
+    access, recorded answers (costs nothing, for trials):
+      {"kind": "recorded", "model": "openai-gpt-oss-120b"}
+
+Before any model call the provider reads the settlement contract through that RPC URL (`eth_call`
+only) and refuses a job unless the caller's signed authorization is valid, the caller's credit covers
+the budget and is locked until the job's expiry, the trusted provider is on the contract's allowlist,
+the fee is within the job's maximum and the nonce is unused. Without an RPC URL it refuses to start;
+`"allow_unfunded_jobs": true` skips the check and is for tests and recorded answers only. Requests are
+accepted only with the access token the provider put into its signed registration, so only relayers it
+registered with can give it work; set `"access_token_env"` to keep the token across restarts.
+
+`intent` is "charge" (the default: one on-chain payment per model call, each visible on Tempo) or
+"session" (a channel: two transactions per session, vouchers off-chain in between). Limits are in
+base units of the 6-decimal payment token.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from .bids import BidPolicy, StandingBid
+from .provider_server import (
+    JobCheck,
+    Limits,
+    ModelAccess,
+    OpenAICompatibleAccess,
+    ProviderNode,
+    RecordedAccess,
+    create_provider_app,
+)
+from .settlement import Domain, Signer, from_hex
+
+DEFAULT_MAX_TOKENS = 1024
+
+
+class ConfigError(Exception):
+    pass
+
+
+def _need(config: Mapping[str, Any], name: str) -> Any:
+    if name not in config or config[name] in (None, ""):
+        raise ConfigError(f"the config needs {name!r}")
+    return config[name]
+
+
+def secret_from(env: Mapping[str, str], name: str, what: str) -> str:
+    """The value of the environment variable `name`. The value is never printed or logged."""
+    value = env.get(name, "")
+    if not value:
+        raise ConfigError(f"refusing to start: the environment variable {name} ({what}) is not set")
+    return value
+
+
+def recorded_table(model: str) -> tuple[dict[str, tuple[str, int]], int]:
+    """prompt -> (answer, cost in nano-dollars) for one recorded model, and its mean cost."""
+    from .replay import DEFAULT_CALLS, load_calls, load_task_records
+
+    if not DEFAULT_CALLS.exists():
+        raise ConfigError("the recorded model calls are not on this machine (see AGENT_ECONOMY_DIR)")
+    try:
+        calls = load_calls(DEFAULT_CALLS, (model,))
+    except KeyError:
+        raise ConfigError(f"no recorded calls for model {model!r}") from None
+    answers, usd = calls.answers[model], calls.usd[model]
+    records = load_task_records(DEFAULT_CALLS.resolve().parent.parent, max(answers, default=-1) + 1)
+    if not answers or records is None:
+        raise ConfigError(f"no recorded calls or task prompts for model {model!r}")
+    table = {records[task].prompt: (answers[task], round(usd.get(task, 0.0) * 1e9)) for task in answers if task in records}
+    return table, sum(cost for _, cost in table.values()) // max(len(table), 1)
+
+
+def build_access(access: Mapping[str, Any], env: Mapping[str, str], ledger: Any = None) -> tuple[ModelAccess, int, str]:
+    """The model access of a config, its starting cost estimate per call in nano-dollars, and whether
+    the provider is `wrapped` (buys over MPP) in the operator's own description."""
+    kind = _need(access, "kind")
+    max_tokens = int(access.get("max_tokens", DEFAULT_MAX_TOKENS))
+    if kind == "recorded":
+        table, mean_cost = recorded_table(str(_need(access, "model")))
+        return RecordedAccess(table), mean_cost, "recorded"
+    if kind == "openai":
+        price_in, price_out = float(_need(access, "usd_per_mtok_in")), float(_need(access, "usd_per_mtok_out"))
+        key = secret_from(env, str(_need(access, "api_key_env")), "the upstream API key")
+        model_access = OpenAICompatibleAccess(
+            base_url=str(_need(access, "base_url")), api_key=key, model=str(_need(access, "model")),
+            in_nano_per_mtok=round(price_in * 1e9), out_nano_per_mtok=round(price_out * 1e9), max_tokens=max_tokens,
+        )  # fmt: skip
+        return model_access, round((200 * price_in + max_tokens / 4 * price_out) * 1e3), "openai"
+    if kind != "mpp":
+        raise ConfigError("access.kind must be 'mpp', 'openai' or 'recorded'")
+    from .mpp_access import MppAccess, SpendLedger, SpendLimits, UpstreamService, tempo_methods
+    from .mpp_directory import Directory, DirectoryError, quoted_amount
+
+    limits_raw = access.get("limits") or {}
+    try:
+        caps: list[Any] = [limits_raw.get(name) for name in ("daily_cap", "per_call_max", "session_deposit_cap")]
+        limits = SpendLimits(*caps)  # refuses anything but three positive integers
+    except (TypeError, ValueError) as error:
+        raise ConfigError(str(error)) from None
+    try:
+        listed = Directory.load(access.get("directory_file")).get(str(_need(access, "service")))
+    except DirectoryError as error:
+        raise ConfigError(str(error)) from None
+    shape = str(access.get("shape", "openai"))
+    endpoint = listed.endpoint("messages" if shape == "anthropic" else "chat")
+    if endpoint is None:
+        raise ConfigError(f"service {listed.id} lists no endpoint of that shape")
+    intent = str(access.get("intent", "charge"))
+    if intent not in listed.intents:
+        raise ConfigError(f"service {listed.id} does not list the {intent} intent (it lists {listed.intents})")
+    model = str(_need(access, "model"))
+    try:
+        service = UpstreamService(
+            service=listed.id, url=listed.url + endpoint.path, model=model, intent=intent, max_tokens=max_tokens,
+            shape=shape, chain_id=int(access.get("chain_id", 4217)),
+        )  # fmt: skip
+    except ValueError as error:
+        raise ConfigError(str(error)) from None
+    key_env = str(access.get("payer_key_env", "TEMPO_PRIVATE_KEY"))
+    secret_from(env, key_env, "the payer wallet key or Tempo access key")  # presence only; pympp reads it
+    methods = tempo_methods(service, limits, key_env=key_env, root_account=access.get("root_account"))
+    quoted = quoted_amount(listed.id, model, max_tokens, intent)
+    # Starting estimate: the recorded 402 quote for this request when there is one, else the per-call limit.
+    start_nano = (quoted if quoted is not None else limits.per_call_max) * 1_000
+    return MppAccess(service, methods, ledger or SpendLedger(limits)), start_nano, "mpp"
+
+
+def chain_reader(config: Mapping[str, Any], env: Mapping[str, str], rpc: Any = None) -> tuple[Any, Any]:
+    """A read-only view of the settlement contract (`eth_call`, `eth_getLogs`), and the RPC function.
+    The node behind the URL must be on the configured chain, and that chain must be 31337 or 42431."""
+    from .settlement_backend import ChainSettlement, SettlementError, http_rpc
+
+    if rpc is None:
+        rpc = http_rpc(secret_from(env, str(_need(config, "rpc_url_env")), "the JSON-RPC URL"))
+    try:
+        reader = ChainSettlement(rpc, from_hex(str(_need(config, "settlement")), 20))
+    except SettlementError as error:
+        raise ConfigError(f"refusing to start: {error}") from None
+    except Exception as error:  # noqa: BLE001 - an unreachable node; the URL may hold a key, so it is not printed
+        raise ConfigError(f"refusing to start: the RPC node cannot be read ({type(error).__name__})") from None
+    if reader.chain_id != int(_need(config, "chain_id")):
+        raise ConfigError("refusing to start: the RPC node is on another chain than the config says")
+    return reader, rpc
+
+
+def build_node(config: Mapping[str, Any], env: Mapping[str, str], ledger: Any = None, rpc: Any = None) -> ProviderNode:
+    """`rpc` replaces the JSON-RPC connection, for tests."""
+    signer = Signer(secret_from(env, str(_need(config, "key_env")), "the provider signing key"))
+    settlement = from_hex(str(_need(config, "settlement")), 20)
+    domain = Domain(int(_need(config, "chain_id")), settlement)
+    unfunded = config.get("allow_unfunded_jobs") is True
+    funds_check = outcome_source = trusted_window = simulate = None
+    if not unfunded or rpc is not None or config.get("rpc_url_env"):
+        if rpc is None and not config.get("rpc_url_env"):
+            raise ConfigError(
+                "refusing to start: the config needs 'rpc_url_env' so that jobs can be checked against the "
+                "settlement contract before any model call ('allow_unfunded_jobs': true is for tests only)"
+            )
+        reader, rpc = chain_reader(config, env, rpc)
+        funds_check = None if unfunded else JobCheck(reader)
+        trusted_window = reader.trusted_window
+
+        def simulate(sender: Any, data: bytes) -> str:
+            from .settlement_backend import SettlementError
+
+            try:
+                return f"passes now, about {reader.unsent(data, sender).gas} gas"
+            except SettlementError as error:
+                return f"FAILS now: {error}"
+
+        def outcome_source(job_key: bytes) -> Any:
+            from .caller import JOB_SETTLED_TOPIC, decode_job_settled
+            from .settlement import to_hex
+
+            query = {"address": to_hex(settlement), "topics": [to_hex(JOB_SETTLED_TOPIC), to_hex(job_key)],
+                     "fromBlock": "0x0", "toBlock": "latest"}  # fmt: skip
+            try:
+                logs = [log for log in rpc("eth_getLogs", [query]) if from_hex(log["address"], 20) == settlement]
+                return decode_job_settled(logs[0]) if logs else None
+            except Exception:  # noqa: BLE001 - not known to be settled
+                return None
+
+    token_env = config.get("access_token_env")
+    access, start_nano, _ = build_access(_need(config, "access"), env, ledger)
+    policy = BidPolicy(**(config.get("bid") or {}))
+    try:
+        return ProviderNode(
+            signer=signer, domain=domain, token=from_hex(str(_need(config, "token")), 20),
+            task_classes=tuple(_need(config, "task_classes")), roles=tuple(_need(config, "roles")),
+            family=str(_need(config, "family")), access=access,
+            bid=StandingBid(int(config.get("fee_bps", 200)), start_nano, policy),
+            funds_check=funds_check, allow_unfunded_jobs=unfunded, outcome_source=outcome_source,
+            limits=Limits(**(config.get("limits_per_caller") or {})),
+            access_token=secret_from(env, str(token_env), "the relayer access token") if token_env else None,
+            trusted_window=trusted_window, simulate=simulate, watch_margin=int(config.get("watch_margin_seconds", 300)),
+            on_alert=lambda alert: print("\n" + "!" * 100 + f"\n{alert.text()}\n" + "!" * 100, file=sys.stderr, flush=True),
+        )  # fmt: skip
+    except (TypeError, ValueError) as error:
+        raise ConfigError(str(error)) from None
+
+
+def serve_in_thread(app: Any, host: str = "127.0.0.1", port: int = 0) -> tuple[Any, threading.Thread, str]:
+    """Starts the provider app under uvicorn in a daemon thread. Returns the server, the thread, the URL."""
+    import uvicorn
+
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="error", lifespan="off"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        if time.monotonic() > deadline or not thread.is_alive():
+            raise RuntimeError("the provider server did not start")
+        time.sleep(0.01)
+    bound = server.servers[0].sockets[0].getsockname()[1]
+    return server, thread, f"http://{host}:{bound}"
+
+
+def watch_in_thread(node: ProviderNode, interval: float = 15.0) -> threading.Event:
+    """Runs the node's watcher duty every `interval` seconds in a daemon thread. Set the event to stop it."""
+    stop = threading.Event()
+
+    def loop() -> None:
+        while not stop.wait(interval):
+            try:
+                node.watch()
+            except Exception as error:  # noqa: BLE001 - the watcher must outlive one bad pass
+                print(f"WATCHER ERROR ({type(error).__name__}): unsettled jobs are not being watched", file=sys.stderr)
+
+    threading.Thread(target=loop, daemon=True, name="vw-provider-watcher").start()
+    return stop
+
+
+def main(argv: list[str], env: Mapping[str, str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="vw_client.provider_cli", description="Run a reference provider.")
+    parser.add_argument("command", choices=("check", "serve", "register"))
+    parser.add_argument("--config", type=Path, required=True)
+    args = parser.parse_args(argv)
+    env = os.environ if env is None else env
+    try:
+        config = json.loads(args.config.read_text())
+        node = build_node(config, env)
+    except (OSError, ValueError, TypeError, ConfigError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    info = node.info().to_json()
+    if config.get("allow_unfunded_jobs") is True:
+        print("WARNING: allow_unfunded_jobs is set: jobs are NOT checked against the contract", file=sys.stderr)
+    if args.command == "check":
+        print(json.dumps({"provider": info, "bids": {c: node.bid.price(c) for c in node.task_classes}}, indent=1))
+        return 0
+    if args.command == "register":
+        import httpx
+
+        registration = node.registration(str(_need(config, "public_endpoint")))
+        response = httpx.post(str(_need(config, "relayer")).rstrip("/") + "/v1/providers", json=registration.to_json())
+        print(response.status_code, response.text)
+        return 0 if response.status_code == 201 else 1
+    import uvicorn
+
+    listen = config.get("listen") or {}
+    print(f"provider {info['address']} serving {info['task_classes']} as {info['roles']}", file=sys.stderr)
+    watch_in_thread(node, float(config.get("watch_interval_seconds", 15)))
+    uvicorn.run(
+        create_provider_app(node), host=str(listen.get("host", "127.0.0.1")), port=int(listen.get("port", 8101)),
+        log_level="warning",
+    )  # fmt: skip
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

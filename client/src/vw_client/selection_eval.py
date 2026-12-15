@@ -54,6 +54,17 @@ from .replay import (
 from .selection import PairHistory, PairingPolicy, select_pair_by_agreement
 
 POOL = POOLS[5]
+MIDDLE_MODEL = "claude-haiku-5-5"  # the middle rung of the three-rung ladder
+MIDDLE_PRICE = 30_000  # placeholder, between the low-cost and the trusted price; only model cost is measured
+FAMILIES = {
+    "openai-gpt-oss-120b": "openai",
+    "openai-gpt-6-luna": "openai",
+    "deepseek-v4-flash": "deepseek",
+    "google-gemma-3-27b-it": "google",
+    "mistral-small-3-2-24b-instruct": "mistral",
+    MIDDLE_MODEL: "anthropic",
+    TRUSTED_MODEL: "anthropic",
+}
 FROZEN = PairingPolicy(explore_bps=0, min_jobs=0)
 
 
@@ -81,7 +92,7 @@ def load(path: Path = DEFAULT_CALLS) -> Data | None:
     """None when the calls file or the task definitions next to it are missing."""
     if not path.exists():
         return None
-    calls = load_calls(path, (*POOL, TRUSTED_MODEL))
+    calls = load_calls(path, (*POOL, MIDDLE_MODEL, TRUSTED_MODEL))
     count = max((max(per_task, default=-1) for per_task in calls.answers.values()), default=-1) + 1
     records = load_task_records(path.resolve().parent.parent, count)
     if records is None:
@@ -93,15 +104,29 @@ def load(path: Path = DEFAULT_CALLS) -> Data | None:
 class Market:
     """A fresh MemoryBackend with replay prices, the recorded models as providers and one class per task type."""
 
-    def __init__(self, data: Data, pool: Sequence[str] = POOL, per_type: bool = True) -> None:
+    def __init__(
+        self,
+        data: Data,
+        pool: Sequence[str] = POOL,
+        per_type: bool = True,
+        *,
+        ladder: bool = False,
+        cross_family: bool = False,
+    ) -> None:
         self.data = data
         self.per_type = per_type
+        self.ladder = ladder
         self.backend = MemoryBackend(
             model_address("treasury"), FEE_BPS, ManualClock(), chain_id=CHAIN_ID,
             evaluator_address=model_address("evaluator"),
         )  # fmt: skip
         self.caller = model_address("caller")
-        self.address = {model: model_address(model) for model in (*pool, TRUSTED_MODEL)}
+        self.has_middle = MIDDLE_MODEL in data.calls.answers
+        if ladder and not self.has_middle:
+            raise ValueError(f"the ladder needs recorded calls of {MIDDLE_MODEL}")
+        middle = (MIDDLE_MODEL,) if self.has_middle else ()
+        self.address = {model: model_address(model) for model in (*pool, *middle, TRUSTED_MODEL)}
+        self.families = {self.address[m]: FAMILIES[m] for m in self.address} if cross_family else None
         self.name = {address: model for model, address in self.address.items()}
         self.providers = {
             address: ScriptedProvider({f"task:{t}": a for t, a in data.calls.answers[model].items()})
@@ -111,7 +136,8 @@ class Market:
         self.classes = {label: task_class_id(f"replay:{label}") for label in labels}
         for model, address in self.address.items():
             for class_id in self.classes.values():
-                self.backend.set_price(address, class_id, TRUSTED_PRICE if model == TRUSTED_MODEL else CHEAP_PRICE)
+                price = {TRUSTED_MODEL: TRUSTED_PRICE, MIDDLE_MODEL: MIDDLE_PRICE}.get(model, CHEAP_PRICE)
+                self.backend.set_price(address, class_id, price)
         self.history = PairHistory()
 
     def class_of(self, task: int) -> bytes:
@@ -127,12 +153,15 @@ class Market:
         forced: tuple[str, str] | None = None,
     ) -> Row:
         """One job. `forced` offers only that pair, so either rule can only pick it."""
-        models = (*forced, TRUSTED_MODEL) if forced else tuple(self.address)
+        low_cost = forced or tuple(m for m in self.address if m not in (MIDDLE_MODEL, TRUSTED_MODEL))
+        models = (*low_cost, TRUSTED_MODEL, *((MIDDLE_MODEL,) if self.ladder else ()))
         offered = {self.address[m]: self.providers[self.address[m]] for m in models}
         self.backend.mint(self.caller, BUDGET)
         result = run_job(
             self.backend, self.caller, f"task:{task}", self.class_of(task), BUDGET, offered,
             self.address[TRUSTED_MODEL], rng, history=self.history if rule == "agreement" else None, policy=policy,
+            families=self.families if rule == "agreement" else None,
+            middle_address=self.address[MIDDLE_MODEL] if self.ladder else None,  # the constructor checked it exists
         )  # fmt: skip
         return Row(
             task=task,
@@ -145,17 +174,17 @@ class Market:
     def frozen_pair(self, task: int, rng: random.Random, rule: str, policy: PairingPolicy = FROZEN) -> tuple[str, str]:
         """The pair the rule would choose for this task from what this market has learned, changing nothing."""
         class_id = self.class_of(task)
-        trusted = self.address[TRUSTED_MODEL]
+        outside = tuple(self.address[m] for m in (TRUSTED_MODEL, MIDDLE_MODEL) if m in self.address)
         records: list[ProviderRecord] = self.backend.provider_records(class_id)
         trusted_cost = all_in(TRUSTED_PRICE, FEE_BPS)
         if rule == "agreement":
             first, second = select_pair_by_agreement(
                 records, self.history, class_id, BUDGET, rng, FEE_BPS, trusted_cost=trusted_cost,
-                max_total_cost=BUDGET - trusted_cost, exclude=(trusted,), policy=policy,
+                max_total_cost=BUDGET - trusted_cost, exclude=outside, policy=policy, families=self.families,
             )  # fmt: skip
         else:
             first, second = select_pair(
-                records, class_id, BUDGET, rng, FEE_BPS, max_total_cost=BUDGET - trusted_cost, exclude=(trusted,)
+                records, class_id, BUDGET, rng, FEE_BPS, max_total_cost=BUDGET - trusted_cost, exclude=outside
             )
         return self.name[first.address], self.name[second.address]
 
@@ -172,9 +201,11 @@ def online(
     pool: Sequence[str] = POOL,
     per_type: bool = True,
     policy: PairingPolicy | None = None,
+    ladder: bool = False,
+    cross_family: bool = False,
 ) -> list[Row]:
     """Cold start, one pass over `order`, learning as it goes."""
-    market = Market(data, pool, per_type)
+    market = Market(data, pool, per_type, ladder=ladder, cross_family=cross_family)
     rng = random.Random(seed)
     return [market.job(task, rng, rule=rule, policy=policy) for task in order]
 
@@ -188,9 +219,11 @@ def held_out(
     rule: str = "agreement",
     full_train: bool = False,
     policy: PairingPolicy | None = None,
+    ladder: bool = False,
+    cross_family: bool = False,
 ) -> list[Row]:
     """Learn on `train`, freeze, measure on `test`. The measurement runs on a separate market."""
-    learner = Market(data)
+    learner = Market(data, ladder=ladder, cross_family=cross_family)
     rng = random.Random(seed)
     if full_train:
         pairs = [(a, b) for i, a in enumerate(POOL) for b in POOL[i + 1 :]]
@@ -200,7 +233,7 @@ def held_out(
     else:
         for task in train:
             learner.job(task, rng, rule=rule, policy=policy)
-    measure = Market(data)
+    measure = Market(data, ladder=ladder)
     return [measure.job(task, rng, rule="spec", forced=learner.frozen_pair(task, rng, rule)) for task in test]
 
 
@@ -266,6 +299,30 @@ def evaluate(data: Data, seeds: int = 20) -> dict[str, Any]:
         "v01_rule_pool3_one_class": summarise(old3) | {"thirds": thirds(old3)},
     }
 
+    variants = {
+        "two_rungs": {},
+        "two_rungs_cross_family": {"cross_family": True},
+        "three_rungs": {"ladder": True},
+        "three_rungs_cross_family": {"ladder": True, "cross_family": True},
+    }
+    if MIDDLE_MODEL not in data.calls.answers:
+        variants = {name: options for name, options in variants.items() if not options.get("ladder")}
+    results["ladder"] = {"middle": MIDDLE_MODEL, "families": FAMILIES, "cold_start": {}, "half_half": {}}
+    for name, options in variants.items():
+        rungs, family = options.get("ladder", False), options.get("cross_family", False)
+        cold = (
+            new
+            if not options
+            else [online(data, order, seed, ladder=rungs, cross_family=family) for seed, order in enumerate(orders)]
+        )
+        results["ladder"]["cold_start"][name] = summarise(cold)
+        results["ladder"]["half_half"][name] = summarise(
+            [
+                held_out(data, train, test, seed, ladder=rungs, cross_family=family)
+                for seed, (train, test) in enumerate(splits)
+            ]
+        )
+
     best_rows, pairs = hindsight(data)
     by_task = {row.task: row for row in best_rows}
     accuracy = {m: sum(r.correct for r in single(data, m)) for m in POOL}
@@ -311,6 +368,12 @@ def lines(results: dict[str, Any]) -> list[str]:
             out.append("    " + _line(f"third {index + 1}", third))
     out.append("held out: learned on a random half, frozen, measured on the other half:")
     out += ["  " + _line(name, s) for name, s in results["held_out"].items()]
+    if "ladder" in results:
+        ladder = results["ladder"]
+        out.append(f"ladder (middle rung {ladder['middle']}) and the vendor-family rule, agreement pairing:")
+        for label, key in (("cold start, one pass", "cold_start"), ("half/half, held out", "half_half")):
+            out.append(f"  {label}:")
+            out += ["    " + _line(name, s) for name, s in ladder[key].items()]
     out.append("references on all tasks:")
     out += ["  " + _line(name, s) for name, s in results["references_all_tasks"].items()]
     return out

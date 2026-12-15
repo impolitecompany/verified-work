@@ -1,0 +1,843 @@
+"""A reference provider: the provider side of `vw-provider/1`, runnable by anyone.
+
+A provider has a signing key, a way to get model answers (`ModelAccess`), and a standing bid per
+task class. It answers the relayer's requests and signs the settlement messages; the contract pays
+it only when its answer matches the final one. Where the answers come from is pluggable:
+
+- `RecordedAccess`: fixed answers and costs, for tests and replays.
+- `OpenAICompatibleAccess`: any OpenAI-compatible chat endpoint with an API key.
+- `vw_client.mpp_access.MppAccess`: a service from the MPP directory, paid per call.
+
+`ProviderNode` is the logic, without HTTP; `create_provider_app` wraps it in a Starlette app:
+
+    uvicorn "my_module:app"   # where app = create_provider_app(ProviderNode(...))
+
+What the reference provider checks before it spends anything on a job: that the authorization names
+it, in the role asked; that the caller's signature on the authorization is valid; that the prompt
+is the one the authorization commits to; that the job leaves enough time; that the price it would
+be paid is at or under the authorization's maximum; and, when a `funds_check` is configured, that
+the caller's credit at the contract is there and locked until the job expires.
+
+Watcher duty. The contract honours only what reached the chain in time, so a provider that revealed
+or answered and sees no settlement must put its own evidence on record: `postReveal` before the
+reveal deadline, `postTrustedAnswer` before the end of the trusted window. `ProviderNode.watch()`
+finds such jobs five minutes before their deadline and builds the transaction, unsigned. This
+program holds no way to send it: it prints the alert, keeps it in `alerts`, and serves it at
+`GET /v1/alerts`; the operator signs and sends.
+"""
+
+from __future__ import annotations
+
+import hmac
+import logging
+import secrets
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from .bids import StandingBid
+from .canonical import answer_hash, canonical, keccak256, task_class_id
+from .model import Address
+from .provider import extract_answer
+from .provider_protocol import (
+    PROTOCOL,
+    CommitReply,
+    ProviderInfo,
+    Quote,
+    Registration,
+    RevealReply,
+    TrustedReply,
+)
+from .settlement import (
+    ZERO32,
+    Domain,
+    JobAuthorization,
+    JobSettled,
+    Signer,
+    commit_hash,
+    commitment_of,
+    from_hex,
+    reveal_hash,
+    to_hex,
+    trusted_hash,
+    valid_signature,
+)
+
+_LOG = logging.getLogger("vw_client.provider")
+
+# What a model is told so that its answer can be read out of its output (SPEC v0.1 answer format).
+ANSWER_SYSTEM_PROMPT = (
+    "Solve the task. You may show brief working, then finish with a final line in exactly this form:\n"
+    "ANSWER: <your answer>"
+)
+
+
+def read_answer(text: str, marked: bool) -> str:
+    """The answer in a model's output: the line after the last ANSWER: marker when the model was told
+    to write one ("" when it did not, so a cut-off chain of thought is not taken for an answer)."""
+    return extract_answer(text, require_marker=True) if marked else text
+
+
+@dataclass(frozen=True)
+class ModelReply:
+    text: str
+    cost_nano: int  # what this call cost the provider, in nano-dollars
+    upstream: tuple[tuple[str, str], ...] = ()  # service, intent, reference, amount: what proves the purchase
+
+
+class ModelFailure(Exception):
+    """The model call failed. `cost_nano` is what it cost anyway, `upstream` what was paid for it."""
+
+    def __init__(self, message: str, cost_nano: int = 0, upstream: tuple[tuple[str, str], ...] = ()) -> None:
+        super().__init__(message)
+        self.cost_nano = cost_nano
+        self.upstream = upstream
+
+
+class ModelAccess(Protocol):
+    def answer(self, prompt: str, task_class: str) -> ModelReply: ...
+
+
+class RecordedAccess:
+    """Answers from a table: prompt -> (text, cost in nano-dollars). An unknown prompt is a failure."""
+
+    def __init__(self, answers: Mapping[str, tuple[str, int]]) -> None:
+        self._answers = dict(answers)
+        self.calls = 0
+
+    def answer(self, prompt: str, task_class: str) -> ModelReply:
+        self.calls += 1
+        if prompt not in self._answers:
+            raise ModelFailure("no recorded answer for this prompt")
+        text, cost_nano = self._answers[prompt]
+        return ModelReply(text, cost_nano)
+
+
+class OpenAICompatibleAccess:
+    """One model behind an OpenAI-compatible chat completions endpoint, paid for with an API key.
+
+    The key is read by whoever constructs this; it is sent only as the Authorization header and is
+    never logged. Cost is computed from the reported token usage and the prices given here.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        in_nano_per_mtok: int,
+        out_nano_per_mtok: int,
+        max_tokens: int = 1024,
+        system: str | None = ANSWER_SYSTEM_PROMPT,
+        http: Any = None,
+        timeout: float = 120.0,
+    ) -> None:
+        import httpx
+
+        self._system = system
+        self._url = base_url.rstrip("/") + "/chat/completions"
+        self._headers = {"Authorization": f"Bearer {api_key}"}
+        self._model = model
+        self._prices = (in_nano_per_mtok, out_nano_per_mtok)
+        self._max_tokens = max_tokens
+        self._http = http or httpx.Client()
+        self._timeout = timeout
+
+    def answer(self, prompt: str, task_class: str) -> ModelReply:
+        messages = [{"role": "user", "content": prompt}]
+        if self._system:
+            messages.insert(0, {"role": "system", "content": self._system})
+        body = {"model": self._model, "max_tokens": self._max_tokens, "messages": messages}
+        try:
+            response = self._http.post(self._url, json=body, headers=self._headers, timeout=self._timeout)
+            data = response.json()
+            text = data["choices"][0]["message"]["content"]
+            usage = data.get("usage") or {}
+        except Exception as error:  # noqa: BLE001 - any failure of the endpoint is a failed call
+            raise ModelFailure(f"upstream call failed: {type(error).__name__}") from None
+        tokens_in, tokens_out = int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))
+        cost = -(-(tokens_in * self._prices[0] + tokens_out * self._prices[1]) // 1_000_000)
+        if not isinstance(text, str) or not read_answer(text, bool(self._system)):
+            raise ModelFailure("upstream returned no answer", cost)
+        return ModelReply(read_answer(text, bool(self._system)), cost)
+
+
+class ProviderError(Exception):
+    """A request the provider refuses. Becomes `{"error": {"code", "message"}}`."""
+
+    def __init__(self, code: str, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+@dataclass
+class _Call:
+    """One upstream call, and the jobs that used its answer."""
+
+    task_class: str
+    cost_nano: int
+    text: str | None
+    upstream: tuple[tuple[str, str], ...] = ()
+    jobs: dict[bytes, int] = field(default_factory=dict)  # job key -> the job's expiry
+    judged: bool = False
+
+
+@dataclass
+class _Job:
+    auth: JobAuthorization
+    role: str  # "A" | "B" | "trusted"
+    task_class: str
+    call: _Call
+    price: int
+    salt: bytes = ZERO32
+    commit: CommitReply | None = None
+    reveal: RevealReply | None = None
+    reveal_counterparty: bytes = ZERO32
+    reveal_commit: CommitReply | None = None  # the counterparty's signed commit this provider revealed against
+    trusted: TrustedReply | None = None
+    trusted_commitments: tuple[bytes, bytes] = (ZERO32, ZERO32)
+    acted_at: int = 0  # when it revealed or answered
+    alerted: bool = False
+
+
+@dataclass(frozen=True)
+class WatchAlert:
+    """A job this provider revealed or answered that is not settled shortly before its deadline, with
+    the transaction that puts the provider's evidence on record. Unsigned: somebody else must send it."""
+
+    job_key: bytes
+    function: str  # "postReveal" | "postTrustedAnswer"
+    deadline: int  # the transaction must be included before this time
+    raised_at: int
+    chain_id: int
+    sender: Address | None  # who must send it; None: anyone
+    to: Address
+    data: bytes
+    simulation: str = "not simulated"
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "job_key": to_hex(self.job_key), "function": self.function, "deadline": self.deadline,
+            "raised_at": self.raised_at, "seconds_left": self.deadline - self.raised_at,
+            "simulation": self.simulation,
+            "transaction": {
+                "chainId": self.chain_id, "from": to_hex(self.sender) if self.sender else None,
+                "to": to_hex(self.to), "data": to_hex(self.data), "value": "0x0",
+            },
+        }  # fmt: skip
+
+    def text(self) -> str:
+        return (
+            f"UNSETTLED JOB {to_hex(self.job_key)}: send {self.function} within {self.deadline - self.raised_at} s "
+            f"(before unix time {self.deadline}) or this provider can be settled around and not paid. "
+            f"chain {self.chain_id}, from {to_hex(self.sender) if self.sender else 'any account'}, "
+            f"to {to_hex(self.to)}, value 0, simulation: {self.simulation}, data {to_hex(self.data)}"
+        )
+
+
+class JobCheck:
+    """Whether the settlement contract backs a job, read from the contract before any model call.
+
+    `reader` is anything with the contract's views (`ChainSettlement`, `MemorySettlement`). Returns None
+    when the job is backed, else the reason. Any failure to read is a refusal: the check fails closed.
+
+    Checked: the contract's fee is within the job's `maxFeeBps`; the nonce is unused; the trusted provider
+    is on the contract's allowlist; the caller's credit covers this job's budget on top of the budgets of
+    the caller's other open jobs this provider knows of; that credit is locked until at least `expiry`.
+    The caller's signature on the authorization is checked by the node itself before this runs.
+    """
+
+    def __init__(self, reader: Any) -> None:
+        self._reader = reader
+
+    def __call__(self, auth: JobAuthorization, open_budget: int) -> str | None:
+        reader = self._reader
+        try:
+            if reader.fee_bps() > auth.max_fee_bps:
+                return "fee_above_max"
+            if reader.is_nonce_used(auth.caller, auth.nonce):
+                return "nonce_used"
+            if not reader.is_trusted_provider(auth.trusted_provider):
+                return "trusted_provider_not_allowlisted"
+            if reader.credit_of(auth.token, auth.caller) < auth.budget + open_budget:
+                return "insufficient_credit"
+            if reader.locked_until(auth.token, auth.caller) < auth.expiry:
+                return "credit_not_locked"
+        except Exception:  # noqa: BLE001 - whatever went wrong reading the chain, the job is not known to be backed
+            return "contract_unreadable"
+        return None
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Per caller, at one provider."""
+
+    new_jobs_per_minute: int = 120
+    max_open_exposure: int = 5_000_000  # base units this provider may be owed by one caller's unsettled jobs
+    max_open_jobs: int = 500
+
+    def __post_init__(self) -> None:
+        if self.new_jobs_per_minute <= 0 or self.max_open_exposure <= 0 or self.max_open_jobs <= 0:
+            raise ValueError("limits must be positive")
+
+
+class ProviderNode:
+    """The provider side of the protocol. Thread-safe; model calls run outside the lock.
+
+    A model call costs this provider money, so before one is made: the request must come from a relayer
+    holding this node's access token (the HTTP app checks it), the job authorization must be validly
+    signed by the caller, the contract must back the job (`funds_check`, see `JobCheck`), and the caller
+    must be within its rate limit and its cap on unsettled exposure. A node without a `funds_check`
+    refuses to be built unless `allow_unfunded_jobs` is set, which is for tests and recorded answers only.
+    """
+
+    def __init__(
+        self,
+        *,
+        signer: Signer,
+        domain: Domain,
+        token: Address,
+        task_classes: tuple[str, ...],
+        roles: tuple[str, ...],
+        family: str,
+        access: ModelAccess,
+        bid: StandingBid,
+        clock: Callable[[], float] = time.time,
+        outcome_source: Callable[[bytes], JobSettled | None] | None = None,
+        funds_check: Callable[[JobAuthorization, int], str | None] | None = None,
+        allow_unfunded_jobs: bool = False,
+        limits: Limits | None = None,
+        access_token: str | None = None,
+        quote_ttl: int = 300,
+        min_time_left: int = 5,
+        trusted_window: int | Callable[[], int] | None = None,
+        watch_margin: int = 300,
+        on_alert: Callable[[WatchAlert], None] | None = None,
+        simulate: Callable[[Address | None, bytes], str] | None = None,
+    ) -> None:
+        if funds_check is None and not allow_unfunded_jobs:
+            raise ValueError(
+                "refusing to start: a provider needs a funds check (see JobCheck), or allow_unfunded_jobs=True "
+                "for tests: without one anybody could make it pay for model calls nobody will pay it for"
+            )
+        if access_token is not None and len(access_token) < 32:
+            raise ValueError("refusing to start: the relayer access token must be at least 32 characters")
+        self.access_token = access_token or secrets.token_urlsafe(32)
+        self.limits = limits or Limits()
+        self._recent: dict[Address, list[float]] = {}  # caller -> times of its recent new jobs
+        self._open: dict[Address, dict[bytes, tuple[int, int, int]]] = {}  # caller -> job -> (expiry, owed, budget)
+        self.signer = signer
+        self.address = signer.address
+        self.domain = domain
+        self.token = token
+        self.task_classes = task_classes
+        self.roles = roles
+        self.family = family
+        self.access = access
+        self.bid = bid
+        self._clock = clock
+        self._outcome_source = outcome_source
+        self._funds_check = funds_check
+        self._quote_ttl = quote_ttl
+        self._min_time_left = min_time_left
+        self._lock = threading.Lock()
+        self._jobs: dict[bytes, _Job] = {}
+        self._calls: dict[tuple[Address, bytes], _Call] = {}  # (caller, spec hash) -> the call made for it
+        self._quotes: dict[str, Quote] = {}
+        self.spent_nano = 0  # every upstream call, whatever became of the job
+        # Watcher duty. Without a known trusted window the shortest one the contract allows is assumed,
+        # which makes the alert early, never late.
+        self._trusted_window = trusted_window
+        self._watch_margin = watch_margin
+        self._on_alert = on_alert
+        self._simulate = simulate
+        self.alerts: list[WatchAlert] = []
+
+    # ---- identity ---------------------------------------------------------------------------
+
+    def info(self) -> ProviderInfo:
+        return ProviderInfo(
+            self.address, self.roles, self.task_classes, self.family, self.domain.chain_id,
+            self.domain.verifying_contract, self.token,
+        )  # fmt: skip
+
+    def registration(self, endpoint: str) -> Registration:
+        """A signed registration for a relayer."""
+        unsigned = Registration(
+            self.address, endpoint, self.task_classes, self.roles, self.family, int(self._clock()),
+            access_token=self.access_token,
+        )  # fmt: skip
+        signature = self.signer.sign_digest(unsigned.digest(self.domain))
+        return Registration(
+            unsigned.provider, unsigned.endpoint, unsigned.task_classes, unsigned.roles, unsigned.family,
+            unsigned.issued_at, signature, self.access_token,
+        )  # fmt: skip
+
+    def authorized(self, presented: str) -> bool:
+        """Whether a request carries this node's access token: only relayers it registered with have it."""
+        return hmac.compare_digest(presented.encode(), self.access_token.encode())
+
+    # ---- quote ------------------------------------------------------------------------------
+
+    def quote(self, task_class: str) -> Quote:
+        self._known_class(task_class)
+        self.refresh()
+        now = int(self._clock())
+        with self._lock:
+            held = self._quotes.get(task_class)
+            if held is None or held.valid_until - now < self._quote_ttl // 2:
+                unsigned = Quote(
+                    self.address, task_class_id(task_class), self.token, self.bid.price(task_class),
+                    now + self._quote_ttl,
+                )  # fmt: skip
+                held = Quote(
+                    unsigned.provider, unsigned.task_class, unsigned.token, unsigned.price, unsigned.valid_until,
+                    self.signer.sign_digest(unsigned.digest(self.domain)),
+                )  # fmt: skip
+                self._quotes[task_class] = held
+            return held
+
+    def _known_class(self, task_class: str) -> None:
+        if task_class not in self.task_classes:
+            raise ProviderError("unknown_task_class", "this provider does not serve that task class")
+
+    def _price_for(self, task_class: str, max_price: int) -> int:
+        """The price to sign for a job: the standing bid, or a quote still in force if that is lower.
+        Refuses a job whose maximum is under both."""
+        now = int(self._clock())
+        with self._lock:
+            price = self.bid.price(task_class)
+            held = self._quotes.get(task_class)
+            if held is not None and held.valid_until >= now:
+                price = min(price, held.price)
+        if price > max_price:
+            raise ProviderError("price_above_max", f"this provider's price is {price}, the job allows {max_price}", 409)
+        return price
+
+    # ---- shared checks ----------------------------------------------------------------------
+
+    def _check(self, auth: JobAuthorization, caller_signature: bytes, prompt: str, task_class: str, role: str) -> None:
+        self._known_class(task_class)
+        wanted = "trusted" if role == "trusted" else "low_cost"
+        if wanted not in self.roles:
+            raise ProviderError("role_not_offered", f"this provider does not act as {wanted}")
+        named = {"A": auth.provider_a, "B": auth.provider_b, "trusted": auth.trusted_provider}[role]
+        if named != self.address:
+            raise ProviderError("not_named", "the authorization does not name this provider in that role")
+        if auth.token != self.token or auth.task_class != task_class_id(task_class):
+            raise ProviderError("wrong_job", "token or task class differs from what this provider serves")
+        if auth.spec_hash != keccak256(prompt.encode("utf-8")):
+            raise ProviderError("wrong_prompt", "the prompt is not the one the authorization commits to")
+        now = int(self._clock())
+        deadline = auth.expiry if role == "trusted" else auth.reveal_deadline
+        if deadline - now < self._min_time_left:
+            raise ProviderError("too_late", "the job does not leave enough time", 409)
+        if not valid_signature(auth.caller, self.domain.digest(auth.job_key()), caller_signature):
+            raise ProviderError("bad_caller_signature", "the caller's signature on the authorization is not valid")
+        owed = {"A": auth.max_price_a, "B": auth.max_price_b, "trusted": auth.max_price_trusted}[role]
+        open_budget = self._admit(auth, owed)
+        if self._funds_check is not None:
+            reason = self._funds_check(auth, open_budget)
+            if reason is not None:
+                self._forget(auth)
+                raise ProviderError("job_not_backed", f"the settlement contract does not back this job: {reason}", 409)
+
+    def _open_jobs(self, caller: Address, now: int) -> dict[bytes, tuple[int, int, int]]:
+        """The caller's jobs that could still be settled: not expired and not seen settled. Lock held."""
+        jobs = self._open.get(caller, {})
+        for job_key, (expiry, _, _) in list(jobs.items()):
+            settled = self._outcome_source is not None and self._outcome_source(job_key) is not None
+            if now >= expiry or settled:
+                del jobs[job_key]
+        return jobs
+
+    def _admit(self, auth: JobAuthorization, owed: int) -> int:
+        """Rate limit and exposure cap for the job's caller. Returns the budgets of the caller's other
+        open jobs. The job is counted from here on; `_forget` takes it out again if it is then refused."""
+        now = self._clock()
+        job_key = auth.job_key()
+        with self._lock:
+            recent = [t for t in self._recent.get(auth.caller, []) if now - t < 60]
+            if len(recent) >= self.limits.new_jobs_per_minute:
+                self._recent[auth.caller] = recent
+                raise ProviderError("caller_rate_limited", "too many new jobs from this caller", 429)
+            jobs = self._open_jobs(auth.caller, int(now))
+            others = {key: value for key, value in jobs.items() if key != job_key}
+            exposure = sum(value[1] for value in others.values())
+            if len(others) >= self.limits.max_open_jobs or exposure + owed > self.limits.max_open_exposure:
+                raise ProviderError("caller_exposure_cap", "this caller has too much unsettled work here", 429)
+            self._recent[auth.caller] = [*recent, now]
+            self._open.setdefault(auth.caller, {})[job_key] = (auth.expiry, owed, auth.budget)
+            return sum(value[2] for value in others.values())
+
+    def _forget(self, auth: JobAuthorization) -> None:
+        with self._lock:
+            self._open.get(auth.caller, {}).pop(auth.job_key(), None)
+
+    def _call_for(self, auth: JobAuthorization, prompt: str, task_class: str) -> _Call:
+        """The upstream call for this caller and prompt: made once, reused by a later job on the same
+        prompt (for example the second job of an appeal), so one answer is bought once."""
+        key = (auth.caller, auth.spec_hash)
+        with self._lock:
+            call = self._calls.get(key)
+        if call is not None:
+            return call
+        try:
+            reply = self.access.answer(prompt, task_class)
+            call = _Call(task_class, reply.cost_nano, reply.text, reply.upstream)
+        except ModelFailure as failure:
+            call = _Call(task_class, failure.cost_nano, None, failure.upstream)
+        except Exception:  # noqa: BLE001 - model access is pluggable code; any failure is a missing answer
+            call = _Call(task_class, 0, None)
+        with self._lock:
+            existing = self._calls.get(key)
+            if existing is not None:  # two requests raced; the second call was still paid for
+                self.spent_nano += call.cost_nano
+                self.bid.observe_cost(task_class, call.cost_nano)
+                return existing
+            self._calls[key] = call
+            self.spent_nano += call.cost_nano
+            self.bid.observe_cost(task_class, call.cost_nano)
+        return call
+
+    def _answer_text(self, call: _Call) -> str:
+        if call.text is None or not canonical(call.text):
+            raise ProviderError("no_answer", "the model gave no usable answer", 502)
+        return call.text
+
+    # ---- commit, reveal, trusted ------------------------------------------------------------
+
+    def commit(self, auth: JobAuthorization, caller_signature: bytes, prompt: str, task_class: str) -> CommitReply:
+        role = "A" if auth.provider_a == self.address else "B"
+        job_key = auth.job_key()
+        with self._lock:
+            known = self._jobs.get(job_key)
+        if known is not None and known.commit is not None:
+            return known.commit
+        self._check(auth, caller_signature, prompt, task_class, role)
+        try:
+            price = self._price_for(task_class, auth.max_price_a if role == "A" else auth.max_price_b)
+        except ProviderError:
+            self._forget(auth)
+            raise
+        call = self._call_for(auth, prompt, task_class)
+        with self._lock:
+            call.jobs[job_key] = auth.expiry
+        salt = secrets.token_bytes(32)
+        if call.text is not None and canonical(call.text):
+            digest = answer_hash(call.text)
+        else:
+            # No usable answer. The provider still commits, to a value it will never open: the contract
+            # needs both commitments to settle a job at all, so refusing here would strand the other
+            # provider and the caller. It is then recorded as "did not reveal" and is not paid.
+            digest = keccak256(b"no answer" + secrets.token_bytes(32))
+        commitment = commitment_of(job_key, self.address, digest, salt)
+        signature = self.signer.sign_digest(self.domain.digest(commit_hash(job_key, self.address, price, commitment)))
+        reply = CommitReply(job_key, price, commitment, signature, call.upstream)
+        with self._lock:
+            self._jobs[job_key] = _Job(auth, role, task_class, call, price, salt, commit=reply)
+        return reply
+
+    def reveal(self, job_key: bytes, counterparty: CommitReply) -> RevealReply:
+        with self._lock:
+            job = self._jobs.get(job_key)
+        if job is None or job.commit is None or job.role == "trusted":
+            raise ProviderError("unknown_job", "this provider has no commitment for that job", 404)
+        if job.reveal is not None:
+            if job.reveal_counterparty != counterparty.commitment:
+                raise ProviderError("already_revealed", "already revealed against another commitment", 409)
+            return job.reveal
+        auth = job.auth
+        if int(self._clock()) >= auth.reveal_deadline:
+            raise ProviderError("too_late", "the reveal deadline has passed", 409)
+        other = auth.provider_b if job.role == "A" else auth.provider_a
+        other_max = auth.max_price_b if job.role == "A" else auth.max_price_a
+        commit_digest = self.domain.digest(commit_hash(job_key, other, counterparty.price, counterparty.commitment))
+        if (
+            counterparty.commitment == ZERO32
+            or counterparty.price > other_max
+            or not valid_signature(other, commit_digest, counterparty.signature)
+        ):
+            # Revealing against a commitment the counterparty did not sign would let a relayer learn this
+            # answer and then have the counterparty copy it.
+            raise ProviderError("bad_counterparty_commit", "the counterparty's commitment is not signed by it")
+        text = self._answer_text(job.call)
+        digest = answer_hash(text)
+        struct = reveal_hash(job_key, self.address, job.price, digest, job.salt, counterparty.commitment)
+        reply = RevealReply(job_key, text, digest, job.salt, job.price, self.signer.sign_digest(self.domain.digest(struct)))
+        with self._lock:
+            job.reveal = reply
+            job.reveal_counterparty = counterparty.commitment
+            job.reveal_commit = counterparty
+            job.acted_at = int(self._clock())
+        return reply
+
+    def trusted(
+        self, auth: JobAuthorization, caller_signature: bytes, prompt: str, task_class: str,
+        commit_a: CommitReply, commit_b: CommitReply,
+    ) -> TrustedReply:  # fmt: skip
+        """Answers only when it holds both low-cost providers' signed commitments, and signs them: an
+        answer made by a provider after seeing this one opens a different commitment and is not paid."""
+        job_key = auth.job_key()
+        with self._lock:
+            known = self._jobs.get(job_key)
+        if known is not None and known.trusted is not None:
+            if known.trusted_commitments != (commit_a.commitment, commit_b.commitment):
+                raise ProviderError("already_answered", "already answered against other commitments", 409)
+            return known.trusted
+        self._check(auth, caller_signature, prompt, task_class, "trusted")
+        for provider, max_price, held in (
+            (auth.provider_a, auth.max_price_a, commit_a),
+            (auth.provider_b, auth.max_price_b, commit_b),
+        ):
+            digest = self.domain.digest(commit_hash(job_key, provider, held.price, held.commitment))
+            if held.commitment == ZERO32 or held.price > max_price or not valid_signature(provider, digest, held.signature):
+                self._forget(auth)
+                raise ProviderError("bad_commit", "both low-cost providers' signed commitments are required")
+        try:
+            price = self._price_for(task_class, auth.max_price_trusted)
+        except ProviderError:
+            self._forget(auth)
+            raise
+        call = self._call_for(auth, prompt, task_class)
+        with self._lock:
+            call.jobs[job_key] = auth.expiry
+        text = self._answer_text(call)
+        digest = answer_hash(text)
+        struct = trusted_hash(job_key, price, commit_a.commitment, commit_b.commitment, digest)
+        reply = TrustedReply(job_key, text, digest, price, self.signer.sign_digest(self.domain.digest(struct)), call.upstream)
+        with self._lock:
+            self._jobs[job_key] = _Job(
+                auth, "trusted", task_class, call, price, trusted=reply,
+                trusted_commitments=(commit_a.commitment, commit_b.commitment), acted_at=int(self._clock()),
+            )  # fmt: skip
+        return reply
+
+    # ---- watcher duty -----------------------------------------------------------------------
+
+    def _window(self) -> int:
+        from .settlement import MIN_TRUSTED_WINDOW
+
+        window = self._trusted_window
+        try:
+            value = window() if callable(window) else window
+        except Exception:  # noqa: BLE001 - the contract cannot be read: assume the shortest window
+            value = None
+        return MIN_TRUSTED_WINDOW if value is None else int(value)
+
+    def _evidence(self, job: _Job) -> tuple[str, int, Address | None, bytes] | None:
+        """The function, its deadline, who must send it and its calldata; None when there is nothing to post."""
+        from .settlement_backend import post_reveal_calldata, post_trusted_answer_calldata
+
+        auth = job.auth
+        if job.trusted is not None:
+            deadline = min(auth.reveal_deadline + self._window(), auth.expiry)
+            a, b = job.trusted_commitments
+            data = post_trusted_answer_calldata(auth, job.trusted.price, a, b, job.trusted.answer_hash, job.trusted.signature)
+            return "postTrustedAnswer", deadline, None, data
+        if job.reveal is not None and job.commit is not None and job.reveal_commit is not None:
+            other = job.reveal_commit
+            data = post_reveal_calldata(
+                auth, job.price, job.reveal.answer_hash, job.salt, other.price, other.commitment,
+                job.reveal.signature, job.commit.signature, other.signature,
+            )  # fmt: skip
+            return "postReveal", auth.reveal_deadline, self.address, data
+        return None
+
+    def watch(self) -> list[WatchAlert]:
+        """Raises an alert, once, for every job this provider revealed or answered that is not settled
+        `watch_margin` seconds (five minutes) before the deadline of its evidence. When the job left
+        less time than that, the alert comes halfway between the reveal or answer and the deadline.
+        Whether a job is settled is read from the chain (`outcome_source`); without one, or when the
+        chain cannot be read, the job counts as not settled. Nothing is sent from here."""
+        now = int(self._clock())
+        with self._lock:
+            candidates = [(key, job) for key, job in self._jobs.items() if not job.alerted and job.acted_at]
+        raised = []
+        for job_key, job in candidates:
+            evidence = self._evidence(job)
+            if evidence is None:
+                continue
+            function, deadline, sender, data = evidence
+            due = max(deadline - self._watch_margin, job.acted_at + (deadline - job.acted_at) // 2)
+            if now < due or now >= deadline:
+                continue
+            settled = None
+            if self._outcome_source is not None:
+                try:
+                    settled = self._outcome_source(job_key)
+                except Exception:  # noqa: BLE001 - not known to be settled
+                    settled = None
+            with self._lock:
+                if job.alerted:
+                    continue
+                job.alerted = True
+            if settled is not None:
+                continue
+            simulation = "not simulated"
+            if self._simulate is not None:
+                try:
+                    simulation = self._simulate(sender, data)
+                except Exception as error:  # noqa: BLE001 - the alert matters more than its simulation
+                    simulation = f"could not be simulated ({type(error).__name__})"
+            alert = WatchAlert(
+                job_key, function, deadline, now, self.domain.chain_id, sender, self.domain.verifying_contract,
+                data, simulation,
+            )  # fmt: skip
+            raised.append(alert)
+            with self._lock:
+                self.alerts.append(alert)
+            _LOG.critical("%s", alert.text())
+            if self._on_alert is not None:
+                self._on_alert(alert)
+        return raised
+
+    # ---- outcomes: what the bid learns from --------------------------------------------------
+
+    def refresh(self) -> None:
+        """Judges every call whose fate is now known: paid if any of its jobs settled with a payment
+        to this provider; not paid once all of its jobs have settled without one or expired."""
+        if self._outcome_source is None:
+            return
+        now = int(self._clock())
+        with self._lock:
+            open_calls = [call for call in self._calls.values() if not call.judged and call.jobs]
+        for call in open_calls:
+            paid = False
+            pending = False
+            for job_key, expiry in list(call.jobs.items()):
+                event = self._outcome_source(job_key)
+                if event is not None:
+                    paid = paid or event.paid(self.address) > 0
+                elif now < expiry:
+                    pending = True
+            if paid or not pending:
+                with self._lock:
+                    if not call.judged:
+                        call.judged = True
+                        self.bid.observe_outcome(call.task_class, paid)
+
+    def settled(self, job_key: bytes) -> bool:
+        """The relayer says a job settled. Nothing is taken on its word: the outcome is looked up."""
+        self.refresh()
+        with self._lock:
+            return job_key in self._jobs
+
+
+def _auth_request(body: Mapping[str, Any]) -> tuple[JobAuthorization, bytes, str, str]:
+    try:
+        auth = JobAuthorization.from_json(body["authorization"])
+        signature = from_hex(body["caller_signature"])
+        prompt, task_class = body["prompt"], body["task_class"]
+    except (KeyError, TypeError, ValueError):
+        raise ProviderError("bad_request", "authorization, caller_signature, prompt and task_class are required") from None
+    if not isinstance(prompt, str) or not isinstance(task_class, str):
+        raise ProviderError("bad_request", "prompt and task_class must be strings")
+    return auth, signature, prompt, task_class
+
+
+def create_provider_app(node: ProviderNode, max_body_bytes: int = 256 * 1024) -> Any:
+    """The HTTP face of a `ProviderNode`. Needs starlette (extra `market`)."""
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    def endpoint(handler: Callable[[dict[str, Any]], dict[str, Any]]) -> Any:
+        def run(request: Request, raw: bytes) -> JSONResponse:
+            try:
+                import json
+
+                presented = request.headers.get("authorization", "")
+                if handler is not info and not (presented.startswith("Bearer ") and node.authorized(presented[7:])):
+                    raise ProviderError("unauthorized", "this provider takes work only from relayers it registered with", 401)
+
+                body = json.loads(raw) if raw else {}
+                if not isinstance(body, dict):
+                    raise ProviderError("bad_request", "the body must be a JSON object")
+                return JSONResponse(handler(body))
+            except ProviderError as error:
+                return JSONResponse({"error": {"code": error.code, "message": error.message}}, status_code=error.status)
+            except ValueError:
+                return JSONResponse({"error": {"code": "bad_request", "message": "not valid JSON"}}, status_code=400)
+
+        async def route(request: Request) -> JSONResponse:
+            from starlette.concurrency import run_in_threadpool
+
+            raw = await request.body()
+            if len(raw) > max_body_bytes:
+                return JSONResponse({"error": {"code": "too_large", "message": "body too large"}}, status_code=413)
+            return await run_in_threadpool(run, request, raw)
+
+        return route
+
+    def info(_: dict[str, Any]) -> dict[str, Any]:
+        return node.info().to_json()
+
+    def quote(body: dict[str, Any]) -> dict[str, Any]:
+        return node.quote(str(body.get("task_class", ""))).to_json()
+
+    def commit(body: dict[str, Any]) -> dict[str, Any]:
+        return node.commit(*_auth_request(body)).to_json()
+
+    def reveal(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            job_key = from_hex(body["job_key"], 32)
+            counterparty = CommitReply.from_json({"job_key": body["job_key"], **body["counterparty"]})
+        except (KeyError, TypeError, ValueError):
+            raise ProviderError("bad_request", "job_key and counterparty are required") from None
+        return node.reveal(job_key, counterparty).to_json()
+
+    def trusted(body: dict[str, Any]) -> dict[str, Any]:
+        request = _auth_request(body)
+        try:
+            job_key = body["authorization"] and to_hex(request[0].job_key())
+            commits = [CommitReply.from_json({"job_key": job_key, **body["commits"][side]}) for side in ("a", "b")]
+        except (KeyError, TypeError, ValueError):
+            raise ProviderError("bad_request", "commits.a and commits.b are required") from None
+        return node.trusted(*request, commits[0], commits[1]).to_json()
+
+    def alerts(_: dict[str, Any]) -> dict[str, Any]:
+        node.watch()
+        return {"alerts": [alert.to_json() for alert in node.alerts]}
+
+    def settled(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            job_key = from_hex(body["job_key"], 32)
+        except (KeyError, TypeError, ValueError):
+            raise ProviderError("bad_request", "job_key is required") from None
+        return {"known": node.settled(job_key)}
+
+    return Starlette(
+        routes=[
+            Route("/v1/provider", endpoint(info), methods=["GET"]),
+            Route("/v1/quote", endpoint(quote), methods=["POST"]),
+            Route("/v1/commit", endpoint(commit), methods=["POST"]),
+            Route("/v1/reveal", endpoint(reveal), methods=["POST"]),
+            Route("/v1/trusted", endpoint(trusted), methods=["POST"]),
+            Route("/v1/settled", endpoint(settled), methods=["POST"]),
+            Route("/v1/alerts", endpoint(alerts), methods=["GET"]),
+        ]
+    )
+
+
+__all__ = [
+    "ANSWER_SYSTEM_PROMPT",
+    "PROTOCOL",
+    "JobCheck",
+    "Limits",
+    "ModelAccess",
+    "ModelFailure",
+    "ModelReply",
+    "OpenAICompatibleAccess",
+    "ProviderError",
+    "ProviderNode",
+    "RecordedAccess",
+    "WatchAlert",
+    "create_provider_app",
+]

@@ -383,6 +383,50 @@ lone committer) and one reveal about 76,900. The caller carries 55% of the gas, 
 is about a third of the job. Cost in dollars is `gas * gas price * ETH price`; this measures
 execution gas only, not an L2's data fee.
 
+## The provider market (settlement through `WorkSettlement`)
+
+Installed with the extras `market` (signing, the provider protocol and server, the caller SDK) and `mpp`
+(buying answers from MPP directory services). The service's README describes the market as a whole
+(`../service/README.md`, "Market mode"); the pieces that live here:
+
+| Module | What it is |
+|---|---|
+| `settlement.py` | The contract's message formats and nothing else: domain, type hashes, job key, commitment, digests, fee, signature checks, `ASSUMPTIONS`. Checked against `../settlement/vectors.json` |
+| `settlement_backend.py` | `SettlementBackend`; `MemorySettlement`, a mirror of the contract's `_settleOne`; `ChainSettlement`, which works only on chains 31337 and 42431 and only calls `eth_call` and `eth_estimateGas`, returning unsigned transactions for an operator (`pullAndSettleBatch`, `pull`, `postTrustedAnswer`). It has no method that signs or sends; the only code that does is the service's testnet runner |
+| `provider_protocol.py` | The provider protocol `vw-provider/1`: its specification, messages and the client a relayer uses |
+| `provider_server.py` | The reference provider: `ProviderNode` and its HTTP app; model access is pluggable (`RecordedAccess`, `OpenAICompatibleAccess`, `mpp_access.MppAccess`) |
+| `provider_cli.py` | `python -m vw_client.provider_cli check|serve|register --config provider.json` |
+| `bids.py` | A provider's standing bid per task class: rolling upstream cost and pass rate, a margin, and a floor at expected cost |
+| `mpp_access.py` | Buys one model answer over MPP with pympp. Refuses to start without a daily cap, a per-call maximum and a session deposit cap; intent `charge` (default) or `session` per upstream service |
+| `mpp_directory.py` | The cached directory listing, its refresh, unpaid 402 quotes, and the pricing table. Cannot pay |
+| `caller.py` | The caller SDK: typed data to sign, a check of what a relayer proposes, and verification of the `JobSettled` event. Opens nothing on-chain |
+
+What pympp provides and what was built on it: pympp does the 402 exchange (`PaymentTransport`), challenge
+and credential encoding, receipts, and the Tempo `charge` and `session` client methods including signing.
+Built here: the single spending gate (pympp's `max_payment` only covers charges, so the gate is the
+`order_challenges` hook: intent, currency, chain and all three limits are checked there and the amount is
+reserved before pympp may pay), the daily ledger, recording each payment's amount and receipt reference,
+keeping an origin allowlist so a redirect is never paid, and treating a failure after a credential was sent
+as spent. Not tested against a real service: every MPP test uses a mocked one.
+
+**Watcher duty.** Signatures carry no time, so the contract honours only what reached the chain: a reveal
+must be on record before the reveal deadline, a trusted answer before `revealDeadline + trustedWindow`, or
+the provider can be settled around and not paid. `ProviderNode.watch()` finds every job the node revealed or
+answered that is not settled five minutes before that deadline (`watch_margin_seconds`; when the job left
+less time, halfway between the reveal and the deadline) and builds the `postReveal` or `postTrustedAnswer`
+transaction for it: `postReveal` with the node's own signed commit and reveal and the counterparty's signed
+commit, to be sent by the provider's own account; `postTrustedAnswer`, which anyone may send. The node holds
+no way to send it. `provider_cli serve` runs the watcher every 15 seconds (`watch_interval_seconds`), simulates
+the call against the configured node, prints the alert between two lines of exclamation marks on stderr,
+logs it at CRITICAL (`vw_client.provider`), and serves all alerts at `GET /v1/alerts` to the holder of the
+access token. An operator, or a script with the provider's key, must send it. Whether a job is settled is read
+from the chain; when the chain cannot be read the job counts as unsettled and the alert is raised.
+`MemorySettlement` mirrors the rules these calls rely on (reasons 17 to 19, `post_reveal`,
+`post_trusted_answer`, `posted_evidence`, `clear_evidence`).
+
+`run_job` gained the ladder (`middle_address`) and the family rule (`families`); without them it behaves as
+before, and the on-chain backends keep using two rungs. `python -m vw_client.selection_eval` reports both.
+
 ## Not done
 
 - `ChainBackend` works on a local Anvil node only, by construction (chain id 31337, unlocked node

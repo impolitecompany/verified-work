@@ -1,0 +1,779 @@
+{
+ "read": "2026-12-15",
+ "how": "Unpaid POST requests with a prompt of about 60 tokens; every amount is read from the WWW-Authenticate challenge of the 402 answer. Nothing was paid, so whether the quoted amount is captured in full or metered down afterwards is not known.",
+ "unit": "base units of a 6-decimal USD token",
+ "quotes": [
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-oss-120b",
+   "max_tokens": 1024,
+   "intent": "charge",
+   "amount": 450,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-oss-120b",
+   "max_tokens": 1024,
+   "intent": "session",
+   "amount": 450,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-oss-120b",
+   "max_tokens": 3000,
+   "intent": "charge",
+   "amount": 1085,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-oss-120b",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 1085,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "deepseek/deepseek-v4-flash",
+   "max_tokens": 1024,
+   "intent": "charge",
+   "amount": 270,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "deepseek/deepseek-v4-flash",
+   "max_tokens": 1024,
+   "intent": "session",
+   "amount": 270,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "deepseek/deepseek-v4-flash",
+   "max_tokens": 3000,
+   "intent": "charge",
+   "amount": 545,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "deepseek/deepseek-v4-flash",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 545,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "google/gemma-3-27b-it",
+   "max_tokens": 1024,
+   "intent": "charge",
+   "amount": 240,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "google/gemma-3-27b-it",
+   "max_tokens": 1024,
+   "intent": "session",
+   "amount": 240,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "google/gemma-3-27b-it",
+   "max_tokens": 3000,
+   "intent": "charge",
+   "amount": 485,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "google/gemma-3-27b-it",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 485,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "mistralai/mistral-small-3.2-24b-instruct",
+   "max_tokens": 1024,
+   "intent": "charge",
+   "amount": 275,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "mistralai/mistral-small-3.2-24b-instruct",
+   "max_tokens": 1024,
+   "intent": "session",
+   "amount": 275,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "mistralai/mistral-small-3.2-24b-instruct",
+   "max_tokens": 3000,
+   "intent": "charge",
+   "amount": 605,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "mistralai/mistral-small-3.2-24b-instruct",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 605,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-6-luna",
+   "max_tokens": 1024,
+   "intent": "charge",
+   "amount": 600,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-6-luna",
+   "max_tokens": 1024,
+   "intent": "session",
+   "amount": 600,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-6-luna",
+   "max_tokens": 3000,
+   "intent": "charge",
+   "amount": 1506,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-6-luna",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 1506,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "anthropic/claude-haiku-5.5",
+   "max_tokens": 1024,
+   "intent": "charge",
+   "amount": 600,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "anthropic/claude-haiku-5.5",
+   "max_tokens": 1024,
+   "intent": "session",
+   "amount": 600,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "anthropic/claude-haiku-5.5",
+   "max_tokens": 3000,
+   "intent": "charge",
+   "amount": 1506,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "anthropic/claude-haiku-5.5",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 1506,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "anthropic/claude-sonnet-5.5",
+   "max_tokens": 1024,
+   "intent": "charge",
+   "amount": 12000,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "anthropic/claude-sonnet-5.5",
+   "max_tokens": 1024,
+   "intent": "session",
+   "amount": 12000,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "anthropic/claude-sonnet-5.5",
+   "max_tokens": 3000,
+   "intent": "charge",
+   "amount": 30124,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "anthropic/claude-sonnet-5.5",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 30124,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-oss-120b",
+   "max_tokens": null,
+   "intent": "charge",
+   "amount": 450,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-oss-120b",
+   "max_tokens": null,
+   "intent": "session",
+   "amount": 450,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-oss-120b",
+   "max_tokens": 1024,
+   "intent": "charge",
+   "amount": 554,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-oss-120b",
+   "max_tokens": 1024,
+   "intent": "session",
+   "amount": 554,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "anthropic/claude-sonnet-5.5",
+   "max_tokens": 1024,
+   "intent": "charge",
+   "amount": 14370,
+   "currencies": [
+    "0x20c0000000000000000000000000000000000000",
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openrouter",
+   "url": "https://openrouter.mpp.tempo.xyz/v1/chat/completions",
+   "model": "anthropic/claude-sonnet-5.5",
+   "max_tokens": 1024,
+   "intent": "session",
+   "amount": 14370,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "anthropic-chat",
+   "url": "https://anthropic.mpp.tempo.xyz/v1/chat/completions",
+   "model": "anthropic/claude-haiku-5.5",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 1732,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "anthropic-chat",
+   "url": "https://anthropic.mpp.tempo.xyz/v1/chat/completions",
+   "model": "anthropic/claude-sonnet-5.5",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 34643,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "anthropic-chat",
+   "url": "https://anthropic.mpp.tempo.xyz/v1/chat/completions",
+   "model": "claude-haiku-5-5",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 1732,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "anthropic-chat",
+   "url": "https://anthropic.mpp.tempo.xyz/v1/chat/completions",
+   "model": "claude-sonnet-5-5",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 34636,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "anthropic-messages",
+   "url": "https://anthropic.mpp.tempo.xyz/v1/messages",
+   "model": "claude-haiku-5-5",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 1732,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "anthropic-messages",
+   "url": "https://anthropic.mpp.tempo.xyz/v1/messages",
+   "model": "claude-sonnet-5-5",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 34636,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openai",
+   "url": "https://openai.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-6-luna",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 1506,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openai",
+   "url": "https://openai.mpp.tempo.xyz/v1/chat/completions",
+   "model": "gpt-6-luna",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 1506,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "openai",
+   "url": "https://openai.mpp.tempo.xyz/v1/chat/completions",
+   "model": "openai/gpt-oss-120b",
+   "max_tokens": 3000,
+   "intent": "session",
+   "amount": 1085,
+   "currencies": [
+    "0x20c0000000000000000000006a37da5c996874be",
+    "0x20c000000000000000000000b9537d11c60e8b50",
+    "0x20c000000000000000000000f37de3740adec032"
+   ],
+   "recipient": "0xca4e835F803cB0b7C428222B3A3B98518d4779Fe",
+   "fee_sponsored": true,
+   "chain_id": 4217
+  },
+  {
+   "service": "deepseek",
+   "url": "https://deepseek.mpp.paywithlocus.com/deepseek/chat",
+   "model": "deepseek-chat",
+   "max_tokens": 3000,
+   "intent": "charge",
+   "amount": 14946,
+   "currencies": [
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0x060b0fB0Be9d90557577B3AEE480711067149Ff0",
+   "fee_sponsored": false,
+   "chain_id": 4217
+  },
+  {
+   "service": "deepseek",
+   "url": "https://deepseek.mpp.paywithlocus.com/deepseek/chat",
+   "model": "deepseek-chat",
+   "max_tokens": 256,
+   "intent": "charge",
+   "amount": 4080,
+   "currencies": [
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0x060b0fB0Be9d90557577B3AEE480711067149Ff0",
+   "fee_sponsored": false,
+   "chain_id": 4217
+  },
+  {
+   "service": "mistral",
+   "url": "https://mistral.mpp.paywithlocus.com/mistral/chat",
+   "model": "mistral-small-latest",
+   "max_tokens": 3000,
+   "intent": "charge",
+   "amount": 10423,
+   "currencies": [
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0x060b0fB0Be9d90557577B3AEE480711067149Ff0",
+   "fee_sponsored": false,
+   "chain_id": 4217
+  },
+  {
+   "service": "mistral",
+   "url": "https://mistral.mpp.paywithlocus.com/mistral/chat",
+   "model": "mistral-small-latest",
+   "max_tokens": 256,
+   "intent": "charge",
+   "amount": 8000,
+   "currencies": [
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0x060b0fB0Be9d90557577B3AEE480711067149Ff0",
+   "fee_sponsored": false,
+   "chain_id": 4217
+  },
+  {
+   "service": "groq",
+   "url": "https://groq.mpp.paywithlocus.com/groq/chat",
+   "model": "openai/gpt-oss-120b",
+   "max_tokens": 3000,
+   "intent": "charge",
+   "amount": 10423,
+   "currencies": [
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0x060b0fB0Be9d90557577B3AEE480711067149Ff0",
+   "fee_sponsored": false,
+   "chain_id": 4217
+  },
+  {
+   "service": "groq",
+   "url": "https://groq.mpp.paywithlocus.com/groq/chat",
+   "model": "openai/gpt-oss-120b",
+   "max_tokens": 256,
+   "intent": "charge",
+   "amount": 8000,
+   "currencies": [
+    "0x20c000000000000000000000b9537d11c60e8b50"
+   ],
+   "recipient": "0x060b0fB0Be9d90557577B3AEE480711067149Ff0",
+   "fee_sponsored": false,
+   "chain_id": 4217
+  }
+ ]
+}

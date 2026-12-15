@@ -283,6 +283,24 @@ def test_selection_eval_on_a_small_synthetic_slice() -> None:
     assert any(line.startswith("held out") for line in selection_eval.lines(results))
 
 
+def test_selection_eval_measures_the_ladder_and_the_family_rule_when_the_middle_model_is_recorded() -> None:
+    data = synthetic_data()
+    assert "three_rungs" not in selection_eval.evaluate(data, seeds=1)["ladder"]["cold_start"]
+    middle = selection_eval.MIDDLE_MODEL
+    # The middle model is right on type x and has no opinion worth anything on type y.
+    data.calls.answers[middle] = {t: (data.truth[t] if kind == "x" else f"middle-{t}") for t, kind in data.types.items()}
+    data.calls.usd[middle] = dict.fromkeys(data.types, 0.003)
+    ladder = selection_eval.evaluate(data, seeds=3)["ladder"]
+    assert set(ladder["cold_start"]) == {"two_rungs", "two_rungs_cross_family", "three_rungs", "three_rungs_cross_family"}
+    for name, summary in ladder["cold_start"].items():
+        assert summary["correct_share"]["mean"] == 1.0, name
+    three = ladder["cold_start"]["three_rungs"]
+    # A disagreement costs the middle call, plus the trusted call when the middle answer matches neither.
+    disagreed = 1 - three["agreed_share"]["mean"]
+    assert 0.002 + 0.003 * disagreed <= three["cost_per_job_usd"]["mean"] <= 0.002 + 0.013 * disagreed + 1e-12
+    assert any("three_rungs_cross_family" in line for line in selection_eval.lines(selection_eval.evaluate(data, seeds=1)))
+
+
 def test_selection_eval_main_reports_missing_data(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert selection_eval.main(["--calls", str(tmp_path / "absent.jsonl")]) == 1
     assert "not found" in capsys.readouterr().out

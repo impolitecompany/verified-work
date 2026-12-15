@@ -1,0 +1,364 @@
+"""The provider protocol: what a relayer and a provider say to each other over HTTP.
+
+Version `vw-provider/1`. JSON bodies; addresses, hashes and signatures are 0x-prefixed hex; amounts
+are decimal strings in the settlement token's base units. A provider is identified by the address of
+the key it signs with. The settlement messages it signs (ProviderCommit, ProviderReveal,
+TrustedAnswer) are the contract's and live in `settlement.py`; the two messages defined here (Quote
+and ProviderRegistration) are off-chain only and use their own EIP-712 domain, so a signature on one
+can never be replayed as a settlement message.
+
+    GET  /v1/provider   who the provider is: address, roles, task classes, vendor family
+    POST /v1/quote      {task_class}                                   -> a signed Quote
+    POST /v1/commit     {authorization, caller_signature, prompt, task_class}
+                                                                       -> price, commitment, ProviderCommit signature
+    POST /v1/reveal     {job_key, counterparty: {price, commitment, signature}}
+                                                                       -> answer, answer_hash, salt, ProviderReveal signature
+    POST /v1/trusted    {authorization, caller_signature, prompt, commits: {a, b}}
+                                                                       -> answer, answer_hash, price, TrustedAnswer signature
+                                                                          over both low-cost commitments
+    POST /v1/settled    {job_key}                                      -> a hint that the job was settled; the provider
+                                                                          checks the settlement itself
+
+Errors are `{"error": {"code": ..., "message": ...}}` with a 4xx or 5xx status.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from .canonical import keccak256
+from .model import Address
+from .settlement import Domain, JobAuthorization, from_hex, to_hex, word
+
+PROTOCOL = "vw-provider/1"
+MARKET_DOMAIN_NAME = "VerifiedWorkMarket"
+ROLES = ("low_cost", "trusted")
+
+_DOMAIN_TYPEHASH = keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
+QUOTE_TYPE = "Quote(address provider,bytes32 taskClass,address token,uint256 price,uint256 validUntil)"
+REGISTRATION_TYPE = (
+    "ProviderRegistration(address provider,bytes32 endpointHash,bytes32 taskClassesHash,bytes32 rolesHash,"
+    "bytes32 familyHash,uint256 issuedAt,bytes32 accessTokenHash)"
+)
+QUOTE_TYPEHASH = keccak256(QUOTE_TYPE.encode())
+REGISTRATION_TYPEHASH = keccak256(REGISTRATION_TYPE.encode())
+
+
+class ProtocolError(Exception):
+    """The other side answered with an error, or with something that is not the protocol."""
+
+    def __init__(self, code: str, message: str = "", status: int = 0) -> None:
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+def market_digest(domain: Domain, struct_hash: bytes) -> bytes:
+    """The digest of an off-chain market message: same chain and contract, a different domain name."""
+    separator = keccak256(
+        _DOMAIN_TYPEHASH
+        + keccak256(MARKET_DOMAIN_NAME.encode())
+        + keccak256(b"1")
+        + word(domain.chain_id)
+        + word(domain.verifying_contract)
+    )
+    return keccak256(b"\x19\x01" + separator + struct_hash)
+
+
+def _list_hash(values: Sequence[str]) -> bytes:
+    return keccak256(",".join(sorted(values)).encode())
+
+
+def _upstream(data: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+    """The optional `upstream` object of a reply: service, intent, reference, amount, as the provider states them.
+    It is not signed and proves nothing by itself; a reference can be checked on the chain it names."""
+    raw = data.get("upstream")
+    if not isinstance(raw, dict):
+        return ()
+    return tuple(sorted((str(key)[:40], str(value)[:200]) for key, value in raw.items()))[:12]
+
+
+@dataclass(frozen=True)
+class Quote:
+    """A provider's standing bid for a task class, signed, valid until a time."""
+
+    provider: Address
+    task_class: bytes
+    token: Address
+    price: int
+    valid_until: int
+    signature: bytes = b""
+
+    def digest(self, domain: Domain) -> bytes:
+        struct = keccak256(
+            QUOTE_TYPEHASH
+            + word(self.provider)
+            + word(self.task_class)
+            + word(self.token)
+            + word(self.price)
+            + word(self.valid_until)
+        )
+        return market_digest(domain, struct)
+
+    def to_json(self) -> dict[str, str]:
+        return {
+            "provider": to_hex(self.provider),
+            "task_class": to_hex(self.task_class),
+            "token": to_hex(self.token),
+            "price": str(self.price),
+            "valid_until": str(self.valid_until),
+            "signature": to_hex(self.signature),
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> Quote:
+        return cls(
+            from_hex(data["provider"], 20), from_hex(data["task_class"], 32), from_hex(data["token"], 20),
+            int(data["price"]), int(data["valid_until"]), from_hex(data["signature"]),
+        )  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Registration:
+    """A provider announcing itself to a relayer, signed by the provider's key."""
+
+    provider: Address
+    endpoint: str
+    task_classes: tuple[str, ...]
+    roles: tuple[str, ...]
+    family: str
+    issued_at: int
+    signature: bytes = b""
+    # The bearer token the relayer must send with every request to this provider. Its hash is signed, the
+    # token itself travels only in the registration body (over https) and is never part of a repr.
+    access_token: str = field(default="", repr=False)
+
+    def digest(self, domain: Domain) -> bytes:
+        struct = keccak256(
+            REGISTRATION_TYPEHASH
+            + word(self.provider)
+            + keccak256(self.endpoint.encode())
+            + _list_hash(self.task_classes)
+            + _list_hash(self.roles)
+            + keccak256(self.family.encode())
+            + word(self.issued_at)
+            + keccak256(self.access_token.encode())
+        )
+        return market_digest(domain, struct)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "provider": to_hex(self.provider),
+            "endpoint": self.endpoint,
+            "task_classes": list(self.task_classes),
+            "roles": list(self.roles),
+            "family": self.family,
+            "issued_at": str(self.issued_at),
+            "signature": to_hex(self.signature),
+            "access_token": self.access_token,
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> Registration:
+        return cls(
+            from_hex(data["provider"], 20), str(data["endpoint"]), tuple(str(c) for c in data["task_classes"]),
+            tuple(str(r) for r in data["roles"]), str(data.get("family", "")), int(data["issued_at"]),
+            from_hex(data["signature"]), str(data.get("access_token") or ""),
+        )  # fmt: skip
+
+
+@dataclass(frozen=True)
+class CommitReply:
+    job_key: bytes
+    price: int
+    commitment: bytes
+    signature: bytes
+    upstream: tuple[tuple[str, str], ...] = ()  # optional, unsigned: how the provider bought this answer
+
+    def to_json(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "job_key": to_hex(self.job_key),
+            "price": str(self.price),
+            "commitment": to_hex(self.commitment),
+            "signature": to_hex(self.signature),
+        }
+        if self.upstream:
+            out["upstream"] = dict(self.upstream)
+        return out
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> CommitReply:
+        return cls(
+            from_hex(data["job_key"], 32), int(data["price"]), from_hex(data["commitment"], 32),
+            from_hex(data["signature"]), _upstream(data),
+        )  # fmt: skip
+
+
+@dataclass(frozen=True)
+class RevealReply:
+    job_key: bytes
+    answer: str
+    answer_hash: bytes
+    salt: bytes
+    price: int
+    signature: bytes
+
+    def to_json(self) -> dict[str, str]:
+        return {
+            "job_key": to_hex(self.job_key),
+            "answer": self.answer,
+            "answer_hash": to_hex(self.answer_hash),
+            "salt": to_hex(self.salt),
+            "price": str(self.price),
+            "signature": to_hex(self.signature),
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> RevealReply:
+        return cls(
+            from_hex(data["job_key"], 32), str(data["answer"]), from_hex(data["answer_hash"], 32),
+            from_hex(data["salt"], 32), int(data["price"]), from_hex(data["signature"]),
+        )  # fmt: skip
+
+
+@dataclass(frozen=True)
+class TrustedReply:
+    job_key: bytes
+    answer: str
+    answer_hash: bytes
+    price: int
+    signature: bytes
+    upstream: tuple[tuple[str, str], ...] = ()
+
+    def to_json(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "job_key": to_hex(self.job_key),
+            "answer": self.answer,
+            "answer_hash": to_hex(self.answer_hash),
+            "price": str(self.price),
+            "signature": to_hex(self.signature),
+        }
+        if self.upstream:
+            out["upstream"] = dict(self.upstream)
+        return out
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> TrustedReply:
+        return cls(
+            from_hex(data["job_key"], 32), str(data["answer"]), from_hex(data["answer_hash"], 32),
+            int(data["price"]), from_hex(data["signature"]), _upstream(data),
+        )  # fmt: skip
+
+
+@dataclass(frozen=True)
+class ProviderInfo:
+    address: Address
+    roles: tuple[str, ...]
+    task_classes: tuple[str, ...]
+    family: str
+    chain_id: int
+    settlement: Address
+    token: Address
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "protocol": PROTOCOL,
+            "address": to_hex(self.address),
+            "roles": list(self.roles),
+            "task_classes": list(self.task_classes),
+            "family": self.family,
+            "chain_id": self.chain_id,
+            "settlement": to_hex(self.settlement),
+            "token": to_hex(self.token),
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> ProviderInfo:
+        if data.get("protocol") != PROTOCOL:
+            raise ProtocolError("wrong_protocol", f"expected {PROTOCOL}")
+        return cls(
+            from_hex(data["address"], 20), tuple(data["roles"]), tuple(data["task_classes"]), str(data["family"]),
+            int(data["chain_id"]), from_hex(data["settlement"], 20), from_hex(data["token"], 20),
+        )  # fmt: skip
+
+
+class ProviderClient:
+    """What a relayer uses to talk to one provider. It parses replies and checks nothing else: every
+    signature a provider returns is verified by the relayer against the contract's rules."""
+
+    def __init__(self, endpoint: str, http: Any, timeout: float = 120.0, token: str = "") -> None:
+        self._headers = {"Authorization": f"Bearer {token}"} if token else {}
+        self.endpoint = endpoint.rstrip("/")
+        self._http = http  # an httpx.Client, or anything with the same get/post
+        self._timeout = timeout
+
+    def _request(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            if method == "GET":
+                response = self._http.get(self.endpoint + path, timeout=self._timeout, headers=self._headers)
+            else:
+                url = self.endpoint + path
+                response = self._http.post(url, json=body, timeout=self._timeout, headers=self._headers)
+            data = response.json()
+        except ProtocolError:
+            raise
+        except Exception as error:  # noqa: BLE001 - an unreachable or garbled provider is one failure mode
+            raise ProtocolError("unreachable", type(error).__name__) from None
+        if not isinstance(data, dict):
+            raise ProtocolError("bad_reply", "the reply is not a JSON object", response.status_code)
+        if response.status_code >= 400 or "error" in data:
+            raw_error = data.get("error")
+            error_body: dict[str, Any] = raw_error if isinstance(raw_error, dict) else {}
+            raise ProtocolError(
+                str(error_body.get("code", "error")), str(error_body.get("message", "")), response.status_code
+            )
+        return data
+
+    def _parse(self, parser: Any, data: dict[str, Any]) -> Any:
+        try:
+            return parser(data)
+        except ProtocolError:
+            raise
+        except (KeyError, TypeError, ValueError) as error:
+            raise ProtocolError("bad_reply", type(error).__name__) from None
+
+    def info(self) -> ProviderInfo:
+        return self._parse(ProviderInfo.from_json, self._request("GET", "/v1/provider"))  # type: ignore[no-any-return]
+
+    def quote(self, task_class: str) -> Quote:
+        return self._parse(Quote.from_json, self._request("POST", "/v1/quote", {"task_class": task_class}))  # type: ignore[no-any-return]
+
+    def commit(self, auth: JobAuthorization, caller_signature: bytes, prompt: str, task_class: str) -> CommitReply:
+        body = _job_body(auth, caller_signature, prompt, task_class)
+        return self._parse(CommitReply.from_json, self._request("POST", "/v1/commit", body))  # type: ignore[no-any-return]
+
+    def reveal(self, job_key: bytes, counterparty: CommitReply) -> RevealReply:
+        body = {"job_key": to_hex(job_key), "counterparty": counterparty.to_json()}
+        return self._parse(RevealReply.from_json, self._request("POST", "/v1/reveal", body))  # type: ignore[no-any-return]
+
+    def trusted(
+        self, auth: JobAuthorization, caller_signature: bytes, prompt: str, task_class: str,
+        commit_a: CommitReply, commit_b: CommitReply,
+    ) -> TrustedReply:  # fmt: skip
+        body = _job_body(auth, caller_signature, prompt, task_class)
+        body["commits"] = {"a": commit_a.to_json(), "b": commit_b.to_json()}
+        return self._parse(TrustedReply.from_json, self._request("POST", "/v1/trusted", body))  # type: ignore[no-any-return]
+
+    def settled(self, job_key: bytes) -> None:
+        """Best effort: a provider that cannot be told still finds out from the settlement itself."""
+        try:
+            self._request("POST", "/v1/settled", {"job_key": to_hex(job_key)})
+        except ProtocolError:
+            pass
+
+
+def _job_body(auth: JobAuthorization, caller_signature: bytes, prompt: str, task_class: str) -> dict[str, Any]:
+    return {
+        "authorization": auth.to_json(),
+        "caller_signature": to_hex(caller_signature),
+        "prompt": prompt,
+        "task_class": task_class,
+    }

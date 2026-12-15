@@ -14,6 +14,18 @@ dependencies = [
 chain = [
     "web3>=7,<8",
 ]
+# The provider market: settlement messages, the provider protocol and reference server, the caller SDK.
+market = [
+    "coincurve>=20",  # eth-keys uses it when present: signing and recovery about 50 times faster
+    "eth-account>=0.13",
+    "eth-abi>=5",
+    "httpx>=0.27",
+    "starlette>=0.40",
+]
+# Buying model answers from MPP directory services (vw_client.mpp_access).
+mpp = [
+    "pympp[tempo]>=0.32,<0.33",
+]
 
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14.0"]
@@ -22,6 +34,15 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "coincurve>=20",
+    "eth-account>=0.13",
+    "eth-abi>=5",
+    "httpx>=0.27",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+    "pympp[tempo]>=0.32,<0.33",
+    "mypy>=1.11",
+    "ruff>=0.6",
 ]
 chain = [
     "web3>=7,<8",

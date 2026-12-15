@@ -77,8 +77,10 @@ What a deployment has to provide:
 Storage is behind one small interface (`db.py`): SQLite by default, Postgres (psycopg 3) when the URL
 says so. Every statement is written once, in SQL both accept, so the SQLite tests exercise the SQL
 that Postgres runs. The tests in `tests/test_backends.py` run on both engines and skip the Postgres
-half unless `VW_TEST_POSTGRES_URL` names a local server. Tables are created at startup; there are no
-migrations. On Postgres the service keeps one connection, reopens it if the server drops it, and takes
+half unless `VW_TEST_POSTGRES_URL` names a local server. Tables are created at startup. Columns added to
+the market tables after their first release are listed in `market_store.MIGRATIONS` and added at startup to a
+database that lacks them (`ALTER TABLE .. ADD COLUMN`, each probed and added in its own transaction, tested
+on both engines); nothing else is migrated. On Postgres the service keeps one connection, reopens it if the server drops it, and takes
 one advisory lock per write transaction, so check-then-write steps (rate windows, training caps) stay
 exact across connections. `/healthz` returns 503 while the database does not answer.
 
@@ -246,7 +248,7 @@ writes to the environment.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `VW_MODE` | `recorded` | `recorded` or `live`. Live must be asked for explicitly |
+| `VW_MODE` | `recorded` | `recorded`, `live` or `market` (see Market mode). Live and market must be asked for explicitly |
 | `VW_DB_PATH` | `vw_service.sqlite3` | SQLite file, used when no database URL is given |
 | `VW_DATABASE_URL`, else `DATABASE_URL` | none | `postgres://`, `postgresql://` or `sqlite:///PATH`. Holds a password: it is never logged |
 | `AGENT_ECONOMY_DIR` | sibling `agent-economy` | read by `vw_client.replay`: where the recorded calls live |
@@ -392,6 +394,406 @@ Placeholder:
 - No audit sampling, no batched lane, no chain backend, no metrics endpoint, no schema migrations, no
   connection pool, no external review. The image has been built and run locally only; it has not been
   deployed anywhere.
+
+## Market mode (`VW_MODE=market`)
+
+In market mode the service is a relayer for an open provider market that settles through the
+`WorkSettlement` contract (`../settlement`). It holds no model keys and calls no model: registered
+providers answer, and the contract pays a provider only when its answer equals the final answer.
+Nothing in this package can send a transaction or make a payment for settlement; with the chain backend
+it builds and simulates transactions and hands them, unsigned, to an operator.
+
+```
+caller ── POST /v1/answers ──> relayer ── signed quotes, commit, reveal ──> providers (HTTP, vw-provider/1)
+                                  │                                           │ wrapped providers buy each
+                                  │ pullAndSettleBatch (unsigned, simulated)  │ answer upstream over MPP
+                                  ▼                                           ▼
+                             operator sends ──> WorkSettlement on Tempo   MPP directory services
+```
+
+### Two ways to pay
+
+1. **API key (custodial convenience).** `POST /v1/answers` with `Authorization: Bearer <key>`. The service
+   signs the job authorizations from a caller account whose key the service holds
+   (`VW_MARKET_CUSTODIAL_KEY`), and debits the key's credit for what the contract charges. **This path is
+   custodial**: the credit behind an API key is a number in this service's database, the on-chain credit
+   belongs to the service's own account, and you are trusting the operator for both. It exists so that a
+   caller without a wallet can try the service.
+2. **Caller-signed (non-custodial).** The caller opens a Tempo channel whose payee is the contract, locks its
+   credit, asks `POST /v1/jobs` for the job authorizations, checks and signs them, and sends them to
+   `POST /v1/answers` (optionally with a channel voucher, or to `POST /v1/vouchers`). The contract charges the
+   caller's own credit; the service never holds a key that can spend it. `vw_client.caller` builds the typed
+   data, checks what the relayer proposed (`CallerAccount.check`), and verifies the `JobSettled` event
+   against the authorization and the answer (`verify_settlement`). It opens nothing on-chain itself.
+
+A request with neither gets `402` with a `WWW-Authenticate: Payment` challenge (method `tempo`, intent
+`session`, recipient = the contract) and a pointer to `/v1/jobs`. Note that this challenge describes the
+channel to open; a stock MPP client cannot yet complete the payment with an `Authorization: Payment`
+credential (see `directory-listing/PR.md`).
+
+### What the caller is charged
+
+- **No answer: nothing.** When the pair disagrees and no trusted answer decides the job, the contract
+  settles it as unresolved with a charge of zero. The custodial path holds `max_price` on the key while the
+  job runs and releases all of it.
+- **Agreement:** the two low-cost prices plus the fee. **Resolved:** the deciding provider's price, plus each
+  low-cost provider whose answer equals the final answer, plus the fee. A provider whose answer does not
+  match is not paid, whatever it spent upstream.
+- **Never more than the budget** in the signed authorization (`max_price` on the custodial path).
+- **Refunds and partial captures.** There are none after settlement: a settled job is final. Before
+  settlement nothing has been captured, so there is nothing to refund on-chain. On the custodial path the
+  key is debited when the answer is returned; if the settlement is later rejected by the contract or
+  expires unsent, the key is credited back in full (`refund:<receipt>` in the ledger). Upstream, a wrapped
+  provider that pays for a model call and gets no usable answer bears that cost itself; it is priced into
+  its bid through the pass rate.
+
+### The three-rung ladder on a two-plus-one contract
+
+The contract knows two low-cost providers and one trusted provider per job. The ladder (two low-cost, then
+a mid-priced model, then the top model) is run as up to two ordinary jobs over the same pair:
+
+1. Authorization 1 names the **middle** provider as `trustedProvider`. If the pair agrees it settles as
+   Agreed. If not, the middle provider answers; if its answer equals one of the two revealed answers, job 1
+   settles as Escalated and the middle provider and the matching low-cost provider are paid.
+2. If the middle answer matches neither, job 1 is **not settled** (its nonce stays unused and it lapses at
+   expiry; nobody is paid for it), and authorization 2, same pair, names the **top** provider. The low-cost
+   providers sign fresh commits and reveals for the new job key and reuse the answer they already bought.
+
+Both the middle and the top provider must be on the contract's trusted allowlist. No contract change is
+needed for this. Two weaknesses follow from doing it off-chain: "the middle answer counts only if it matches
+a low-cost answer" is enforced by the relayer, not the contract; and authorization 1 stays valid until it
+expires, so whoever holds the signatures (a low-cost provider together with the middle provider) could
+settle job 1 as well. The caller's exposure is bounded by the two budgets it signed. The smallest contract
+change that closes both: add `midProvider` and `maxPriceMid` to `JobAuthorization` and `priceMid, midHash,
+midSig` to `Settlement`, with the rule "the mid answer decides only if its hash equals a revealed low-cost
+hash; otherwise a trusted answer is required".
+
+The vendor-family rule (`VW_MARKET_CROSS_FAMILY`, default on) never pairs two low-cost providers of the same
+declared family. The family is the provider's own signed claim in its registration; the operator checks it
+when approving.
+
+### Providers
+
+A provider is an HTTP server speaking `vw-provider/1` (specified in `vw_client/provider_protocol.py`; the
+reference server is `vw_client/provider_server.py`, run with `python -m vw_client.provider_cli`):
+
+| Call | Purpose |
+|---|---|
+| `GET /v1/provider` | address, roles, task classes, family, chain, contract, token |
+| `POST /v1/quote` | a signed price for a task class, valid for a few minutes (a standing bid) |
+| `POST /v1/commit` | the job authorization and prompt in; a signed `ProviderCommit` out. The answer is bought here |
+| `POST /v1/reveal` | the other provider's signed commit in; a signed `ProviderReveal` and the answer out |
+| `POST /v1/trusted` | both signed commits in; a signed `TrustedAnswer` over both commitments and the answer out |
+| `POST /v1/settled` | a hint that a job settled, so the provider can update its pass rate |
+
+Registration is `POST /v1/providers` with address, endpoint, task classes, roles and family, signed by the
+provider's key (EIP-712, domain `VerifiedWorkMarket`). It is kept in this service's database; there is no
+on-chain registry. A new provider waits for `python -m vw_service.admin set-provider --status approved`.
+
+**Wrapped providers** are reference providers the operator runs around a model bought over MPP. Each has its
+own signing key, is paid through the contract like any other provider, and so only earns when its answer
+matches. Its standing bid per task class is `mean upstream cost / observed pass rate x (1 + margin)`, grossed
+up for its half of the fee, with rolling windows for cost and pass rate and a floor at expected cost
+(`vw_client/bids.py`). **Independent providers** are anyone else's servers; model access is pluggable
+(MPP upstream, an OpenAI-compatible endpoint, or recorded answers).
+
+**A provider only works for jobs the contract backs.** A model call costs the provider money, so the
+reference provider refuses to start without a funds check (`allow_unfunded_jobs` exists for tests and
+recorded answers). Before any model call it verifies the caller's signature on the job authorization and
+reads the contract (`eth_call` only): the caller's credit covers the budget on top of its other open jobs,
+the credit is locked until the job's expiry, the trusted provider is allowlisted, the fee is within
+`maxFeeBps`, the nonce is unused; if the contract cannot be read, the job is refused. It accepts requests
+only with the access token it put into its signed registration (the registration signs the token's hash),
+so only relayers it registered with can give it work; this service stores that token and sends it only to
+that provider. It also limits new jobs per caller per minute and caps what one caller's unsettled jobs
+could owe it.
+
+**Provider endpoints are untrusted input.** The relayer calls URLs that registrants chose, so every request
+goes through `safe_http.py`: https only, the host name is resolved and every address must be a global
+address, the connection is pinned to the checked address (original Host header and TLS server name),
+redirects are never followed, and the check runs on every call, not only at registration. Registration
+answers every probe failure with the same error. `VW_MARKET_ALLOW_LOOPBACK_HTTP=1` allows a literal
+`127.0.0.1` or `localhost` for local development and tests only.
+
+### Upstream payments: charge or session
+
+Each wrapped provider's upstream is configured with an `intent`. The default is **charge**.
+
+| | charge (default) | session |
+|---|---|---|
+| On-chain | one payment transaction per model call, about 46,000 gas | two transactions per session (open and close); vouchers in between are signatures, off-chain |
+| Network fee per call, floor (0.6 gwei) | 0.0000276 USD (computed: 46,000 x 0.6e9 / 1e18) | none per call; open 0.000177 USD first time or 0.000034 re-opened, close 0.000048 USD, per session |
+| Network fee per call, cap (12 gwei) | 0.000552 USD (computed) | none per call; open 0.00354 or 0.00067 USD, close 0.00095 USD, per session |
+| Who pays that fee | the challenges of `*.mpp.tempo.xyz` services say `feePayer: true`: the service sponsors it. Locus-run services do not say so: the payer pays | the payer pays for open and close unless sponsored |
+| Latency | every call waits for its payment transaction to be accepted before the model runs | no chain wait per call |
+| Visibility | every model call is a transaction on Tempo that anyone can count | two transactions however many calls |
+| Money at rest | none | a deposit up to the session deposit cap is locked until close |
+| Amount paid | the amount in the challenge, in full. Those quotes are the worst case for `max_tokens` (see the table below), so a short answer still pays for the full limit | not measured; a session can in principle be charged what was used |
+
+The session gas figures are the channel figures measured in `../settlement/README.md`; the 46,000 is the
+owner's figure for one charge and was not measured here. For the 180-task set (about 517 model calls) the
+network fee of charge is about 0.014 USD at the floor and 0.29 USD at the cap in total. The larger cost of
+charge is the last row, not the gas: keep `max_tokens` as low as the task allows.
+
+### Pricing (read on 2026-12-15, nothing was paid)
+
+Labels: **challenge** = read from the `WWW-Authenticate` header of an unpaid request's 402 answer;
+**directory** = read from the public listing at mpp.dev (model services post no per-model price there:
+"dynamic"); **list** = OpenRouter's posted price per million tokens; **computed** = arithmetic on those.
+Prompt of about 60 tokens. Regenerate with `python -m vw_client.mpp_directory table`.
+
+| Model | Service | Intent | max_tokens | Quote, USD (challenge) | Worst case at list price, USD (computed) | Quote / list (computed) |
+|---|---|---|---:|---:|---:|---:|
+| openai/gpt-oss-120b | openrouter | charge | 1024 | 0.000450 | 0.000374 | 1.20 |
+| openai/gpt-oss-120b | openrouter | charge | 3000 | 0.001085 | 0.001085 | 1.00 |
+| deepseek/deepseek-v4-flash | openrouter | charge | 1024 | 0.000270 | 0.000190 | 1.42 |
+| deepseek/deepseek-v4-flash | openrouter | charge | 3000 | 0.000545 | 0.000545 | 1.00 |
+| google/gemma-3-27b-it | openrouter | charge | 1024 | 0.000240 | 0.000169 | 1.42 |
+| google/gemma-3-27b-it | openrouter | charge | 3000 | 0.000485 | 0.000485 | 1.00 |
+| mistralai/mistral-small-3.2-24b-instruct | openrouter | charge | 1024 | 0.000275 | 0.000209 | 1.31 |
+| mistralai/mistral-small-3.2-24b-instruct | openrouter | charge | 3000 | 0.000605 | 0.000605 | 1.00 |
+| openai/gpt-6-luna | openrouter | charge | 1024 | 0.000600 | 0.000518 | 1.16 |
+| openai/gpt-6-luna | openrouter | charge | 3000 | 0.001506 | 0.001506 | 1.00 |
+| anthropic/claude-haiku-5.5 | openrouter | charge | 1024 | 0.000600 | 0.000518 | 1.16 |
+| anthropic/claude-haiku-5.5 | openrouter | charge | 3000 | 0.001506 | 0.001506 | 1.00 |
+| anthropic/claude-sonnet-5.5 | openrouter | charge | 1024 | 0.012000 | 0.010360 | 1.16 |
+| anthropic/claude-sonnet-5.5 | openrouter | charge | 3000 | 0.030124 | 0.030120 | 1.00 |
+| claude-haiku-5-5 | anthropic-chat | session | 3000 | 0.001732 | n/a | n/a |
+| claude-sonnet-5-5 | anthropic-chat | session | 3000 | 0.034636 | n/a | n/a |
+| claude-haiku-5-5 | anthropic-messages | session | 3000 | 0.001732 | n/a | n/a |
+| claude-sonnet-5-5 | anthropic-messages | session | 3000 | 0.034636 | n/a | n/a |
+| openai/gpt-6-luna | openai | session | 3000 | 0.001506 | 0.001506 | 1.00 |
+| openai/gpt-oss-120b | openai | session | 3000 | 0.001085 | 0.001085 | 1.00 |
+| deepseek-chat | deepseek | charge | 3000 | 0.014946 | n/a | n/a |
+| deepseek-chat | deepseek | charge | 256 | 0.004080 | n/a | n/a |
+| mistral-small-latest | mistral | charge | 3000 | 0.010423 | n/a | n/a |
+| mistral-small-latest | mistral | charge | 256 | 0.008000 | n/a | n/a |
+| openai/gpt-oss-120b | groq | charge | 3000 | 0.010423 | 0.001085 | 9.60 |
+| openai/gpt-oss-120b | groq | charge | 256 | 0.008000 | 0.000098 | 82.00 |
+
+Read from it: OpenRouter over MPP quotes exactly the worst case at list price (no markup) at 3,000 tokens,
+and applies a minimum at small limits. The `anthropic` service quotes 15% above OpenRouter for the same
+models and offers session only. The Locus-run services (`deepseek`, `mistral`, `groq`) quote 10 to 80 times
+the list worst case and take USDC.e only. Offline cost per job on the recorded task set, for comparison
+(computed from recorded token usage at list prices): 0.0012 USD (ladder), 0.0018 USD (ladder, cross-family),
+0.0024 USD (best two-rung), 0.0054 USD (trusted model alone). Whether a charge can cost less than its quote
+is unknown until one is paid.
+
+### Measured through this code (recorded answers, n = 180, nothing paid)
+
+Selection and ladder through `run_job` (`python -m vw_client.selection_eval --seeds 20`):
+
+| | Cold start: USD per job | correct | Half and half, held out: USD per job | correct | Offline analysis |
+|---|---:|---:|---:|---:|---|
+| two rungs | 0.00314 | 98.2% | 0.00269 | 98.3% | 0.0024 (best pair, hindsight: 0.00236 here) |
+| two rungs, cross-family | 0.00401 | 98.2% | 0.00379 | 98.2% | |
+| three rungs | 0.00161 | 98.9% | 0.00136 | 98.9% | 0.0012 at 98.9% |
+| three rungs, cross-family | 0.00224 | 99.2% | 0.00208 | 99.4% | 0.0018 at 99.4% |
+| trusted model alone | 0.0054 | 97.2% | | | 0.0054 |
+
+Accuracy agrees with the offline analysis. Cost through the real code is 13 to 16% higher for the ladder,
+because selection has to learn which pair to use instead of knowing it.
+
+The whole market (`tests/test_market_integration.py`: a relayer and five provider servers on localhost,
+three low-cost models of three families, haiku as the middle rung, sonnet as the trusted provider, every
+task through signed quotes, commit, reveal and settlement into the in-memory mirror of the contract):
+180 of 180 jobs settled, 58 agreed, 87 decided by the middle provider, 35 by the trusted provider, 99.4%
+correct. Model cost 0.00230 USD per job; the caller was charged 0.00311 USD per job (provider margins and
+the 2% fee); fees to the treasury 0.0108 USD. The books balance to the unit and no bid was ever below
+expected cost. Provider profit over the run: gpt-oss-120b +0.0098 USD, deepseek-v4-flash -0.0004,
+gemma-3-27b-it -0.0049 (its pass rate on one class is 12%; its bid there rose from the prior as that was
+observed, and it lost money while it did), haiku +0.0218, sonnet +0.1084.
+
+### Proofs, statistics and origin
+
+Every job is recorded with the references that prove it, and `GET /v1/receipts/{id}` returns them under
+`proofs`: the job keys, the channel id when a voucher came with the request, the settlement batch and, once
+an operator has recorded it, the settlement transaction hash, and for each provider call the upstream
+payment (service, intent, amount, and the reference from the payment receipt: the transaction hash for a
+charge). Upstream references are what the provider reported in its reply; they are not signed, and are
+shown only for wrapped providers.
+
+`GET /v1/stats` is public, unauthenticated and cacheable (`Cache-Control: public, max-age=60`), and the same
+numbers are under `stats` in `/v1/info`: jobs settled, share agreed, upstream MPP payments and their value
+by directory service, distinct providers paid (wrapped and independent apart), distinct callers, settlement
+transactions and total value settled, for 24 hours, 7 days and all time. They are computed only from
+recorded jobs. Every job has an `origin`: `third_party`, `trial` (free runs through `/v1/try`) or `operator`
+(API keys in `VW_MARKET_OPERATOR_KEY_IDS`, callers in `VW_MARKET_OPERATOR_CALLERS`, and every measurement
+run). Each window reports the three apart; operator and trial traffic is never added to the third-party
+numbers. With the chain backend a job counts as settled only after its batch's transaction hash was
+recorded and its `JobSettled` event was read back from the chain. With the in-memory backend
+`real_settlement` is false. There is no feature that generates traffic.
+
+### Configuration (market mode)
+
+| Variable | Meaning |
+|---|---|
+| `VW_MODE=market` | turns market mode on |
+| `VW_MARKET_SETTLEMENT_ADDRESS` | the `WorkSettlement` proxy. Tempo testnet: `0x109dfe04AADf891C3F3445C5395B5577c0b58aAd` |
+| `VW_MARKET_BACKEND` | `chain` (default) or `memory` (local trials; settles nothing real) |
+| `VW_MARKET_RPC_URL` | JSON-RPC URL, chain backend. Only chains 31337 and 42431 are accepted; mainnet is refused in code |
+| `VW_MARKET_TOKEN` | settlement token, default OUSD `0x20c0000000000000000000006a37da5c996874be` |
+| `VW_MARKET_CUSTODIAL_KEY_ENV` | the NAME of the variable holding the custodial caller key (default `VW_MARKET_CUSTODIAL_KEY`). Unset key: no custodial path and no trials |
+| `VW_MARKET_AUTO_APPROVE` | approve registrations without an operator (default off) |
+| `VW_MARKET_CROSS_FAMILY`, `VW_MARKET_LADDER` | default on |
+| `VW_MARKET_OPERATOR_KEY_IDS`, `VW_MARKET_OPERATOR_CALLERS` | the operator's own API keys and caller addresses |
+| `VW_MARKET_FLUSH_INLINE` | simulate a settlement batch after every job (default on) or only on `admin flush` |
+| `VW_MARKET_TOKEN_KEY_ENV` | the NAME of the variable holding the key that encrypts provider access tokens at rest (default `VW_MARKET_TOKEN_KEY`). The key is 64 hex digits (`openssl rand -hex 32`) or base64 of 32 bytes. With the chain backend the service refuses to start without it |
+| `VW_MARKET_WATCH_SECONDS` | how often the service flushes the queue and checks deadlines on its own (default 30; 0: only on requests and `admin flush`) |
+| `VW_MARKET_POST_MARGIN` | seconds before the end of a trusted window at which a still unsettled trusted answer is put on record (default 300) |
+| `VW_MARKET_ALLOW_LOOPBACK_HTTP` | local development only |
+| `MPP_SECRET_KEY` | binds the ids of the 402 challenges this service issues |
+
+Operator loop with the chain backend: `admin list-batches` shows unsigned transactions (a
+`pullAndSettleBatch` per settlement batch, a `pull` per voucher); `admin show-batch --id N` prints one; the
+operator signs and sends it with their own tooling; `admin confirm-batch --id N --tx 0x..` reads the events
+back and marks the jobs settled.
+
+**Trusted answers have a deadline.** From `revealDeadline + trustedWindow` on, the contract accepts a trusted
+answer only if it was put on record with `postTrustedAnswer` before then, and rejects it otherwise
+(`TrustedAnswerLate`). The relayer therefore submits jobs that carry a trusted answer first, the one whose
+window ends soonest at the head of the batch, and five minutes before a window ends it builds
+`postTrustedAnswer` for every such job that is still not settled: with the memory backend it is recorded, with
+the chain backend the unsigned transaction is stored as a batch (`"purpose": "post_trusted_answer"`) and
+logged at level CRITICAL, because the operator must send it before the window ends. Once posted, the answer
+settles until the job expires and the job can no longer be settled as unresolved. A job whose window passed
+with neither is rejected by the contract; a custodial key gets that job's charge back.
+
+**Provider access tokens are encrypted at rest.** A provider's bearer token must be sent back to it on every
+request, so a hash is not enough. It is stored under AES-256-GCM with the key from configuration and the
+provider's address as associated data (`token_vault.py`); a copy of the database alone yields no token, and a
+ciphertext moved to another provider's row does not open. Tokens stored before a key was configured are
+encrypted at the next start. The key is not rotated by this code: to rotate, have providers register again.
+`admin list-providers` needs no key.
+
+### Running on Tempo testnet
+
+One command runs the whole market against the deployed contract (`../settlement/deployments/42431.json`): a
+relayer and five reference providers on localhost answering from the recorded model calls, the on-chain
+preparation, N recorded tasks through the signed protocol with the three-rung ladder, settlement batches,
+withdrawals, the channel close, and a report.
+
+```bash
+# Simulation: every transaction is executed by the node in eth_simulateV1. Nothing is signed for the chain, nothing is sent.
+uv run python -m vw_service.testnet_run --password-file ~/vw-testnet-password \
+    --owner OWNER --caller CALLER --low-cost LOW1 LOW2 LOW3 --middle MIDDLE --trusted TRUSTED --tasks 20
+
+# The same with real transactions on Tempo testnet.
+uv run python -m vw_service.testnet_run --password-file ~/vw-testnet-password \
+    --owner OWNER --caller CALLER --low-cost LOW1 LOW2 LOW3 --middle MIDDLE --trusted TRUSTED --tasks 20 \
+    --send --out testnet-run.json
+
+# A simulation for somebody who holds no key: made-up keys, the owner and a token holder impersonated in the simulation.
+uv run python -m vw_service.testnet_run --ephemeral-keys --tasks 20
+```
+
+The names are Foundry keystore account names (`cast wallet list`, files in `~/.foundry/keystores`); all seven
+share the password in the file. Keys are decrypted in memory with eth-account and never printed, logged or
+written. `OWNER` must be the contract owner if the middle or the trusted provider is not allowlisted yet, and
+it is also the account that submits the relayer's transactions. What the accounts need for `--send`: the
+caller the deposit in OUSD (printed at the start; 0.75 OUSD for 20 tasks at the recorded bids: a budget of
+0.017 per job, two jobs per task for the ladder; 0.05 comes back at the close and the rest, less what the jobs
+charge, stays as the caller's credit) and every account a little of its fee token for gas
+(`--fee-token ADDRESS` sends Tempo transactions that name the fee token; without it plain EIP-1559
+transactions are sent and Tempo picks the account's default).
+
+What it guarantees in code: the node must report chain 42431 and the deployment record must be for 42431,
+checked before any key is read; signing and sending exist only in `testnet_run.py`, check the chain id again
+before every transaction, and are unreachable without `--send`; the JSON-RPC function handed to the relayer's
+backend and to the providers refuses every method except reads and simulations; with `--send` every
+transaction is first dry-run with `eth_call` from its sender and the run stops there if it reverts.
+
+The steps, in order: the owner allowlists the middle and the trusted provider (skipped when already done);
+the caller opens an MPP channel whose payee is the contract and locks its credit until the last job of the
+run can no longer be settled; the relayer pulls a first voucher; tasks run in batches of `--batch-size`; the
+first batch goes out as `pullAndSettleBatch` carrying a second voucher, the others as `settleBatch`; the
+`JobSettled` events are read back and compared with what was computed off-chain, and the run stops before any
+withdrawal if one differs; a job with a missing reveal waits for its reveal deadline (`--reveal-window`,
+600 s), during which the provider that did reveal raises its watcher alert and the runner submits its
+`postReveal`; providers withdraw what they earned; the caller closes the channel and the reserve refunds the
+rest of the deposit. The report lists gas per transaction and per job, the outcome counts, and for every
+party the change of its token balance and of its credit in the contract against what the events say it must
+be, to the unit, including gas fees an account paid in the payment token. The exit code is 0 only if that
+reconciliation is exact.
+
+Two things stay behind after a run, by design: the caller's unspent credit, which is locked until the time
+the report prints (about two hours after the start; the caller can withdraw it afterwards), and jobs that are neither
+settled nor expired (a first ladder job that was dropped; a job with no trusted answer, which can only be
+settled as unresolved after the trusted window).
+
+What the simulation cannot show is printed at the end of every run under "not simulated": signing, nonces,
+fee payment and the fee token, inclusion and receipts, and reading events back with `eth_getLogs`.
+
+To run the pieces separately instead: recorded answers (`"access": {"kind": "recorded", ...}`) or an
+OpenAI-compatible endpoint (`"kind": "openai"`) per provider with `python -m vw_client.provider_cli`, the
+service in market mode with the chain backend, and an operator who sends the unsigned batches.
+
+### The first mainnet measurement
+
+`python -m vw_service.measure` runs the 180 recorded tasks through a relayer and five wrapped providers on
+one machine. Upstream payments are real MPP payments on Tempo mainnet; settlement is the in-memory mirror,
+because the contract is not on mainnet and the chain backend refuses mainnet. Every job is recorded as
+`operator` traffic. What a person must provide:
+
+- a Tempo mainnet wallet key, or a Tempo access key plus the wallet address, in `TEMPO_PRIVATE_KEY` (pympp
+  reads it; this code only checks that it is set, and never prints it);
+- **OUSD** on mainnet (`0x20c0000000000000000000006a37da5c996874be`) in that wallet: **5 USD** is enough.
+  Worst case for 180 tasks at the quotes above is 2.84 USD (computed: 180 x (554 + 270 + 600 + 14,370) base
+  units, every job calling all four models at `max_tokens` 1024); the expected figure is about 0.6 to 0.7 USD
+  (computed from the call counts of the recorded run at those quotes). No separate gas token is needed for
+  `*.mpp.tempo.xyz` services, whose challenges offer fee sponsorship;
+- the recorded task set on the machine (`AGENT_ECONOMY_DIR`).
+
+```bash
+uv run python -m vw_service.measure --dry-run            # first: recorded answers, pays nothing
+uv run python -m vw_service.measure --confirm-spend \
+    --daily-cap-usd 3.00 --per-call-max-usd 0.02 --session-deposit-cap-usd 1.00 \
+    --intent charge --max-tokens 1024 --tasks 180 --out measure-mainnet.json
+```
+
+Without `--confirm-spend` and all three caps it refuses to start. The caps hold for the five providers
+together; a call that would pass a cap is not made and that job ends with no answer. This command has never
+been run in paying mode: the payment path is tested against a mocked MPP service only.
+
+### Open risks
+
+- **Proxy operators.** `openrouter.mpp.tempo.xyz` is a proxy in front of OpenRouter, itself a router. Either
+  can change prices, drop a model or go down, and a wrapped provider's cost and pass rate follow.
+- **Markup and minimums.** None over list price at OpenRouter over MPP today at large token limits; a
+  minimum applies at small ones; 15% at the `anthropic` service; 10 to 80 times at Locus services.
+- **Charge pays the quote.** See above; unverified until a payment is made.
+- **Rate limits.** Not documented for the MPP services and not probed. The measurement run makes one call at
+  a time per provider.
+- **Model availability and identity.** Model ids differ between services (`anthropic/claude-haiku-5.5` at
+  OpenRouter, `claude-haiku-5-5` at the `anthropic` service), and a proxy can substitute a model. The recorded
+  answers came from specific model versions; live answers may agree less often.
+- **Reasoning tokens.** `max_tokens` 1024 may cut reasoning models short; raising it raises every charge.
+- **Receipts carry no amount.** pympp's `Receipt` has a reference and a status but no amount, so the amount
+  recorded per call is the amount of the challenge that was paid (exact for a charge; for a session it is
+  the quoted amount, not a metered one).
+- **Upstream references are provider-reported**, unsigned, and only as trustworthy as the provider.
+- **Non-custodial jobs do not train selection** (their callers could steer it); only keyed third-party jobs do.
+- **Dropped ladder jobs and the watcher duty.** When the middle provider matches neither low-cost answer the
+  first job is dropped and never settles. The providers that revealed or answered in it cannot know that
+  from anything on-chain, so their watchers ask for `postReveal` (five minutes before that job's reveal
+  deadline) and `postTrustedAnswer` (five minutes before the end of its trusted window). Posting is harmless
+  and costs the provider gas; not posting is safe only if the provider trusts the relayer's word that the job
+  was dropped. The protocol has no signed "dropped" message yet.
+- **Evidence was reworked in the contract** (keyed by commitment, never cleared by a settlement), which closes
+  the earlier finding that a settlement short of credit erased posted evidence. The mirror follows the new
+  rules and `client/tests/test_settlement.py` tests them.
+
+### Assumptions about the contract
+
+Kept in one place, `vw_client/settlement.py` (`ASSUMPTIONS`), and checked against `../settlement/vectors.json`
+by `client/tests/test_settlement.py`: domain, type strings, job key, commitment, all five digests, all six
+signatures and the expected outcome of the vector job. Not covered by the vectors and therefore still
+assumptions: signatures are checked off-chain as secp256k1 only (contract signers through EIP-1271 and
+Tempo's signature precompile are accepted by the contract but refused by this code before submission); the
+in-memory backend computes channel ids and voucher digests with its own formula, while the chain backend asks
+the reserve (`computeChannelId`, `getVoucherDigest`) and recovers the signer itself, since the testnet reserve
+has no `verifyVoucher`; `JobSettled` logs are decoded by the layout in the contract source (packed `result`
+word), which the vectors do not include.
 
 ## Licence
 

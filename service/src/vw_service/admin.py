@@ -5,6 +5,19 @@
     python -m vw_service.admin list-keys
     python -m vw_service.admin revoke-key --key-id N
 
+Market mode (the provider market):
+
+    python -m vw_service.admin list-providers
+    python -m vw_service.admin set-provider --address 0x.. [--status approved|pending|suspended] [--kind wrapped|independent]
+    python -m vw_service.admin list-batches [--all]         # unsigned transactions waiting for an operator
+    python -m vw_service.admin show-batch --id N            # the unsigned transaction, as JSON
+    python -m vw_service.admin flush                        # simulate and store the next settlement batch
+    python -m vw_service.admin confirm-batch --id N --tx 0x..   # after the operator sent it: read the events back
+
+None of these sends a transaction. `flush` and `confirm-batch` read the market settings from the
+environment (VW_MODE=market and the VW_MARKET_* variables) and only call `eth_call`,
+`eth_estimateGas` and `eth_getLogs`.
+
 The database is `--db PATH_OR_URL`, else VW_DATABASE_URL, DATABASE_URL or VW_DB_PATH from the process
 environment, else the default SQLite file.
 """
@@ -12,6 +25,7 @@ environment, else the default SQLite file.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 
@@ -34,6 +48,19 @@ def main(argv: list[str]) -> int:
     commands.add_parser("list-keys")
     revoke = commands.add_parser("revoke-key")
     revoke.add_argument("--key-id", type=int, required=True)
+    commands.add_parser("list-providers")
+    provider = commands.add_parser("set-provider", help="approve or suspend a provider, or mark it wrapped")
+    provider.add_argument("--address", required=True)
+    provider.add_argument("--status", default=None)
+    provider.add_argument("--kind", default=None)
+    batches = commands.add_parser("list-batches")
+    batches.add_argument("--all", action="store_true")
+    show = commands.add_parser("show-batch")
+    show.add_argument("--id", type=int, required=True)
+    commands.add_parser("flush")
+    confirm = commands.add_parser("confirm-batch")
+    confirm.add_argument("--id", type=int, required=True)
+    confirm.add_argument("--tx", required=True)
     args = parser.parse_args(argv)
 
     target = args.db or database_url_from(os.environ) or os.environ.get("VW_DB_PATH") or Settings.db_path
@@ -68,6 +95,50 @@ def main(argv: list[str]) -> int:
             print(f"error: no active key {args.key_id}", file=sys.stderr)
             return 2
         print(f"revoked key {args.key_id}")
+    else:
+        return market_command(args, store)
+    return 0
+
+
+def market_command(args: argparse.Namespace, store: Store) -> int:
+    from .market_store import MarketStore
+
+    market = MarketStore(store.database)
+    if args.command == "list-providers":
+        for row in market.providers(with_tokens=False):
+            print(f"{row.address}\t{row.status}\t{row.kind}\t{row.family}\t{','.join(row.roles)}\t{row.endpoint}")
+    elif args.command == "set-provider":
+        try:
+            found = market.set_provider(args.address.lower(), status=args.status, kind=args.kind)
+        except ValueError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        if not found:
+            print(f"error: no provider {args.address}", file=sys.stderr)
+            return 2
+        print(f"updated {args.address}")
+    elif args.command == "list-batches":
+        for batch in market.batches(unsent_only=not args.all):
+            purpose = batch["transaction"].get("purpose", "settle")
+            print(f"{batch['id']}\t{purpose}\tjobs={batch['jobs']}\ttx={batch['tx_hash'] or 'not sent'}")
+    elif args.command == "show-batch":
+        found_batch = [batch for batch in market.batches() if batch["id"] == args.id]
+        if not found_batch:
+            print(f"error: no batch {args.id}", file=sys.stderr)
+            return 2
+        print(json.dumps(found_batch[0]["transaction"], indent=1))
+    else:
+        from .market_api import build_market, confirm_batch
+
+        try:
+            runtime = build_market(Settings.from_env(os.environ), store)
+            if args.command == "flush":
+                print(json.dumps(runtime.relayer.flush()))
+            else:
+                print(json.dumps(confirm_batch(runtime, args.id, args.tx)))
+        except (ConfigError, ValueError, AssertionError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
     return 0
 
 

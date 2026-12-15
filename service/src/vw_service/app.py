@@ -9,7 +9,8 @@ import os
 import random
 import secrets
 import time
-from typing import Annotated, Any
+from collections.abc import Callable
+from typing import Annotated, Any, TypeVar
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -25,6 +26,7 @@ from .config import TASK_CLASS_PATTERN, Settings, micro_to_usd_str, nano_to_usd
 from .errors import ApiError, error_body
 from .evaluations import EvalItem, item_reservation, new_evaluation_id, run_evaluation
 from .logs import configure, log
+from .market_api import MarketRuntime, add_market_routes, build_market
 from .pipeline import JobReport, Pipeline
 from .providers import LiveProviders, Providers, ProvidersUnavailable, RecordedProviders
 from .store import DAY, KeyRow, Store, subject_for_ip
@@ -122,19 +124,33 @@ def build_providers(settings: Settings, store: Store) -> tuple[Providers | None,
 _DEFAULT: Any = object()
 
 
+Handler = TypeVar("Handler", bound=Callable[..., Any])
+
+
 def create_app(
     settings: Settings | None = None,
     *,
     providers: Providers | None = _DEFAULT,
     rng: random.Random | None = None,
+    market: MarketRuntime | None = None,
+    store: Store | None = None,
 ) -> FastAPI:
-    """`providers` and `rng` are injection points for tests; by default both follow `settings`."""
+    """`providers`, `rng`, `market` and `store` are injection points for tests; by default all follow `settings`."""
     configure()
     settings = settings or Settings.from_env(os.environ)
-    store = Store(settings.database)
+    store = store or Store(settings.database)
     store.fail_interrupted_evaluations()
     reason = ""
-    if providers is _DEFAULT:
+    in_market = settings.mode == "market"
+    if in_market:
+        # Market mode has no model providers of its own: answers come from registered providers.
+        providers, reason = None, "market mode: answers come from registered providers"
+        if market is None:
+            market = build_market(settings, store, rng)
+            if settings.market is not None and settings.market.watch_seconds > 0:
+                # Jobs must settle, and trusted answers be posted, before their deadlines even when no request arrives.
+                market.relayer.watch_in_thread(settings.market.watch_seconds)
+    elif providers is _DEFAULT:
         providers, reason = build_providers(settings, store)
     pipeline = Pipeline(settings, store, providers, reason, rng)
     log(
@@ -302,6 +318,22 @@ def create_app(
 
     # ---- routes ------------------------------------------------------------------------
 
+    def route(method: str, path: str, **options: Any) -> Callable[[Handler], Handler]:
+        """Registers a route of the recorded and live modes; market mode has its own (market_api.py)."""
+
+        def register(handler: Handler) -> Handler:
+            if not in_market:
+                getattr(app, method)(path, **options)(handler)
+            return handler
+
+        return register
+
+    if market is not None:
+        add_market_routes(
+            app, settings=settings, store=store, runtime=market, limit_ip=limit_ip, optional_key=optional_key,
+            check_prompt=check_prompt, take_trial_runs=take_trial_runs, request_id=_request_id,
+        )  # fmt: skip
+
     @app.get("/healthz")
     def healthz() -> JSONResponse:
         """200 only while the database answers, so a platform health check sees a lost database."""
@@ -315,7 +347,7 @@ def create_app(
         }
         return JSONResponse(body, status_code=200 if reachable else 503)
 
-    @app.get("/v1/info")
+    @route("get", "/v1/info")
     def info(_: IpSubject) -> dict[str, Any]:
         """What an onboarding page needs to describe the service: mode, placeholder prices, limits."""
         pricing = settings.pricing
@@ -343,7 +375,7 @@ def create_app(
             },
         }
 
-    @app.get("/v1/examples")
+    @route("get", "/v1/examples")
     def examples(
         _: IpSubject,
         limit: Annotated[int, Query(ge=1, le=50)] = 6,
@@ -359,7 +391,7 @@ def create_app(
             ],
         }
 
-    @app.post("/v1/answers")
+    @route("post", "/v1/answers")
     def answers(request: Request, body: AnswerRequest, key: Key) -> dict[str, Any]:
         check_prompt(body.prompt)
         pipeline.task_class_for(body.task_class)
@@ -369,7 +401,7 @@ def create_app(
         log_job(request, report, key.id)
         return answer_body(report)
 
-    @app.post("/v1/try")
+    @route("post", "/v1/try")
     def try_it(request: Request, body: AnswerRequest, subject: IpSubject) -> dict[str, Any]:
         check_prompt(body.prompt)
         with pipeline.lock:
@@ -385,7 +417,7 @@ def create_app(
         log_job(request, report, None)
         return answer_body(report) | {"trial": {"runs_left_today": runs_left}}
 
-    @app.post("/v1/evaluations", status_code=202)
+    @route("post", "/v1/evaluations", status_code=202)
     def create_evaluation(
         body: list[EvalItemIn] | EvaluationRequest, background: BackgroundTasks, key: MaybeKey, subject: IpSubject
     ) -> dict[str, Any]:
@@ -480,6 +512,9 @@ def create_app(
         if found is None:
             raise ApiError(404, "not_found", "no such receipt")
         _owned(found[0], key, "receipt")
+        if market is not None:
+            # What proves the receipt on-chain: job keys, channel, settlement batch and transaction, upstream payments.
+            return found[1] | {"proofs": market.relayer.db.proofs(receipt_id)}
         return found[1]
 
     @app.get("/v1/account")
