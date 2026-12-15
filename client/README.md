@@ -406,8 +406,11 @@ and credential encoding, receipts, and the Tempo `charge` and `session` client m
 Built here: the single spending gate (pympp's `max_payment` only covers charges, so the gate is the
 `order_challenges` hook: intent, currency, chain and all three limits are checked there and the amount is
 reserved before pympp may pay), the daily ledger, recording each payment's amount and receipt reference,
-keeping an origin allowlist so a redirect is never paid, and treating a failure after a credential was sent
-as spent. Not tested against a real service: every MPP test uses a mocked one.
+keeping an origin allowlist so a redirect is never paid, and treating every payment whose credential was sent
+as spent whatever the service answers, a 402 included (the service holds a signed payment and its word that it
+did not take it is not proof; the ledger has no way to give a reservation back), and a breaker per upstream
+service: after three payments in a row with nothing delivered no payment goes to that service for an hour,
+then one is tried. Not tested against a real service: every MPP test uses a mocked one.
 
 **Watcher duty.** Signatures carry no time, so the contract honours only what reached the chain: a reveal
 must be on record before the reveal deadline, a trusted answer before `revealDeadline + trustedWindow`, or

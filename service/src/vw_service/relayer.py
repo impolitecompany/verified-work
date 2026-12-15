@@ -234,11 +234,14 @@ class Relayer:
     def register(self, registration: Registration, kind: str = "independent") -> ProviderRow:
         """Accepts a registration signed by the provider's key. The provider at the endpoint must answer
         as that address, on this chain and contract. New providers wait for the operator's approval
-        unless `auto_approve` is set."""
+        unless `auto_approve` is set, and so does an approved provider that changes its endpoint, task
+        classes, roles or family: it is offered no job until approved again."""
         now = self.now()
         if not valid_signature(registration.provider, registration.digest(self.domain), registration.signature):
             raise ApiError(400, "bad_registration_signature", "the registration is not signed by the provider's key")
-        if abs(now - registration.issued_at) > self.market.registration_max_age:
+        # Recent, and (in the store, below) later than the stored one: an old signed registration, replayed
+        # by whoever saw it, is refused on both counts. A little ahead is allowed for a provider's clock.
+        if not -self.market.registration_max_age <= now - registration.issued_at <= self.market.registration_max_age:
             raise ApiError(400, "stale_registration", "issued_at is too far from the current time")
         # One answer for every way the endpoint can fail, so that registering cannot be used to learn
         # what is reachable from this service.
@@ -268,6 +271,9 @@ class Relayer:
         )  # fmt: skip
         if not stored:
             raise ApiError(409, "registration_not_newer", "a registration at least as new is already stored")
+        # A quote held from the endpoint as it was says nothing about the one registered now.
+        for key in [key for key in self._quotes if key[0] == address]:
+            del self._quotes[key]
         return next(row for row in self.db.providers() if row.address == address)
 
     # ---- quotes and selection ------------------------------------------------------------

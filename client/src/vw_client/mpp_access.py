@@ -63,13 +63,25 @@ class SpendLimits:
 class SpendLedger:
     """What was spent today (UTC), against the limits. Shared by every `MppAccess` of one payer."""
 
-    def __init__(self, limits: SpendLimits, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        limits: SpendLimits,
+        clock: Callable[[], float] = time.time,
+        *,
+        max_consecutive_refusals: int = 3,
+        refusal_cooldown: int = 3_600,
+    ) -> None:
+        if isinstance(max_consecutive_refusals, bool) or max_consecutive_refusals < 1 or refusal_cooldown < 1:
+            raise ValueError("refusing to start: max_consecutive_refusals and refusal_cooldown must be positive")
         self.limits = limits
+        self.max_consecutive_refusals = max_consecutive_refusals
+        self.refusal_cooldown = refusal_cooldown
         self._clock = clock
         self._lock = threading.Lock()
         self._day = -1
         self._spent = 0
         self.total = 0
+        self._refusals: dict[str, tuple[int, float]] = {}  # service -> consecutive refusals, time of the last
 
     def _roll(self) -> None:
         day = int(self._clock()) // 86_400
@@ -89,12 +101,38 @@ class SpendLedger:
             self._spent += amount
             self.total += amount
 
-    def release(self, amount: int) -> None:
-        """Gives back a reservation for a payment that certainly was not made."""
+    # There is no way to give a reservation back, on purpose. Once a credential has been created the
+    # amount is spent as far as this ledger can know: a charge credential is a signed transfer in the
+    # service's hands, which it can submit now or later whatever it answered, and a session voucher is
+    # redeemable the same way. A balance or log read that shows no transfer yet proves nothing about the
+    # next block, so no read made here would be proof, and the upstream's own word (a 402) is not either.
+
+    # -- the circuit breaker: one per upstream service, shared by every access of this payer --
+
+    def check_service(self, service: str) -> None:
+        """Raises while the service's breaker is open. After the cooldown one payment is let through;
+        if that is refused too the breaker is open for another cooldown."""
         with self._lock:
-            self._roll()
-            self._spent = max(0, self._spent - amount)
-            self.total = max(0, self.total - amount)
+            count, last = self._refusals.get(service, (0, 0.0))
+            if count >= self.max_consecutive_refusals and self._clock() < last + self.refusal_cooldown:
+                raise SpendRefused(
+                    f"{service} took {count} payments in a row without delivering; no payment to it until "
+                    f"{int(last + self.refusal_cooldown)} (unix time)"
+                )
+
+    def refused(self, service: str) -> None:
+        """A credential went to the service and no answer came back for it."""
+        with self._lock:
+            count, _ = self._refusals.get(service, (0, 0.0))
+            self._refusals[service] = (count + 1, self._clock())
+
+    def delivered(self, service: str) -> None:
+        with self._lock:
+            self._refusals.pop(service, None)
+
+    def consecutive_refusals(self, service: str) -> int:
+        with self._lock:
+            return self._refusals.get(service, (0, 0.0))[0]
 
     @property
     def spent_today(self) -> int:
@@ -233,6 +271,11 @@ class MppAccess:
         service = self.service
         allowed = {currency.lower() for currency in service.currencies}
         refusal: SpendRefused | None = None
+        try:
+            self.ledger.check_service(service.service)
+        except SpendRefused as error:
+            self._refusal = error
+            return []
         for candidate in candidates:
             challenge = candidate.challenge
             request = challenge.request if isinstance(challenge.request, dict) else {}
@@ -266,6 +309,11 @@ class MppAccess:
         with self._call_lock:
             self._selected = None
             self._refusal = None
+            name = self.service.service
+            try:
+                self.ledger.check_service(name)  # an open breaker: not even the unpaid request is made
+            except SpendRefused as error:
+                raise ModelFailure(f"upstream not paid: {error}") from None
             try:
                 future = asyncio.run_coroutine_threadsafe(self._fetch(self.service.body(prompt)), self._loop)
                 response = future.result(self._timeout + 60)
@@ -275,6 +323,7 @@ class MppAccess:
                     reason = str(self._refusal) if self._refusal else type(error).__name__
                     raise ModelFailure(f"upstream not paid: {reason}") from None
                 # A credential may have been sent: the outcome is unknown, so the amount stays counted.
+                self.ledger.refused(name)
                 unknown = self._record(selected, "", False)
                 raise ModelFailure(
                     f"upstream failed after payment: {type(error).__name__}", selected[0] * NANO_PER_UNIT, unknown.as_upstream()
@@ -285,15 +334,19 @@ class MppAccess:
                 raise ModelFailure(f"upstream not paid: {reason}")
             receipt = _receipt_fields(response.headers.get("payment-receipt"))
             confirmed = receipt.get("status") == "success"
-            if response.status_code == 402 and not confirmed:
-                # The service refused the credential: nothing was delivered and, for a charge, the
-                # transfer was not accepted. Count it as not spent.
-                self.ledger.release(selected[0])
-                raise ModelFailure("upstream refused the payment")
             payment = self._record(selected, str(receipt.get("reference", "")), confirmed)
             cost_nano = payment.amount * NANO_PER_UNIT
+            if response.status_code == 402 and not confirmed:
+                # The service says it refused the credential. That is its word only: it holds a signed
+                # payment and may have taken it, or may yet. The amount stays counted as spent, so a
+                # service that takes payment and answers 402 runs into the caps like any other spending,
+                # and into the breaker.
+                self.ledger.refused(name)
+                raise ModelFailure("upstream refused the payment after a credential was sent", cost_nano, payment.as_upstream())
             if response.status_code >= 400:
+                self.ledger.refused(name)
                 raise ModelFailure(f"upstream answered {response.status_code} after payment", cost_nano, payment.as_upstream())
+            self.ledger.delivered(name)
             try:
                 text = self.service.text_of(response.json())
             except ValueError:

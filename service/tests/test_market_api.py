@@ -131,8 +131,83 @@ def test_registration_is_signed_checked_against_the_endpoint_and_waits_for_appro
         assert post({}) == (400, "stale_registration")
         newer = a.node.registration(a.endpoint)
         assert client.post("/v1/providers", json=newer.to_json()).status_code == 201
-        # A re-registration keeps the status the operator gave.
+        # A re-registration that changes nothing the operator approved keeps its status; the token may rotate.
         assert world.market_store.providers("approved")[0].issued_at == newer.issued_at
+        world.clock.advance(1)
+        a.node.access_token = "rotated-token-0123456789abcdef"
+        assert client.post("/v1/providers", json=a.node.registration(a.endpoint).to_json()).json()["status"] == "approved"
+        assert world.market_store.providers("approved")[0].access_token == "rotated-token-0123456789abcdef"
+
+
+def test_an_approved_provider_cannot_change_what_was_approved_and_stay_approved(tmp_path: Path) -> None:
+    import dataclasses
+
+    with running_market(tmp_path, specs(), register=False, auto_approve=False) as world:
+        client = TestClient(create_app(world.settings, market=MarketRuntime(world.relayer, world.caller), store=world.store))
+        a, b = world.providers["a"], world.providers["b"]
+        first = a.node.registration(a.endpoint)
+        assert first.roles == ("low_cost",)
+        assert client.post("/v1/providers", json=first.to_json()).status_code == 201
+
+        def reregister(**change: Any) -> str:
+            world.clock.advance(1)
+            unsigned = dataclasses.replace(a.node.registration(a.endpoint), **change)
+            signed = dataclasses.replace(unsigned, signature=a.node.signer.sign_digest(unsigned.digest(world.relayer.domain)))
+            response = client.post("/v1/providers", json=signed.to_json())
+            assert response.status_code == 201, response.text
+            return str(response.json()["status"])
+
+        def offered() -> list[str]:
+            return [row.address for row in world.relayer.db.providers("approved")]
+
+        for change in (
+            {"roles": ("low_cost", "trusted")},  # granting itself the trusted role
+            {"task_classes": ("arith",)},
+            {"family": "another-vendor"},
+        ):
+            world.market_store.set_provider(a.hex, status="approved")
+            assert offered() == [a.hex]
+            assert reregister(**change) == "pending", change
+            assert offered() == [] and client.get("/v1/providers").json() == {"providers": []}
+            stored = world.market_store.providers()[0]
+            assert getattr(stored, next(iter(change))) == next(iter(change.values()))  # stored, but not in use
+        # Approving again approves what is stored now; the same thing sent again stays approved.
+        world.market_store.set_provider(a.hex, status="approved")
+        assert reregister(family="another-vendor") == "approved"
+        # A suspended provider stays suspended whatever it sends, and a pending one pending.
+        world.market_store.set_provider(a.hex, status="suspended")
+        assert reregister() == "suspended" and reregister(family="another-vendor") == "suspended"
+        # An old signed registration cannot be replayed: not the stored one, not an earlier one, and
+        # none from long ago or far ahead.
+        assert client.post("/v1/providers", json=first.to_json()).json()["error"]["code"] == "registration_not_newer"
+        for shift in (-3_600, 3_600):
+            unsigned = dataclasses.replace(a.node.registration(a.endpoint), issued_at=int(world.clock()) + shift)
+            old = dataclasses.replace(unsigned, signature=a.node.signer.sign_digest(unsigned.digest(world.relayer.domain)))
+            assert client.post("/v1/providers", json=old.to_json()).json()["error"]["code"] == "stale_registration"
+        assert b.hex not in [row.address for row in world.market_store.providers()]
+
+
+def test_a_changed_endpoint_returns_an_approved_provider_to_pending(tmp_path: Path) -> None:
+    from vw_service.db import open_database
+    from vw_service.market_store import MarketStore
+
+    store = MarketStore(open_database(str(tmp_path / "m.sqlite3")), clock=lambda: 100.0)
+
+    def save(issued_at: int, endpoint: str = "https://one.example.com", status: str = "pending", token: str = "t1") -> bool:
+        return store.save_provider(
+            "0x01", endpoint, ["arith", "string"], ["low_cost"], "fam", kind="independent", status=status,
+            issued_at=issued_at, signature="0x00", access_token=token,
+        )  # fmt: skip
+
+    assert save(10) and store.set_provider("0x01", status="approved")
+    assert save(11, token="t2") and store.providers()[0].status == "approved" and store.providers()[0].access_token == "t2"
+    assert not save(11, endpoint="https://two.example.com") and not save(5)  # not newer: nothing changes
+    assert store.providers()[0].endpoint == "https://one.example.com"
+    assert save(12, endpoint="https://two.example.com") and store.providers("approved") == []
+    assert store.providers()[0].status == "pending" and store.providers()[0].endpoint == "https://two.example.com"
+    # Where the operator approves everything (auto_approve), a change is approved like a first registration.
+    assert store.set_provider("0x01", status="approved") and save(13, endpoint="https://three.example.com", status="approved")
+    assert store.providers()[0].status == "approved"
 
 
 def test_registration_refuses_endpoints_inside_the_operators_network(tmp_path: Path) -> None:

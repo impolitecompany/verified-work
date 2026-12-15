@@ -488,7 +488,11 @@ reference server is `vw_client/provider_server.py`, run with `python -m vw_clien
 
 Registration is `POST /v1/providers` with address, endpoint, task classes, roles and family, signed by the
 provider's key (EIP-712, domain `VerifiedWorkMarket`). It is kept in this service's database; there is no
-on-chain registry. A new provider waits for `python -m vw_service.admin set-provider --status approved`.
+on-chain registry. A new provider waits for `python -m vw_service.admin set-provider --status approved`. So does an approved
+provider that registers again with another endpoint, task classes, roles or family: it returns to pending and
+is offered no job until approved again (only the access token rotates without that; a suspended provider
+stays suspended). A registration must be issued within ten minutes of the service's clock and later than the
+stored one, so an old one cannot be replayed.
 
 **Wrapped providers** are reference providers the operator runs around a model bought over MPP. Each has its
 own signing key, is paid through the contract like any other provider, and so only earns when its answer

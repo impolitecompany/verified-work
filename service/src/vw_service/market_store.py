@@ -197,14 +197,20 @@ class MarketStore:
         kind: str, status: str, issued_at: int, signature: str, access_token: str = "",
     ) -> bool:  # fmt: skip
         """Inserts or replaces a registration. A replacement must be newer than the stored one (so an old
-        signed registration cannot be replayed) and keeps the stored status and kind. Returns whether it
-        was stored."""
+        signed registration cannot be replayed) and keeps the stored kind. `status` is what a registration
+        nobody has approved gets. It is given to a new provider, and again to an approved one whose
+        endpoint, task classes, roles or family changed: the operator approved those, so a provider cannot
+        change them and stay approved. Only the access token rotates without that. A suspended provider
+        stays suspended whatever it sends. Returns whether it was stored."""
         values = (
             endpoint, json.dumps(list(task_classes)), json.dumps(list(roles)), family, issued_at, signature,
             self._seal(access_token, address),
         )  # fmt: skip
         with self._db.begin(True) as con:
-            row = con.execute("SELECT issued_at FROM market_providers WHERE address = ?", (address,)).fetchone()
+            row = con.execute(
+                "SELECT issued_at, endpoint, task_classes, roles, family, status FROM market_providers WHERE address = ?",
+                (address,),
+            ).fetchone()
             if row is None:
                 con.execute(
                     "INSERT INTO market_providers (address, endpoint, task_classes, roles, family, issued_at,"
@@ -214,10 +220,13 @@ class MarketStore:
                 return True
             if issued_at <= int(row[0]):
                 return False
+            approved = (str(row[1]), sorted(json.loads(row[2])), sorted(json.loads(row[3])), str(row[4]))
+            unchanged = approved == (endpoint, sorted(task_classes), sorted(roles), family)
+            kept = str(row[5]) if unchanged or str(row[5]) != "approved" else status
             con.execute(
                 "UPDATE market_providers SET endpoint = ?, task_classes = ?, roles = ?, family = ?, issued_at = ?,"
-                " signature = ?, access_token = ? WHERE address = ?",
-                (*values, address),
+                " signature = ?, access_token = ?, status = ? WHERE address = ?",
+                (*values, kept, address),
             )
             return True
 

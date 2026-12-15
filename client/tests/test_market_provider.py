@@ -557,16 +557,93 @@ def test_mpp_failure_after_payment_still_counts_the_payment() -> None:
         access.close()
 
 
-def test_mpp_rejected_credential_is_not_counted_as_spent() -> None:
+def test_mpp_a_402_after_a_credential_was_sent_stays_counted_as_spent() -> None:
+    """The upstream's word that it was not paid is not proof: it holds the signed payment."""
     service = FakeService(amount=450)
     service.reject_credentials = True
     access = access_for(service, LIMITS)
     try:
+        with pytest.raises(ModelFailure, match="refused") as failure:
+            access.answer("2+2", "arith")
+        assert failure.value.cost_nano == 450_000 and dict(failure.value.upstream)["confirmed"] == "false"
+        assert access.ledger.spent_today == 450 and access.ledger.total == 450
+        assert len(access.payments) == 1 and not access.payments[0].confirmed
+        assert not hasattr(access.ledger, "release")  # nothing gives a reservation back
+        # Retrying cannot pass the daily cap: the second refusal fills it and the third is never paid.
         with pytest.raises(ModelFailure, match="refused"):
             access.answer("2+2", "arith")
-        assert access.ledger.spent_today == 0 and not access.payments
+        requests = service.requests
+        with pytest.raises(ModelFailure, match="daily cap") as capped:
+            access.answer("2+2", "arith")
+        assert capped.value.cost_nano == 0 and access.ledger.spent_today == 900
+        assert service.requests == requests + 1  # the unpaid request only: no credential went out
     finally:
         access.close()
+
+
+def test_mpp_breaker_stops_paying_a_service_that_keeps_refusing() -> None:
+    clock = Clock(86_400 * 10)
+    limits = SpendLimits(daily_cap=100_000, per_call_max=500, session_deposit_cap=1_000)
+    service = FakeService(amount=10)
+    service.reject_credentials = True
+    config = upstream()
+    ledger = SpendLedger(limits, clock, max_consecutive_refusals=3, refusal_cooldown=600)
+    access = MppAccess(config, [fake_method()], ledger, inner=httpx.MockTransport(service))
+    twin = MppAccess(config, [fake_method()], ledger, inner=httpx.MockTransport(service))  # same service, same payer
+    other_service = FakeService(amount=10)
+    other = MppAccess(upstream(service="anthropic"), [fake_method()], ledger, inner=httpx.MockTransport(other_service))
+    try:
+        for attempt in (access, twin, access):
+            with pytest.raises(ModelFailure, match="refused"):
+                attempt.answer("2+2", "arith")
+        assert ledger.spent_today == 30 and ledger.consecutive_refusals("openrouter") == 3
+        requests = service.requests
+        for attempt in (access, twin):
+            with pytest.raises(ModelFailure, match="in a row without delivering") as open_breaker:
+                attempt.answer("2+2", "arith")
+            assert open_breaker.value.cost_nano == 0
+        assert service.requests == requests and ledger.spent_today == 30  # nothing was sent at all
+        assert other.answer("2+2", "arith").text == "4"  # the breaker is per service
+        # After the cooldown one payment is tried; refused again, the breaker is open again at once.
+        clock.now += 601
+        with pytest.raises(ModelFailure, match="refused"):
+            access.answer("2+2", "arith")
+        with pytest.raises(ModelFailure, match="in a row without delivering"):
+            twin.answer("2+2", "arith")
+        assert ledger.spent_today == 50
+        # A delivered answer closes it.
+        clock.now += 601
+        service.reject_credentials = False
+        assert access.answer("2+2", "arith").text == "4" and ledger.consecutive_refusals("openrouter") == 0
+        assert twin.answer("2+2", "arith").text == "4"
+    finally:
+        access.close()
+        twin.close()
+        other.close()
+
+
+def test_mpp_breaker_counts_error_answers_after_payment_and_only_consecutive_ones() -> None:
+    limits = SpendLimits(daily_cap=100_000, per_call_max=500, session_deposit_cap=1_000)
+    service = FakeService(amount=10, status=500)
+    access = access_for(service, limits)
+    try:
+        for _ in range(2):
+            with pytest.raises(ModelFailure, match="500 after payment"):
+                access.answer("2+2", "arith")
+        service.status = 200
+        access.answer("2+2", "arith")  # delivered: the count starts again
+        service.status = 500
+        for _ in range(3):
+            with pytest.raises(ModelFailure, match="500 after payment"):
+                access.answer("2+2", "arith")
+        with pytest.raises(ModelFailure, match="in a row without delivering"):
+            access.answer("2+2", "arith")
+        assert access.ledger.spent_today == 60
+    finally:
+        access.close()
+    for bad in ({"max_consecutive_refusals": 0}, {"refusal_cooldown": 0}):
+        with pytest.raises(ValueError, match="refusing to start"):
+            SpendLedger(limits, **bad)
 
 
 def test_spend_ledger_is_exact() -> None:
@@ -579,8 +656,7 @@ def test_spend_ledger_is_exact() -> None:
         ledger.reserve(1)
     with pytest.raises(SpendRefused):
         ledger.reserve(0)
-    ledger.release(40)
-    assert ledger.spent_today == 60
+    assert ledger.spent_today == 100 and ledger.total == 100
 
 
 # ---- a provider only works for jobs somebody will pay for ------------------------------------------
