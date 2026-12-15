@@ -11,6 +11,8 @@ for the Solidity contract.
 |---|---|
 | `vw_client/canonical.py` | `canonical`, `answer_hash`, `commitment`, `commitment_preimage`, `keccak256`, `task_class_id`, `to_address` (SPEC section 1) |
 | `vw_client/ranking.py` | `rank`, `pick_pair`, `select_pair`: pure functions over `ProviderRecord`, injectable `random.Random` (SPEC section 5) |
+| `vw_client/selection.py` | `PairHistory`, `PairingPolicy`, `select_pair_by_agreement`: pairing by expected agreement, a proposed replacement for the SPEC section 5 rule |
+| `vw_client/selection_eval.py` | measures the pairing rules on the recorded outputs, also `python -m vw_client.selection_eval` |
 | `vw_client/model.py` | `JobState`, `Job`, `ProviderRecord`, `Outcome`, `half_fee`, `all_in`, and the `BackendError` exception family |
 | `vw_client/backend.py` | `Backend` Protocol, `MemoryBackend` (SPEC section 2) |
 | `vw_client/clock.py` | `Clock` Protocol and `ManualClock` (test clock) |
@@ -32,6 +34,7 @@ uv run pytest                           # all tests, no network
 uv run pytest -s tests/test_replay.py   # also prints the replay summaries
 uv run python -m vw_client.replay [--calls PATH] [--seed N] [--mode ranked|best-pair] [--pool 3|5]
 uv run python -m vw_client.export out.json [same options]
+uv run python -m vw_client.selection_eval [--seeds 20] [--json out.json]
 uv run python scripts/make_vectors.py
 (cd ../contracts && forge build)        # artifacts for the chain backend, once
 uv run python -m vw_client.chain_replay [--limit 30] [--mode best-pair] [--pool 5] [--seed 0]
@@ -145,10 +148,83 @@ Resolved 5, Refunded 6. "Before a deadline" means `now < deadline`.
 and `score > 0`. Top 3 by score, equal scores ordered at random by the injected rng; then 2 of the
 3 uniformly at random.
 
+## Pairing by expected agreement (`selection.py`)
+
+The SPEC section 5 rule pairs two of the top three providers at random, so the third-best provider is
+in two of every three jobs and nothing ever narrows the choice to the pair that agrees. With a
+`PairHistory`, `run_job` uses `select_pair_by_agreement` instead. The rule, for one job in one task
+class (exact `Fraction` arithmetic, defaults in `PairingPolicy`):
+
+1. Candidates: every pair of eligible providers (eligibility as in SPEC section 5) whose two all-in
+   costs plus the trusted provider's all-in cost fit the budget.
+2. Minimum evidence (`min_jobs = 3`): if a provider in some candidate pair has fewer than 3 jobs in
+   the class, take the candidate pair whose (fewer jobs, more jobs) is smallest.
+3. Exploration (`explore_bps = 500`): otherwise, with probability 5%, take a candidate pair uniformly
+   at random.
+4. Exploitation: otherwise take the pair with the lowest expected charge
+   `p * (cA + cB) + (1 - p) * (cT + max(cA, cB))`, where `c` are all-in costs and
+   `p = (agreed + W * passRate(A) * passRate(B)) / (jobs + W)` with `W = 8` (`prior_weight`). `jobs`
+   and `agreed` are the pair's settled jobs together in the class and how many of them passed by
+   agreement; `passRate` is the SPEC `(passes + 1) / (jobs + 2)`.
+
+Ties in 2 and 4 are broken uniformly at random. Everything the rule reads is public: outcome records,
+and for each job its two providers and whether it passed by agreement. `PairHistory` holds the pair
+counts; `run_job` adds each settled job to the one it is given, and one can be rebuilt from
+`PairRecord`s. `ChainBackend` has no reader for pair history yet.
+
+What it does not solve: two colluding providers that always return the same answer have a perfect
+agreement record and will be chosen. The v0.1 rule has the same weakness through the pass rate. The
+defence is still the bond and the sampled audit (SPEC section 4), not the pairing rule. Exploration
+keeps every pair in use at a known minimum rate, which is what gives the audit something to compare.
+
+### Measured (synthetic tasks, n = 180, 20 seeds)
+
+`python -m vw_client.selection_eval`: real `run_job` calls on `MemoryBackend` over the recorded
+answers of the five low-cost models, one task class per task type (60 tasks each), model cost from the
+recorded `usd` of each call a job made. Mean, with the standard deviation across seeds in brackets.
+
+| Setting | Model cost per job (USD) | Passed by agreement | Final answer correct |
+|---|---|---|---|
+| Trusted model alone | 0.00538 | n/a | 97.2% |
+| v0.1 rule, pool of three, one class (the old default) | 0.00438 (0.00016) | 31.6% | 97.8% |
+| v0.1 rule, pool of five, class per type | 0.00371 (0.00034) | 55.9% | 98.1% |
+| Agreement rule, cold start, all 180 jobs | 0.00314 (0.00041) | 64.6% | 98.2% |
+| Agreement rule, first / middle / last 60 jobs | 0.00383 / 0.00299 / 0.00259 | 51.6% / 69.6% / 72.8% | 98.2% / 98.2% / 98.3% |
+| Agreement rule, learned online on 90 tasks, frozen, measured on the other 90 | 0.00269 (0.00051) | 72.7% | 98.3% |
+| Agreement rule, every pair run on the 90 training tasks, frozen, other 90 | 0.00231 (0.00025) | 77.3% | 98.3% |
+| v0.1 rule, learned online on 90 tasks, frozen, other 90 | 0.00356 (0.00029) | 58.3% | 98.4% |
+| Best pair per type chosen with hindsight, all 180 | 0.00236 | 76.7% | 98.3% |
+| Best single low-cost model alone (`openai-gpt-oss-120b`, chosen with hindsight) | 0.00026 | n/a | 83.9% |
+
+Reading it honestly:
+
+- From a cold start the rule costs 0.00314 USD per job over its first 180 jobs: 42% less than the
+  trusted model alone and 28% less than the old default, but a third more than the hindsight pairing
+  (0.00236). The gap is the cost of learning: with 60 tasks per type, a large part of the run is spent
+  finding out which pair agrees.
+- After 90 jobs of its own history the frozen rule costs 0.00269 on unseen tasks, still about 15% above
+  hindsight, and it varies a lot between splits (sd 0.00051). Thirty jobs per class, spread over ten
+  possible pairs, is not enough to tell the best pair from the second best reliably; on the `string`
+  tasks the best pair agrees 63% of the time and the next 47%.
+- Given full information on the training half (every pair on every task, ten times the jobs a market
+  would pay for) the rule picks the hindsight pairs in all 20 splits. So the rule is not what limits
+  it; the amount of evidence is.
+- Accuracy does not depend on the pairing rule to within noise (98.1% to 98.3%); the rule changes cost.
+- `explore_bps`, `min_jobs` and `prior_weight` were set to round values after trying a handful of
+  alternatives on these same 180 tasks. Alternatives differed by less than the seed-to-seed spread,
+  but the defaults have not been validated on other data. In a side experiment, dropping the pair history and using only
+  the product of pass rates did as well or slightly better on this run length; the pair term is there for
+  providers whose errors are correlated, which this data is too small to show.
+- These are synthetic tasks. No real workload has been tested.
+
 ## run_job
 
 `run_job(backend, caller, task_prompt, task_class, budget, providers_by_address, trusted_address, rng,
-*, commit_window=300, reveal_window=300) -> JobResult`
+*, commit_window=300, reveal_window=300, history=None, policy=None) -> JobResult`
+
+Without `history` the pair comes from the SPEC section 5 rule, exactly as before. With a `PairHistory`
+it comes from `select_pair_by_agreement` under `policy` (default `PairingPolicy()`), and the settled
+job is added to the history.
 
 1. Ranks the backend's provider records for the task class with `backend.fee_bps`, restricted to
    addresses the caller has a `Provider` for and excluding the trusted provider.
@@ -165,7 +241,10 @@ and `score > 0`. Top 3 by score, equal scores ordered at random by the injected 
    (Refunded, `answer is None`).
 
 `JobResult` carries `charges` (caller side, per provider), `payments` (provider side), `fee`,
-`refund`, `escalated`, `agreed`, the pair and the final canonical answer and hash.
+`refund`, `escalated`, `agreed`, the pair and the final canonical answer and hash, and `calls`: one
+`ProviderCall(provider, role, answer, cost_nano, error)` per provider asked, in order. A provider that
+raises is still treated as a missing answer, but its exception is kept in `error`. A provider may
+return `ProviderAnswer(text, cost_nano)` instead of a string to report what the call cost (nano-dollars).
 Pass `random.SystemRandom()` as `rng` outside tests: it drives both the pairing and the salts.
 
 ## Replay and export
@@ -181,6 +260,8 @@ Prices (cheap 10000, trusted 100000), budget (150000) and fee (250 bps) are repl
   the calls file; it is imported read-only with bytecode writing off, and the mode is skipped with
   a message when it is not importable. When task definitions are available both modes also grade
   the final answer against the ground truth.
+- `load_task_records(repo, count)` returns type, prompt text and ground-truth answer per task;
+  `load_tasks` (type and answer only) is kept for existing callers.
 - There is no separate "lenient" mode any more: v0.1 `canonical` strips everything it stripped.
 - `python -m vw_client.export out.json` writes `schema`, `config`, `providers` (jobs, passes,
   pass rate, price, earned, per-class records), `jobs` (id, task class, pair, agreed or escalated,

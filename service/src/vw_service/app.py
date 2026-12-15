@@ -21,9 +21,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from vw_client.canonical import canonical
 
 from . import __version__
-from .config import Settings, micro_to_usd_str, nano_to_usd
+from .config import TASK_CLASS_PATTERN, Settings, micro_to_usd_str, nano_to_usd
 from .errors import ApiError, error_body
-from .evaluations import EvalItem, new_evaluation_id, run_evaluation
+from .evaluations import EvalItem, item_reservation, new_evaluation_id, run_evaluation
 from .logs import configure, log
 from .pipeline import JobReport, Pipeline
 from .providers import LiveProviders, Providers, ProvidersUnavailable, RecordedProviders
@@ -31,13 +31,12 @@ from .store import DAY, KeyRow, Store, subject_for_ip
 
 logger = logging.getLogger("vw_service")
 MINUTE = 60
-TASK_CLASS_PATTERN = r"^[a-z0-9][a-z0-9_.-]{0,31}$"
 
 
 class AnswerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     prompt: str = Field(min_length=1)
-    task_class: str = Field(default="default", pattern=TASK_CLASS_PATTERN)
+    task_class: str | None = Field(default=None, pattern=TASK_CLASS_PATTERN)
     max_price: int | None = Field(default=None, gt=0, description="most the caller will pay, integer micro-dollars")
 
 
@@ -50,7 +49,7 @@ class EvalItemIn(BaseModel):
 class EvaluationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     items: list[EvalItemIn]
-    task_class: str = Field(default="default", pattern=TASK_CLASS_PATTERN)
+    task_class: str | None = Field(default=None, pattern=TASK_CLASS_PATTERN)
 
 
 class Envelope:
@@ -107,11 +106,11 @@ def build_providers(settings: Settings, store: Store) -> tuple[Providers | None,
         assert settings.live is not None  # Settings refuses live mode without it
 
         class _Meter:
-            def spent_today(self) -> int:
-                return store.spend_today("live")
+            def spent_today(self, bucket: str) -> int:
+                return store.spend_today(bucket)
 
-            def add(self, nano: int) -> None:
-                store.spend_add("live", nano)
+            def add(self, bucket: str, nano: int) -> None:
+                store.spend_add(bucket, nano)
 
         return LiveProviders(settings.live, _Meter()), ""
     try:
@@ -250,16 +249,20 @@ def create_app(
                 retry_after=_seconds_left(DAY),
             )
 
-    def take_trial_run(subject: str) -> int:
-        """Counts one trial run for this address or raises 429. Returns the runs left today."""
+    def take_trial_runs(subject: str, runs: int = 1) -> int:
+        """Counts `runs` trial runs for this address, all or none, or raises 429. Returns the runs left today."""
         limit = settings.trial_runs_per_ip_per_day
-        if not store.window_hit("trial", subject, DAY, limit):
+        if not store.window_hit("trial", subject, DAY, limit, runs):
+            left = max(0, limit - store.window_count("trial", subject, DAY))
             raise ApiError(
                 429,
                 "trial_limit_reached",
-                f"this address has used its {limit} trial runs for today; get an API key and credit to keep going",
+                f"this address has {left} of its {limit} trial runs left today and this request needs {runs}; "
+                "get an API key and credit to keep going",
                 retry_after=_seconds_left(DAY),
                 limit=limit,
+                runs_left=left,
+                runs_needed=runs,
             )
         return limit - store.window_count("trial", subject, DAY)
 
@@ -309,6 +312,8 @@ def create_app(
             "providers_ready": providers is not None,
             "low_cost_models": list(providers.low_cost_models) if providers else [],
             "trusted_model": providers.trusted_model if providers else None,
+            "task_classes": list(settings.task_classes),
+            "pairing": settings.pairing,
             "pricing": {
                 "unit": "micro-dollars (1 USD = 1000000)",
                 "placeholder": True,
@@ -320,6 +325,7 @@ def create_app(
             "limits": {
                 "max_prompt_chars": settings.max_prompt_chars,
                 "eval_max_items": settings.eval_max_items,
+                "trial_eval_max_items": settings.trial_eval_max_items,
                 "trial_runs_per_ip_per_day": settings.trial_runs_per_ip_per_day,
                 "trial_daily_spend_cap_usd": nano_to_usd(settings.trial_daily_spend_cap_nano),
             },
@@ -337,14 +343,15 @@ def create_app(
             "mode": settings.mode,
             "total": total,
             "examples": [
-                {"id": e.id, "task_type": e.task_type, "prompt": e.prompt, "expected": e.expected} for e in found
+                {"id": e.id, "task_class": e.task_type, "prompt": e.prompt, "expected": e.expected} for e in found
             ],
         }
 
     @app.post("/v1/answers")
     def answers(request: Request, body: AnswerRequest, key: Key) -> dict[str, Any]:
         check_prompt(body.prompt)
-        calls = pipeline.begin(body.prompt)
+        pipeline.task_class_for(body.task_class)
+        calls = pipeline.begin(body.prompt, key.id)
         report = pipeline.run(calls, task_class=body.task_class, max_price=body.max_price, key_id=key.id)
         log_job(request, report, key.id)
         return answer_body(report)
@@ -354,9 +361,10 @@ def create_app(
         check_prompt(body.prompt)
         with pipeline.lock:
             trial_budget_or_429()
+            pipeline.task_class_for(body.task_class)
             calls = pipeline.begin(body.prompt)  # an unanswerable prompt does not use up a trial run
             pipeline.budget_for(body.max_price)
-            runs_left = take_trial_run(subject)
+            runs_left = take_trial_runs(subject)
             try:
                 report = pipeline.run(calls, task_class=body.task_class, max_price=body.max_price, key_id=None)
             finally:
@@ -369,14 +377,18 @@ def create_app(
         body: list[EvalItemIn] | EvaluationRequest, background: BackgroundTasks, key: MaybeKey, subject: IpSubject
     ) -> dict[str, Any]:
         raw_items = body if isinstance(body, list) else body.items
-        task_class = "default" if isinstance(body, list) else body.task_class
-        if not 1 <= len(raw_items) <= settings.eval_max_items:
+        task_class = None if isinstance(body, list) else body.task_class
+        pipeline.task_class_for(task_class)
+        # Without a key every item is one trial run, so an unkeyed upload is kept small.
+        max_items = settings.eval_max_items if key is not None else settings.trial_eval_max_items
+        if not 1 <= len(raw_items) <= max_items:
             raise ApiError(
                 422,
                 "bad_item_count",
-                f"send between 1 and {settings.eval_max_items} items",
+                f"send between 1 and {max_items} items"
+                + ("" if key is not None else f"; with an API key the limit is {settings.eval_max_items}"),
                 items=len(raw_items),
-                limit=settings.eval_max_items,
+                limit=max_items,
             )
         for index, item in enumerate(raw_items):
             check_prompt(item.prompt, f"items[{index}].prompt")
@@ -389,21 +401,23 @@ def create_app(
                 )
         items = [EvalItem(item.prompt, item.expected) for item in raw_items]
         with pipeline.lock:
-            answerable = 0
+            answerable: list[EvalItem] = []
             refusal: ApiError | None = None
             for entry in items:
                 try:
                     pipeline.begin(entry.prompt)
-                    answerable += 1
+                    answerable.append(entry)
                 except ApiError as error:
                     refusal = error
-            if answerable == 0 and refusal is not None:
+            if not answerable and refusal is not None:
                 raise refusal
             if key is None:
                 trial_budget_or_429()
-                take_trial_run(subject)  # one upload is one trial run; the spend cap is checked again per item
+                # One trial run per item, all or none: the upload is refused if the address has too few left.
+                take_trial_runs(subject, len(answerable))
             else:
-                pipeline.check_funds(key.id, pipeline.budget_for(None))
+                # Worst case for the whole upload: every job's budget plus, on metered providers, the baselines.
+                pipeline.check_funds(key.id, sum(item_reservation(pipeline, entry.prompt) for entry in answerable))
             evaluation_id = new_evaluation_id()
             store.create_evaluation(evaluation_id, None if key is None else key.id, len(items))
         background.add_task(
@@ -419,7 +433,7 @@ def create_app(
             "id": evaluation_id,
             "status": "queued",
             "items_total": len(items),
-            "answerable": answerable,
+            "answerable": len(answerable),
             "status_url": f"/v1/evaluations/{evaluation_id}",
         }
 

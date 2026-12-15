@@ -9,12 +9,24 @@ from dataclasses import dataclass
 from .backend import Backend
 from .canonical import answer_hash, canonical, commitment, keccak256
 from .model import Address, BackendError, JobState, all_in
-from .provider import Provider
+from .provider import Provider, ProviderAnswer
 from .ranking import select_pair
+from .selection import PairHistory, PairingPolicy, select_pair_by_agreement
 
 
 class JobError(Exception):
     """run_job was called with inputs it cannot use."""
+
+
+@dataclass(frozen=True)
+class ProviderCall:
+    """What one provider did when asked. `answer` is None when it raised or its canonical answer was empty."""
+
+    provider: Address
+    role: str  # "cheap" or "trusted"
+    answer: str | None  # the text as returned, before canonicalisation
+    cost_nano: int  # as reported by the provider through ProviderAnswer; 0 when it reported none
+    error: Exception | None  # the exception the provider raised, kept so the caller can tell why
 
 
 @dataclass(frozen=True)
@@ -30,21 +42,26 @@ class JobResult:
     payments: dict[Address, int]  # what each paid provider received (price - half fee)
     fee: int  # total kept by the treasury
     refund: int  # returned to the caller
+    calls: tuple[ProviderCall, ...] = ()  # every provider call the job made, in order
 
     @property
     def agreed(self) -> bool:
         return self.state is JobState.PASSED
 
 
-def _solve(provider: Provider, task_prompt: str) -> str | None:
-    """A provider that raises or returns an empty canonical answer counts as a missing answer."""
+def _solve(provider: Provider, address: Address, role: str, task_prompt: str) -> ProviderCall:
+    """A provider that raises or returns an empty canonical answer counts as a missing answer.
+
+    The exception is not lost: it is on the returned call, and so in `JobResult.calls`.
+    """
     try:
-        answer = provider.solve(task_prompt)
-    except Exception:  # noqa: BLE001 - provider code is untrusted; any failure is a missing answer
-        return None
-    if not isinstance(answer, str) or not canonical(answer):
-        return None
-    return answer
+        reply = provider.solve(task_prompt)
+    except Exception as error:  # noqa: BLE001 - provider code is untrusted; any failure is a missing answer
+        return ProviderCall(address, role, None, 0, error)
+    text, cost = (reply.text, reply.cost_nano) if isinstance(reply, ProviderAnswer) else (reply, 0)
+    if not isinstance(text, str) or not canonical(text):
+        return ProviderCall(address, role, None, cost, None)
+    return ProviderCall(address, role, text, cost, None)
 
 
 def run_job(
@@ -59,25 +76,34 @@ def run_job(
     *,
     commit_window: int = 300,
     reveal_window: int = 300,
+    history: PairHistory | None = None,
+    policy: PairingPolicy | None = None,
 ) -> JobResult:
     """Raises NotEnoughProviders (nothing opened) if no pair of ranked providers can be used.
 
     `rng` drives the pairing and the salts; pass `random.SystemRandom()` outside tests.
+
+    Without `history` the pair is chosen by the SPEC section 5 rule (random pair of the top three).
+    With a `PairHistory` it is chosen by `select_pair_by_agreement` under `policy`, and the settled
+    job is added to the history. A provider that raises is a missing answer, as before; the
+    exception and each call's reported cost are in `JobResult.calls`.
     """
     if trusted_address not in providers_by_address:
         raise JobError("trusted_address has no entry in providers_by_address")
     fee_bps = backend.fee_bps
     trusted_price = backend.price_of(trusted_address, task_class)
     records = [r for r in backend.provider_records(task_class) if r.address in providers_by_address]
-    first, second = select_pair(
-        records,
-        task_class,
-        budget,
-        rng,
-        fee_bps,
-        max_total_cost=budget - all_in(trusted_price, fee_bps),
-        exclude=(trusted_address,),
-    )
+    max_total_cost = budget - all_in(trusted_price, fee_bps)
+    if history is None:
+        first, second = select_pair(
+            records, task_class, budget, rng, fee_bps, max_total_cost=max_total_cost, exclude=(trusted_address,)
+        )
+    else:
+        first, second = select_pair_by_agreement(
+            records, history, task_class, budget, rng, fee_bps,
+            trusted_cost=all_in(trusted_price, fee_bps), max_total_cost=max_total_cost,
+            exclude=(trusted_address,), policy=policy or PairingPolicy(),
+        )  # fmt: skip
     pair = (first.address, second.address)
 
     commit_deadline = backend.now() + commit_window
@@ -90,9 +116,11 @@ def run_job(
     )  # fmt: skip
     chain_id, evaluator = backend.chain_id, backend.evaluator_address
 
+    calls: list[ProviderCall] = []
     sealed: dict[Address, tuple[str, bytes, bytes]] = {}
     for address in pair:
-        answer = _solve(providers_by_address[address], task_prompt)
+        calls.append(_solve(providers_by_address[address], address, "cheap", task_prompt))
+        answer = calls[-1].answer
         if answer is None:
             continue
         digest, salt = answer_hash(answer), rng.randbytes(32)
@@ -120,7 +148,8 @@ def run_job(
         if len(revealed) < 2:  # a mismatch escalates at once; only a missing reveal waits for the deadline
             backend.wait_until(reveal_deadline)
         backend.escalate(job_id)
-        answer_text = _solve(providers_by_address[trusted_address], task_prompt)
+        calls.append(_solve(providers_by_address[trusted_address], trusted_address, "trusted", task_prompt))
+        answer_text = calls[-1].answer
         if answer_text is not None:
             try:
                 backend.submit_trusted(job_id, trusted_address, answer_hash(answer_text))
@@ -129,6 +158,8 @@ def run_job(
         if answer_text is None:
             backend.wait_until(job.trusted_deadline)
     final = backend.settle(job_id)
+    if history is not None:
+        history.observe(task_class, pair[0], pair[1], final.state is JobState.PASSED)
 
     return JobResult(
         job_id=job_id,
@@ -142,4 +173,5 @@ def run_job(
         payments=dict(final.payouts),
         fee=final.fee,
         refund=final.refund,
+        calls=tuple(calls),
     )

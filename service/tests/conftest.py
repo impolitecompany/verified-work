@@ -30,13 +30,19 @@ class FakeProviders:
     mode: str = "fake"
     low_cost_models: tuple[str, ...] = (LOW_A, LOW_B)
     trusted_model: str = TRUSTED
+    metered: bool = False  # True makes it behave like live providers for billing
 
     def script(self, prompt: str, low_a: str, low_b: str, trusted: str = "") -> None:
         for model, answer in ((LOW_A, low_a), (LOW_B, low_b), (TRUSTED, trusted)):
             self.answers.setdefault(model, {})[prompt] = answer
 
-    def prepare(self, prompt: str) -> Task:
-        return Task(prompt=prompt)
+    def prepare(self, prompt: str, account: str | None = None) -> Task:
+        return Task(prompt=prompt, account=account)
+
+    def worst_case_nano(self, model: str, prompt: str) -> int:
+        if not self.metered:
+            return 0
+        return 2 * (TRUSTED_COST_NANO if model == TRUSTED else LOW_COST_NANO)
 
     def answer(self, model: str, task: Task) -> ModelAnswer:
         self.calls.append((model, task.prompt))

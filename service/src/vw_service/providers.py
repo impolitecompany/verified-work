@@ -7,8 +7,6 @@ experiment (github.com/koko1123/agent-economy), found the same way the client re
 
 from __future__ import annotations
 
-import importlib
-import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +15,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from vw_client.provider import extract_answer
-from vw_client.replay import DEFAULT_CALLS, POOLS, TRUSTED_MODEL, Calls, load_calls
+from vw_client.replay import DEFAULT_CALLS, POOLS, TRUSTED_MODEL, Calls, TaskRecord, load_calls, load_task_records
 
 from .config import LiveSettings, float_usd_to_nano
 
@@ -25,6 +23,7 @@ LIVE_SYSTEM_PROMPT = (
     "Solve the task. You may show brief working, then finish with a final line in exactly this form:\n"
     "ANSWER: <your answer>"
 )
+LIVE_BUCKET = "live"
 _FRAMING_TOKENS = 64  # allowance for chat framing when bounding prompt tokens from above
 
 
@@ -41,7 +40,7 @@ class SpendCapExceeded(Exception):
 
     def __init__(self, scope: str) -> None:
         super().__init__(f"{scope} spend cap reached")
-        self.scope = scope  # "request" or "daily"
+        self.scope = scope  # "request", "key" (one API key's daily cap) or "daily" (everyone's)
 
 
 @dataclass(frozen=True)
@@ -56,6 +55,8 @@ class Task:
 
     prompt: str
     ref: int | None = None  # recorded task id
+    task_class: str | None = None  # the class the provider set suggests for this prompt, if it knows one
+    account: str | None = None  # whose per-key spend cap the calls count against; None for unkeyed use
     spent_nano: int = 0
 
 
@@ -68,8 +69,10 @@ class Example:
 
 
 class SpendMeter(Protocol):
-    def spent_today(self) -> int: ...
-    def add(self, nano: int) -> None: ...
+    """Model spend per UTC day, by bucket: "live" for everything, "key:<id>" for one API key."""
+
+    def spent_today(self, bucket: str) -> int: ...
+    def add(self, bucket: str, nano: int) -> None: ...
 
 
 class Providers(Protocol):
@@ -79,9 +82,15 @@ class Providers(Protocol):
     def low_cost_models(self) -> tuple[str, ...]: ...
     @property
     def trusted_model(self) -> str: ...
+    @property
+    def metered(self) -> bool: ...  # True when a call costs the operator money now (live); False for recorded
 
-    def prepare(self, prompt: str) -> Task:
+    def prepare(self, prompt: str, account: str | None = None) -> Task:
         """Raises UnknownPrompt if this provider set cannot answer the prompt at all."""
+        ...
+
+    def worst_case_nano(self, model: str, prompt: str) -> int:
+        """Upper bound on what one call of `model` on this prompt can cost the operator. 0 when not metered."""
         ...
 
     def answer(self, model: str, task: Task) -> ModelAnswer:
@@ -98,37 +107,17 @@ class Providers(Protocol):
 # ---- recorded ---------------------------------------------------------------------------
 
 
-def load_task_prompts(repo: Path, count: int) -> dict[int, tuple[str, str, str]] | None:
-    """task id -> (type, prompt, ground-truth answer) from agent_economy.real.tasks, or None.
-
-    The client's `load_tasks` does the same import but drops the prompt text, which is the one thing
-    the service matches on. Like it, this imports read-only with bytecode writing off.
-    """
-    if not (repo / "agent_economy" / "real" / "tasks.py").exists():
-        return None
-    saved = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    sys.path.insert(0, str(repo))
-    try:
-        tasks = importlib.import_module("agent_economy.real.tasks").make_tasks(count)
-        return {index: (str(task.type), str(task.prompt), str(task.answer)) for index, task in enumerate(tasks)}
-    except Exception:  # noqa: BLE001 - any failure means the recorded tasks are unavailable
-        return None
-    finally:
-        sys.path.remove(str(repo))
-        sys.dont_write_bytecode = saved
-
-
 class RecordedProviders:
     """Answers and real per-call cost from the recorded calls file, matched by exact prompt text."""
 
     mode = "recorded"
+    metered = False
 
     def __init__(
         self,
         calls: Calls,
-        tasks: dict[int, tuple[str, str, str]],
-        low_cost_models: tuple[str, ...] = POOLS[3],
+        tasks: dict[int, TaskRecord],
+        low_cost_models: tuple[str, ...] = POOLS[5],
         trusted_model: str = TRUSTED_MODEL,
     ) -> None:
         self.low_cost_models = low_cost_models
@@ -137,19 +126,19 @@ class RecordedProviders:
         models = (*low_cost_models, trusted_model)
         # Only tasks every model was recorded on can be served.
         self._tasks = {t: v for t, v in tasks.items() if all(t in calls.answers.get(m, {}) for m in models)}
-        self._by_prompt = {prompt: task for task, (_, prompt, _) in self._tasks.items()}
+        self._by_prompt = {record.prompt: task for task, record in self._tasks.items()}
 
     @classmethod
     def load(
         cls, calls_path: Path = DEFAULT_CALLS, low_cost_models: tuple[str, ...] | None = None
     ) -> RecordedProviders:
-        """`low_cost_models` defaults to the client replay's pool of three."""
+        """`low_cost_models` defaults to the client replay's pool of five."""
         if not calls_path.exists():
             raise ProvidersUnavailable(
                 f"recorded calls file not found at {calls_path}; check out github.com/koko1123/agent-economy beside "
                 "this repository or start the process with AGENT_ECONOMY_DIR pointing at a checkout"
             )
-        pool = low_cost_models or POOLS[3]
+        pool = low_cost_models or POOLS[5]
         if len(set(pool)) < 2 or len(set(pool)) != len(pool) or TRUSTED_MODEL in pool:
             raise ProvidersUnavailable("the recorded pool needs at least two distinct low-cost models")
         calls = load_calls(calls_path, (*pool, TRUSTED_MODEL))
@@ -157,7 +146,7 @@ class RecordedProviders:
         if empty:
             raise ProvidersUnavailable(f"no recorded calls for {', '.join(empty)} in {calls_path}")
         count = max(max(per_task) for per_task in calls.answers.values()) + 1
-        tasks = load_task_prompts(calls_path.resolve().parent.parent, count)
+        tasks = load_task_records(calls_path.resolve().parent.parent, count)
         if tasks is None:
             raise ProvidersUnavailable(f"agent_economy.real.tasks is not importable next to {calls_path}")
         return cls(calls, tasks, pool, TRUSTED_MODEL)
@@ -165,13 +154,16 @@ class RecordedProviders:
     def __len__(self) -> int:
         return len(self._tasks)
 
-    def prepare(self, prompt: str) -> Task:
+    def prepare(self, prompt: str, account: str | None = None) -> Task:
         task = self._by_prompt.get(prompt)
         if task is None:
             task = self._by_prompt.get(prompt.strip())
         if task is None:
             raise UnknownPrompt
-        return Task(prompt=prompt, ref=task)
+        return Task(prompt=prompt, ref=task, task_class=self._tasks[task].type, account=account)
+
+    def worst_case_nano(self, model: str, prompt: str) -> int:
+        return 0  # nothing is spent when a recorded answer is served
 
     def answer(self, model: str, task: Task) -> ModelAnswer:
         assert task.ref is not None
@@ -185,7 +177,7 @@ class RecordedProviders:
 
     def examples(self, limit: int, offset: int) -> list[Example]:
         ids = sorted(self._tasks)[offset : offset + limit]
-        return [Example(t, self._tasks[t][0], self._tasks[t][1], self._tasks[t][2]) for t in ids]
+        return [Example(t, self._tasks[t].type, self._tasks[t].prompt, self._tasks[t].answer) for t in ids]
 
 
 # ---- live -------------------------------------------------------------------------------
@@ -195,12 +187,14 @@ class LiveProviders:
     """OpenAI-compatible `/chat/completions` over httpx, with spend caps checked before every call.
 
     Before a call its worst case is bounded from above (prompt bytes as tokens, the full output
-    allowance) and the call is refused if that could pass the per-request cap or the daily cap.
+    allowance) and the call is refused if that could pass the per-request cap, the calling key's
+    daily cap or the daily cap for everyone.
     Afterwards the real cost from the reported token usage is added to the meter; if usage is
     missing or the call failed after being sent, the worst case is added instead.
     """
 
     mode = "live"
+    metered = True
 
     def __init__(self, settings: LiveSettings, meter: SpendMeter, transport: httpx.BaseTransport | None = None) -> None:
         url = urlsplit(settings.base_url)
@@ -222,8 +216,8 @@ class LiveProviders:
     def close(self) -> None:
         self._client.close()
 
-    def prepare(self, prompt: str) -> Task:
-        return Task(prompt=prompt)
+    def prepare(self, prompt: str, account: str | None = None) -> Task:
+        return Task(prompt=prompt, account=account)
 
     def known_cost_nano(self, model: str, task: Task) -> int | None:
         return None
@@ -253,7 +247,10 @@ class LiveProviders:
         with self._lock:
             if task.spent_nano + worst > self._settings.request_spend_cap_nano:
                 raise SpendCapExceeded("request")
-            if self._meter.spent_today() + worst > self._settings.daily_spend_cap_nano:
+            key_bucket = None if task.account is None else f"key:{task.account}"
+            if key_bucket and self._meter.spent_today(key_bucket) + worst > self._settings.key_daily_spend_cap_nano:
+                raise SpendCapExceeded("key")
+            if self._meter.spent_today(LIVE_BUCKET) + worst > self._settings.daily_spend_cap_nano:
                 raise SpendCapExceeded("daily")
             cost = worst  # what is booked if anything below fails after the request went out
             try:
@@ -276,5 +273,7 @@ class LiveProviders:
                 content = body["choices"][0]["message"]["content"] or ""
             finally:
                 task.spent_nano += cost
-                self._meter.add(cost)
+                self._meter.add(LIVE_BUCKET, cost)
+                if key_bucket:
+                    self._meter.add(key_bucket, cost)
         return ModelAnswer(extract_answer(str(content), require_marker=True), cost)

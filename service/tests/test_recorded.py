@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from conftest import MakeService
 from fastapi.testclient import TestClient
-from vw_client.replay import DEFAULT_CALLS, POOLS, TRUSTED_MODEL, load_calls
+from vw_client.replay import DEFAULT_CALLS, POOLS, TRUSTED_MODEL, TaskRecord, load_calls
 
 from vw_service.app import create_app
 from vw_service.config import Settings
@@ -44,11 +44,11 @@ def synthetic_providers(tmp_path: Path) -> RecordedProviders:
         encoding="utf-8",
     )
     tasks = {
-        0: ("arith", "What is 3 + 4?", "7"),
-        1: ("arith", "What is 3 - 2?", "1"),
-        2: ("trace", "Unanswerable", "x"),
+        0: TaskRecord("arith", "What is 3 + 4?", "7"),
+        1: TaskRecord("arith", "What is 3 - 2?", "1"),
+        2: TaskRecord("trace", "Unanswerable", "x"),
     }
-    return RecordedProviders(load_calls(path, (*POOL, TRUSTED_MODEL)), tasks)
+    return RecordedProviders(load_calls(path, (*POOL, TRUSTED_MODEL)), tasks, POOL)
 
 
 def test_unknown_prompt_in_recorded_mode_is_422(make_service: MakeService, tmp_path: Path) -> None:
@@ -78,7 +78,7 @@ def test_recorded_answers_costs_and_examples(make_service: MakeService, tmp_path
     _, _, auth = service.new_key(1_000_000)
     listed = service.client.get("/v1/examples", params={"limit": 2}).json()
     assert listed["total"] == 3 and [e["id"] for e in listed["examples"]] == [0, 1]
-    assert listed["examples"][0] == {"id": 0, "task_type": "arith", "prompt": "What is 3 + 4?", "expected": "7"}
+    assert listed["examples"][0] == {"id": 0, "task_class": "arith", "prompt": "What is 3 + 4?", "expected": "7"}
 
     agreed = service.client.post("/v1/answers", json={"prompt": "What is 3 + 4?"}, headers=auth).json()
     assert agreed["status"] == "agreed" and agreed["answer"] == "7"
@@ -185,6 +185,8 @@ def test_evaluation_end_to_end_on_recorded_data(make_service: MakeService, recor
     baseline = POOL[0]
     assert summary["trusted_alone"]["model"] == TRUSTED_MODEL and summary["low_cost_alone"]["model"] == baseline
     truth = [_canonical(expected) for _, expected in tasks[:50]]
+    types = [e["task_class"] for e in examples["examples"]]
+    assert set(types) == {"arith", "string", "trace"}
     for name, model in (("trusted_alone", TRUSTED_MODEL), ("low_cost_alone", baseline)):
         correct = sum(raw[model][t][0] == truth[t] for t in range(50))
         assert summary[name]["correct"] == correct
@@ -196,7 +198,8 @@ def test_evaluation_end_to_end_on_recorded_data(make_service: MakeService, recor
     outcomes = {"agreed": 0, "resolved": 0, "no_answer": 0}
     for t, row in enumerate(rows):
         first, second = row["pipeline"]["providers"][:2]
-        assert first != second and {first, second} <= set(POOL)
+        assert first != second and {first, second} <= set(POOLS[5])
+        assert row["task_class"] == types[t]
         a, b = raw[first][t][0], raw[second][t][0]
         trusted = raw[TRUSTED_MODEL][t][0]
         cost += raw[first][t][1] + raw[second][t][1]
@@ -231,5 +234,6 @@ def test_recorded_example_through_answers(make_service: MakeService, recorded: R
     assert body["status"] in ("agreed", "resolved") and body["answer"]
     receipt = service.client.get(f"/v1/receipts/{body['receipt_id']}", headers=auth).json()
     assert receipt["mode"] == "recorded" and receipt["prompt_chars"] == len(prompt)
+    assert receipt["task_class"] == "arith"  # the recorded task's type, since the request named no class
     padded = service.client.post("/v1/answers", json={"prompt": prompt + "\n"}, headers=auth)
     assert padded.status_code == 200  # surrounding whitespace does not defeat the exact match

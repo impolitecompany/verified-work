@@ -9,7 +9,28 @@ Status: prototype. The default build answers only recorded example tasks, takes 
 no external review. Do not put it on the public internet as it is.
 
 Each request runs one job through `vw_client.run_job` on a `MemoryBackend` that the service holds, so
-the payment rules are exactly the ones in `../SPEC.md` section 2.
+the payment rules are exactly the ones in `../SPEC.md` section 2. The pair of low-cost models is
+chosen by expected agreement (`vw_client.selection`, described in `../client/README.md`), per task
+class, learning from the jobs the process has run.
+
+## Measured on the recorded tasks (synthetic tasks, n = 180)
+
+All 180 recorded tasks through `POST /v1/evaluations` on a fresh process (cold start, tasks in id
+order, default pool of five low-cost models, one task class per task type), five runs with different
+random seeds:
+
+| | Correct | Model cost, 180 tasks (USD) | Per job (USD) | Passed by agreement |
+|---|---|---|---|---|
+| Pipeline, agreement pairing (default) | 177 of 180 in every run (98.3%) | 0.495 to 0.640, mean 0.553 | 0.0031 | 106 to 123, mean 117 |
+| Pipeline, SPEC v0.1 pairing (`VW_PAIRING=spec`) | 175 to 177 | 0.686 to 0.784, mean 0.726 | 0.0040 | 83 to 101, mean 92 |
+| Trusted model alone (`claude-sonnet-5-5`) | 175 of 180 (97.2%) | 0.969 | 0.0054 | n/a |
+| One low-cost model alone (`openai-gpt-oss-120b`) | 151 of 180 (83.9%) | 0.047 | 0.0003 | n/a |
+
+So on this data the default pipeline is as accurate as the trusted model at a bit over half its model
+cost. It is not as cheap as the best pair per task type chosen with hindsight (0.425 USD for the 180):
+the pipeline starts with no history and pays to learn which pair agrees, and what it learns is lost
+when the process restarts. `../client/README.md` has the held-out numbers and the learning curve.
+These are synthetic tasks; no real workload has been tested.
 
 ## Run locally
 
@@ -55,7 +76,8 @@ return 503 `providers_unavailable`.
 
 ### GET /v1/info
 
-Mode, model names, the placeholder prices and the limits, for an onboarding page.
+Mode, model names, the allowed task classes, the pairing rule, the placeholder prices and the limits,
+for an onboarding page.
 
 ```
 curl -s http://127.0.0.1:8000/v1/info
@@ -63,7 +85,7 @@ curl -s http://127.0.0.1:8000/v1/info
 
 ### GET /v1/examples?limit=6&offset=0
 
-A slice of the recorded tasks: `{mode, total, examples: [{id, task_type, prompt, expected}]}`. In
+A slice of the recorded tasks: `{mode, total, examples: [{id, task_class, prompt, expected}]}`. In
 recorded mode these are the only prompts the service answers. `limit` is 1..50. Empty in live mode.
 
 ```
@@ -72,7 +94,7 @@ curl -s "http://127.0.0.1:8000/v1/examples?limit=2"
 
 ### POST /v1/try
 
-One job, no key, for the onboarding page. Body: `{"prompt": "...", "task_class": "default",
+One job, no key, for the onboarding page. Body: `{"prompt": "...", "task_class": null,
 "max_price": null}`. Same response as `/v1/answers`, plus `"billed": false` and
 `"trial": {"runs_left_today": N}`. `charged` is what a key would have been charged; nobody is.
 
@@ -96,7 +118,7 @@ One job, billed to the key. Needs `Authorization: Bearer <key>`.
 | Field | Meaning |
 |---|---|
 | `prompt` | the task; up to `VW_MAX_PROMPT_CHARS` characters |
-| `task_class` | optional, default `"default"`; lower-case name matching `^[a-z0-9][a-z0-9_.-]{0,31}$`. Provider records are kept per class |
+| `task_class` | optional; must be one of the operator's task classes (`task_classes` in `/v1/info`), otherwise 422 `unknown_task_class` with the `allowed` list. Callers cannot create classes. When omitted, a recorded example runs in the class of its task type (`arith`, `string`, `trace`) and anything else in the first allowed class. Provider and pair records are kept per class |
 | `max_price` | optional; the most the job may cost, in micro-dollars. It is the job's budget and must cover both low-cost providers and the trusted one with fees (`required_budget` in `/v1/info`), as the SPEC requires. Default: exactly that amount |
 
 The key must hold the whole budget before the job runs (402 `insufficient_credit`, with `balance` and
@@ -114,12 +136,13 @@ models that were asked; the trusted model appears only when the job escalated.
 `baseline.trusted_model_cost_usd` is what the trusted model alone costs on this task; it is known in
 recorded mode and `null` in live mode. Other errors: 401 `missing_api_key` /
 `invalid_api_key`, 422 `not_a_recorded_example` ("this demo build only answers the recorded example
-tasks"), 422 `max_price_too_low`, 429 `rate_limited`, 503 `upstream_budget_exhausted` (live mode).
+tasks"), 422 `max_price_too_low`, 422 `unknown_task_class`, 429 `rate_limited`, and in live mode 429
+`key_spend_cap_reached` (the key's daily model spend cap) and 503 `upstream_budget_exhausted`.
 
 ### POST /v1/evaluations and GET /v1/evaluations/{id}
 
-"See it on your own data." Upload a JSON list of `{"prompt", "expected"}` (1..50 items), or
-`{"items": [...], "task_class": "..."}`. Returns 202 with an id; the items run as a background job.
+"See it on your own data." Upload a JSON list of `{"prompt", "expected"}` (1..50 items with a key,
+1..5 without), or `{"items": [...], "task_class": "..."}`. Returns 202 with an id; the items run as a background job.
 
 ```
 curl -s -X POST http://127.0.0.1:8000/v1/evaluations -H "Authorization: Bearer $VW_KEY" \
@@ -131,21 +154,32 @@ curl -s http://127.0.0.1:8000/v1/evaluations/eval_... -H "Authorization: Bearer 
 
 The result has `status` (`queued`, `running`, `done`, `failed`), `items_done`, and when done:
 
-- `summary`: `items`, `evaluated`, `skipped`, and for each of `pipeline`, `trusted_alone` and
+- `summary`: `items`, `evaluated`, `skipped`, `baseline_charged`, and for each of `pipeline`, `trusted_alone` and
   `low_cost_alone` the `correct` count, `accuracy` (over evaluated items) and `model_cost_usd`. The
   pipeline also has `charged`, `fee` and counts of `agreed`, `resolved`, `no_answer`.
 - `rows`: per item the SHA-256 and length of the prompt (not the prompt), the canonical `expected`,
-  the pipeline's `status`, `answer`, `correct`, the models it asked, `charged`, `receipt_id`, and what the
-  trusted model alone and the one low-cost model alone answered and cost.
+  the `task_class` used, the pipeline's `status`, `answer`, `correct`, the models it asked, `charged`,
+  `receipt_id`, `baseline_charged`, and what the trusted model alone and the one low-cost model alone
+  answered and cost.
 
 An answer is correct when its canonical form equals the canonical form of `expected` exactly (SPEC
 section 1); no answer counts as wrong. `low_cost_alone` is one fixed model (`VW_BASELINE_LOW_COST_MODEL`,
 default the first of the pool), not a model picked after seeing the results.
 
-With a key, every item is a normal billed job. Without a key, one upload uses one of the address's
-trial runs and every item's model cost counts against the shared trial budget; items that no longer fit
-are returned as `skipped` with a `skip_reason`. Items the service cannot answer are skipped too, and
-the upload is refused (422) only if none can be answered. An evaluation started with a key can only be
+With a key, every item is a normal billed job, and the key must hold the worst case for the whole
+upload before it starts (402 `insufficient_credit` otherwise): each item's job budget plus, in live
+mode, the most its two baseline calls can be billed at. The two single-model baselines share calls
+with the job. In live mode a baseline call the job did not itself need is extra model spend and is
+billed to the key at model cost plus `VW_BASELINE_MARGIN_BPS`, as its own ledger debit
+(`baseline:<evaluation id>:<item>`) and as `baseline_charged` in the result. In recorded mode
+baseline calls cost nothing and are free.
+
+Without a key, every answerable item uses one of the address's trial runs. The upload is refused up
+front (429 `trial_limit_reached`, with `runs_left` and `runs_needed`) if the address has too few left,
+and is limited to `VW_TRIAL_EVAL_MAX_ITEMS` items (422 `bad_item_count`). Every item's model cost
+counts against the shared trial budget; items that no longer fit are returned as `skipped` with a
+`skip_reason`. Items the service cannot answer are skipped too, and the upload is refused (422) only
+if none can be answered. An evaluation started with a key can only be
 read with that key; one started without is readable by anyone who has its id.
 
 ### GET /v1/receipts/{id}
@@ -176,7 +210,12 @@ writes to the environment.
 | `VW_MODE` | `recorded` | `recorded` or `live`. Live must be asked for explicitly |
 | `VW_DB_PATH` | `vw_service.sqlite3` | SQLite file |
 | `AGENT_ECONOMY_DIR` | sibling `agent-economy` | read by `vw_client.replay`: where the recorded calls live |
-| `VW_RECORDED_LOW_COST_MODELS` | the client replay's pool of three | recorded mode: comma-separated recorded model names forming the low-cost pool |
+| `VW_RECORDED_LOW_COST_MODELS` | the client replay's pool of five | recorded mode: comma-separated recorded model names forming the low-cost pool |
+| `VW_TASK_CLASSES` | `default,arith,string,trace` | the task classes callers may name; the first is the default. This is the whole registry |
+| `VW_PAIRING` | `agreement` | `agreement` (pairing by expected agreement) or `spec` (SPEC v0.1: random pair of the top three) |
+| `VW_PAIR_EXPLORE_BPS` | `500` | share of jobs given to a random pair, in basis points |
+| `VW_PAIR_MIN_JOBS` | `3` | jobs a provider gets in a class before the rule starts exploiting |
+| `VW_PAIR_PRIOR_WEIGHT` | `8` | how many jobs of pair history the individual pass rates count for |
 | `VW_BASELINE_LOW_COST_MODEL` | first of the pool | the model used for "one low-cost model alone" in evaluations |
 | `VW_PRICE_LOW_COST_MICRO` | `10000` | PLACEHOLDER price per accepted low-cost answer, micro-dollars |
 | `VW_PRICE_TRUSTED_MICRO` | `100000` | PLACEHOLDER price when the trusted provider settles a job |
@@ -185,19 +224,22 @@ writes to the environment.
 | `VW_TRIAL_DAILY_SPEND_CAP_USD` | `1.00` | real model cost all unkeyed use may reach per UTC day |
 | `VW_MAX_PROMPT_CHARS` | `4000` | prompt length cap |
 | `VW_MAX_BODY_BYTES` | `524288` | request body cap |
-| `VW_EVAL_MAX_ITEMS` | `50` | items per evaluation upload |
+| `VW_EVAL_MAX_ITEMS` | `50` | items per evaluation upload with a key |
+| `VW_TRIAL_EVAL_MAX_ITEMS` | `5` | items per evaluation upload without a key (each item is one trial run) |
+| `VW_BASELINE_MARGIN_BPS` | `2000` | PLACEHOLDER margin on billed baseline calls in keyed live evaluations |
 | `VW_RATE_PER_KEY_PER_MINUTE` | `120` | fixed one-minute window per key |
 | `VW_RATE_PER_IP_PER_MINUTE` | `60` | fixed one-minute window per address, all `/v1` routes |
 | `VW_CORS_ORIGINS` | none | comma-separated origins allowed to call from a browser |
 | `VW_BEHIND_PROXY` | off | trust `X-Forwarded-For`; only set when a proxy you run always sets it |
 | `VW_TRUSTED_PROXY_HOPS` | `1` | how many proxies append to `X-Forwarded-For`; the address that many from the right is used |
 
-Live mode only (`VW_MODE=live`). The service refuses to start if `VW_LIVE_DAILY_SPEND_CAP_USD` or any
-other variable without a default is missing.
+Live mode only (`VW_MODE=live`). The service refuses to start if `VW_LIVE_DAILY_SPEND_CAP_USD`,
+`VW_LIVE_KEY_DAILY_SPEND_CAP_USD` or any other variable without a default is missing.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `VW_LIVE_DAILY_SPEND_CAP_USD` | none, required | upstream spend allowed per UTC day, all callers together |
+| `VW_LIVE_KEY_DAILY_SPEND_CAP_USD` | none, required | upstream spend allowed per UTC day for one API key |
 | `VW_LIVE_REQUEST_SPEND_CAP_USD` | `0.05` | upstream spend allowed for one prompt |
 | `VW_LIVE_BASE_URL` | required | OpenAI-compatible base URL (https; http only for loopback) |
 | `VW_LIVE_API_KEY` | required | upstream key |
@@ -208,7 +250,8 @@ other variable without a default is missing.
 | `VW_LIVE_MAX_TOKENS` | `1024` | output allowance per call |
 
 Before each live call its worst case is bounded from above (prompt bytes counted as tokens plus the
-whole output allowance) and the call is refused if that could pass either cap. Afterwards the cost from
+whole output allowance) and the call is refused if that could pass the per-prompt cap, the calling
+key's daily cap or the daily cap for everyone. Afterwards the cost from
 the reported token usage is booked; if usage is missing or the call failed after it was sent, the worst
 case is booked.
 
@@ -238,10 +281,11 @@ Placeholder:
 
 - No checkout, no self-serve signup, no refunds, no invoices, no key rotation beyond `revoke-key`.
 - Recorded mode answers 180 fixed prompts and nothing else.
-- The pool and pairing are the SPEC's default: a random pair from the top three low-cost providers of one
-  task class. On the recorded tasks that pair disagrees often, so most jobs are settled by the trusted
-  model and cost close to using it alone. The better per-task-type pairing that the top-level README
-  quotes is not implemented here.
+- What the pairing rule has learned (provider records and pair history) lives in process memory, so
+  every restart is a cold start and pays the learning cost again. The rule's parameters were chosen on
+  the same 180 synthetic tasks they are measured on.
+- Pairing by agreement rewards two providers that always return the same answer. Here the "providers"
+  are model names in one process so nothing can exploit it, but nothing here would detect it either.
 - One process only. The backend, provider records and job ids live in memory and are lost on restart;
   the memory backend keeps every job for the life of the process. All jobs run one at a time behind a
   lock, so live mode would be slow under load. Credit is checked and debited under that lock; two
@@ -249,10 +293,12 @@ Placeholder:
 - Evaluations run in the request worker's background queue, not a durable job queue. A restart marks
   unfinished ones as failed. Items already billed stay billed.
 - Live mode: no retries, no streaming, no timeouts beyond the HTTP client's, one upstream endpoint for all
-  models, one price for all low-cost models, and evaluations make up to two extra unbilled calls per item
-  for the single-model baselines.
+  models, one price for all low-cost models. A job that ends with no answer is free to the caller but
+  still cost the operator its model calls; the per-key and daily caps bound that, nothing bills it.
+  Unkeyed evaluations in live mode make the baseline calls unbilled, bounded by the trial limits.
 - The key holder must have the full budget (all three providers) in credit even though no job can charge
-  that much.
+  that much; an evaluation needs that for every item at once. Nothing is held: the check and every
+  debit run under the one process lock.
 - No prompt encryption. Prompts are held in memory for the request and not stored or logged, but in
   live mode they go to the upstream provider in the clear.
 - Rate limiting is a fixed window in SQLite with one write per request. Addresses are stored as SHA-256

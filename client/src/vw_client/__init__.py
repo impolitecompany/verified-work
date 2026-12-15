@@ -3,10 +3,11 @@
 from .backend import Backend, MemoryBackend
 from .canonical import answer_hash, canonical, commitment, keccak256, task_class_id, to_address
 from .clock import Clock, ManualClock
-from .job import JobError, JobResult, run_job
+from .job import JobError, JobResult, ProviderCall, run_job
 from .model import Address, BackendError, Job, JobState, Outcome, ProviderRecord
-from .provider import OpenAICompatProvider, Provider, ScriptedProvider, extract_answer
+from .provider import OpenAICompatProvider, Provider, ProviderAnswer, ScriptedProvider, extract_answer
 from .ranking import NotEnoughProviders, pick_pair, rank, select_pair
+from .selection import PairHistory, PairingPolicy, PairRecord, select_pair_by_agreement
 
 __all__ = [
     "Address",
@@ -22,7 +23,12 @@ __all__ = [
     "NotEnoughProviders",
     "OpenAICompatProvider",
     "Outcome",
+    "PairHistory",
+    "PairRecord",
+    "PairingPolicy",
     "Provider",
+    "ProviderAnswer",
+    "ProviderCall",
     "ProviderRecord",
     "ScriptedProvider",
     "answer_hash",
@@ -34,6 +40,7 @@ __all__ = [
     "rank",
     "run_job",
     "select_pair",
+    "select_pair_by_agreement",
     "task_class_id",
     "to_address",
 ]

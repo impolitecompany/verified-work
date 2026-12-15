@@ -154,8 +154,18 @@ def load_calls(path: Path, models: tuple[str, ...]) -> Calls:
     return Calls(answers, usd)
 
 
-def load_tasks(repo: Path, count: int) -> dict[int, tuple[str, str]] | None:
-    """task id -> (type, ground-truth answer) from agent_economy.real.tasks, or None. Writes nothing there."""
+@dataclass(frozen=True)
+class TaskRecord:
+    type: str
+    prompt: str
+    answer: str  # ground truth
+
+
+def load_task_records(repo: Path, count: int) -> dict[int, TaskRecord] | None:
+    """task id -> type, prompt text and ground-truth answer from agent_economy.real.tasks, or None.
+
+    Imports that module from the checkout (so it runs its code) and writes nothing there.
+    """
     if not (repo / "agent_economy" / "real" / "tasks.py").exists():
         return None
     saved = sys.dont_write_bytecode
@@ -163,12 +173,18 @@ def load_tasks(repo: Path, count: int) -> dict[int, tuple[str, str]] | None:
     sys.path.insert(0, str(repo))
     try:
         tasks = importlib.import_module("agent_economy.real.tasks").make_tasks(count)
-        return {index: (str(task.type), str(task.answer)) for index, task in enumerate(tasks)}
+        return {i: TaskRecord(str(task.type), str(task.prompt), str(task.answer)) for i, task in enumerate(tasks)}
     except Exception:  # noqa: BLE001 - any failure just disables the optional mode
         return None
     finally:
         sys.path.remove(str(repo))
         sys.dont_write_bytecode = saved
+
+
+def load_tasks(repo: Path, count: int) -> dict[int, tuple[str, str]] | None:
+    """task id -> (type, ground-truth answer), or None. Kept for callers that do not need the prompt."""
+    records = load_task_records(repo, count)
+    return None if records is None else {index: (task.type, task.answer) for index, task in records.items()}
 
 
 def best_pairs(calls: Calls, pool: tuple[str, ...], types: dict[int, str]) -> dict[str, tuple[str, str]]:

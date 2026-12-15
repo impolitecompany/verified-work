@@ -10,7 +10,15 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from vw_client import JobState, MemoryBackend, NotEnoughProviders, run_job
+from vw_client import (
+    JobState,
+    MemoryBackend,
+    NotEnoughProviders,
+    PairHistory,
+    PairingPolicy,
+    ProviderAnswer,
+    run_job,
+)
 from vw_client.canonical import answer_hash, canonical, keccak256, task_class_id
 from vw_client.clock import ManualClock
 from vw_client.replay import model_address
@@ -26,41 +34,62 @@ RECORDED_ONLY = "this demo build only answers the recorded example tasks"
 
 
 class ItemCalls:
-    """The model calls made for one prompt. Each model is asked at most once; failures are remembered."""
+    """The model calls made for one prompt: each model is asked at most once, results and failures are kept.
+
+    The pipeline job and the single-model baselines of an evaluation share these, so a model that
+    both need is paid for once.
+    """
 
     def __init__(self, providers: Providers, task: Task) -> None:
         self.providers = providers
         self.task = task
-        self.fatal: SpendCapExceeded | None = None
         self._answers: dict[str, ModelAnswer] = {}
+        self._errors: dict[str, Exception] = {}
+        self._costs: dict[str, int] = {}
 
-    def get(self, model: str) -> ModelAnswer:
-        """Never raises: a failed call is an empty answer carrying whatever the attempt cost."""
+    def call(self, model: str) -> ModelAnswer:
+        """The model's answer. A failure is raised, and raised again on every later request for that model."""
+        if model in self._errors:
+            raise self._errors[model]
         if model not in self._answers:
             before = self.task.spent_nano
             try:
                 self._answers[model] = self.providers.answer(model, self.task)
-            except SpendCapExceeded as error:
-                self.fatal = error
-                self._answers[model] = ModelAnswer("", 0)
-            except Exception:  # noqa: BLE001 - any provider failure is a missing answer
-                self._answers[model] = ModelAnswer("", self.task.spent_nano - before)
+            except Exception as error:
+                self._errors[model] = error
+                self._costs[model] = self.task.spent_nano - before  # what the failed attempt was booked at
+                raise
+            self._costs[model] = self._answers[model].cost_nano
         return self._answers[model]
+
+    def text(self, model: str) -> str:
+        """The answer text, or "" when the model failed. Never raises."""
+        try:
+            return self.call(model).text
+        except Exception:  # noqa: BLE001 - a failed baseline call is an unanswered baseline
+            return ""
+
+    def cost_nano(self, model: str) -> int:
+        return self._costs.get(model, 0)
+
+    def cap_hit(self) -> SpendCapExceeded | None:
+        return next((e for e in self._errors.values() if isinstance(e, SpendCapExceeded)), None)
 
     @property
     def spent_nano(self) -> int:
-        return sum(answer.cost_nano for answer in self._answers.values())
+        return sum(self._costs.values())
 
 
 class _Adapter:
-    """A `vw_client.Provider` for one model within one request."""
+    """A `vw_client.Provider` for one model within one request. Failures propagate; run_job records them."""
 
     def __init__(self, calls: ItemCalls, model: str) -> None:
         self._calls = calls
         self._model = model
 
-    def solve(self, task_prompt: str) -> str:
-        return self._calls.get(self._model).text
+    def solve(self, task_prompt: str) -> ProviderAnswer:
+        answer = self._calls.call(self._model)
+        return ProviderAnswer(answer.text, answer.cost_nano)
 
 
 @dataclass(frozen=True)
@@ -103,6 +132,20 @@ class JobReport:
         return body
 
 
+def cap_error(error: SpendCapExceeded) -> ApiError:
+    if error.scope == "key":
+        return ApiError(
+            429,
+            "key_spend_cap_reached",
+            "this API key has reached its daily model spend cap; nothing was charged for this request",
+        )
+    return ApiError(
+        503,
+        "upstream_budget_exhausted",
+        f"the service's {error.scope} model spend cap stopped this job; nothing was charged",
+    )
+
+
 class Pipeline:
     """Holds the MemoryBackend. Everything that touches it runs under `lock` (single process only)."""
 
@@ -129,10 +172,18 @@ class Pipeline:
             chain_id=0,  # no chain: the backend is the in-memory reference
             evaluator_address=model_address("vw-service:evaluator"),
         )
-        self._classes: dict[str, bytes] = {}
+        # Pairing by expected agreement keeps its pair records here; None selects the SPEC v0.1 rule.
+        self.history: PairHistory | None = PairHistory() if settings.pairing == "agreement" else None
+        self.policy = PairingPolicy(settings.pair_explore_bps, settings.pair_min_jobs, settings.pair_prior_weight)
+        # The operator's allowlist is the whole registry: callers cannot add task classes.
+        self._classes = {name: task_class_id(f"vw-service:{name}") for name in settings.task_classes}
         self._addresses: dict[str, bytes] = {}
         if providers is not None:
             self._addresses = {m: model_address(m) for m in (*providers.low_cost_models, providers.trusted_model)}
+            for model, address in self._addresses.items():
+                price = pricing.trusted_price if model == providers.trusted_model else pricing.low_cost_price
+                for class_id in self._classes.values():
+                    self.backend.set_price(address, class_id, price)
 
     @property
     def baseline_model(self) -> str:
@@ -140,14 +191,31 @@ class Pipeline:
         configured = self.settings.baseline_low_cost_model
         return configured if configured in self.providers.low_cost_models else self.providers.low_cost_models[0]
 
-    def begin(self, prompt: str) -> ItemCalls:
+    def begin(self, prompt: str, key_id: int | None = None) -> ItemCalls:
         """Checks that the prompt can be answered at all, before anything is counted or charged."""
         if self.providers is None:
             raise ApiError(503, "providers_unavailable", self.unavailable_reason or "no model providers configured")
         try:
-            return ItemCalls(self.providers, self.providers.prepare(prompt))
+            task = self.providers.prepare(prompt, None if key_id is None else str(key_id))
         except UnknownPrompt:
             raise ApiError(422, "not_a_recorded_example", RECORDED_ONLY, examples="/v1/examples") from None
+        return ItemCalls(self.providers, task)
+
+    def task_class_for(self, requested: str | None, task: Task | None = None) -> str:
+        """The class a job runs in: the requested one if the operator allows it, else the provider set's
+        suggestion for the prompt, else the first allowed class."""
+        allowed = self.settings.task_classes
+        if requested is None:
+            suggested = task.task_class if task is not None else None
+            return suggested if suggested in allowed else allowed[0]
+        if requested not in allowed:
+            raise ApiError(
+                422,
+                "unknown_task_class",
+                "task_class is not one of the classes this service offers",
+                allowed=list(allowed),
+            )
+        return requested
 
     def budget_for(self, max_price: int | None) -> int:
         required = self.settings.pricing.required_budget
@@ -163,57 +231,61 @@ class Pipeline:
             )
         return max_price
 
-    def check_funds(self, key_id: int, budget: int) -> None:
+    def check_funds(self, key_id: int, required: int) -> None:
         balance = self.store.balance(key_id)
-        if balance < budget:
+        if balance < required:
             raise ApiError(
                 402,
                 "insufficient_credit",
-                "the key's prepaid credit does not cover the maximum price of this job; add credit and retry",
+                "the key's prepaid credit does not cover the most this request can cost; add credit and retry",
                 balance=balance,
-                required=budget,
+                required=required,
             )
 
-    def _class_id(self, name: str) -> bytes:
-        if name not in self._classes:
-            if len(self._classes) >= self.settings.max_task_classes:
-                raise ApiError(422, "too_many_task_classes", "this deployment has reached its task class limit")
-            class_id = task_class_id(f"vw-service:{name}")
-            pricing = self.settings.pricing
-            assert self.providers is not None
-            for model, address in self._addresses.items():
-                trusted = model == self.providers.trusted_model
-                self.backend.set_price(address, class_id, pricing.trusted_price if trusted else pricing.low_cost_price)
-            self._classes[name] = class_id
-        return self._classes[name]
+    def baseline_charge(self, cost_nano: int) -> int:
+        """Micro-dollars billed for baseline calls that cost `cost_nano`: cost plus the margin, rounded up."""
+        if cost_nano <= 0:
+            return 0
+        return -(-cost_nano * (10_000 + self.settings.baseline_margin_bps) // (10_000 * 1_000))
+
+    def baseline_reservation(self, prompt: str) -> int:
+        """The most the two baseline calls of one evaluation item can be billed at. 0 when calls are free."""
+        providers = self.providers
+        if providers is None or not providers.metered:
+            return 0
+        worst = providers.worst_case_nano(providers.trusted_model, prompt)
+        return self.baseline_charge(worst + providers.worst_case_nano(self.baseline_model, prompt))
 
     def run(
         self,
         calls: ItemCalls,
         *,
-        task_class: str,
+        task_class: str | None,
         max_price: int | None,
         key_id: int | None,
         evaluation_id: str | None = None,
     ) -> JobReport:
         """Runs the job, debits the key for what the job charged, stores the receipt.
 
-        Raises ApiError 402 before running if the key cannot cover the budget, and 503 (nothing
-        charged, no receipt) if the job got no answer because a live spend cap stopped the calls.
+        Raises ApiError 402 before running if the key cannot cover the budget, and 429 or 503
+        (nothing charged, no receipt) if the job got no answer because a spend cap stopped the calls.
         """
         providers = calls.providers
         prompt = calls.task.prompt
         with self.lock:
+            class_name = self.task_class_for(task_class, calls.task)
             budget = self.budget_for(max_price)
             if key_id is not None:
                 self.check_funds(key_id, budget)
-            class_id = self._class_id(task_class)
             caller = model_address("vw-service:trial" if key_id is None else f"vw-service:key:{key_id}")
             self.backend.mint(caller, budget)  # the backend's token stands in for escrow; SQLite holds real credit
             offered = {address: _Adapter(calls, model) for model, address in self._addresses.items()}
             trusted_address = self._addresses[providers.trusted_model]
             try:
-                result = run_job(self.backend, caller, prompt, class_id, budget, offered, trusted_address, self._rng)
+                result = run_job(
+                    self.backend, caller, prompt, self._classes[class_name], budget, offered, trusted_address,
+                    self._rng, history=self.history, policy=self.policy,
+                )  # fmt: skip
             except NotEnoughProviders:
                 raise ApiError(500, "no_provider_pair", "no pair of low-cost providers fits the budget") from None
             charged = sum(result.charges.values())
@@ -221,27 +293,23 @@ class Pipeline:
             status = STATUS[result.state]
             if status == "no_answer":
                 assert charged == 0
-                if calls.fatal is not None:
-                    raise ApiError(
-                        503,
-                        "upstream_budget_exhausted",
-                        f"the service's {calls.fatal.scope} model spend cap stopped this job; nothing was charged",
-                    )
+                stopped = next((c.error for c in result.calls if isinstance(c.error, SpendCapExceeded)), None)
+                if stopped is not None:
+                    raise cap_error(stopped)
 
             names = {address: model for model, address in self._addresses.items()}
-            asked = [result.provider_a, result.provider_b] + ([trusted_address] if result.escalated else [])
             lines = []
-            for address in asked:
-                text = canonical(calls.get(names[address]).text).decode("utf-8")
+            for call in result.calls:
+                text = canonical(call.answer).decode("utf-8") if call.answer is not None else ""
                 lines.append(
                     ProviderLine(
-                        name=names[address],
-                        role="trusted" if address == trusted_address else "low_cost",
+                        name=names[call.provider],
+                        role="trusted" if call.role == "trusted" else "low_cost",
                         answered=bool(text),
                         canonical_answer=text or None,
                         matched_final=bool(text) and answer_hash(text) == result.answer_hash,
-                        charged=result.charges.get(address, 0),
-                        paid=result.payments.get(address, 0),
+                        charged=result.charges.get(call.provider, 0),
+                        paid=result.payments.get(call.provider, 0),
                     )
                 )
             receipt_id = "rcpt_" + secrets.token_urlsafe(16)
@@ -253,7 +321,7 @@ class Pipeline:
                 mode=providers.mode,
                 billed=key_id is not None,
                 evaluation_id=evaluation_id,
-                task_class=task_class,
+                task_class=class_name,
                 spec_hash="0x" + keccak256(prompt.encode("utf-8")).hex(),
                 prompt_chars=len(prompt),
                 status=status,
@@ -264,7 +332,8 @@ class Pipeline:
                 charged=charged,
                 fee=result.fee,
                 refund=result.refund,
-                model_cost_nano=sum(calls.get(names[address]).cost_nano for address in asked),
+                # From the request's own books, which also know what a failed call was booked at.
+                model_cost_nano=sum(calls.cost_nano(names[call.provider]) for call in result.calls),
                 trusted_baseline_nano=providers.known_cost_nano(providers.trusted_model, calls.task),
             )
             self.store.save_receipt(

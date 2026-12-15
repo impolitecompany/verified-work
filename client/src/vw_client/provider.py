@@ -5,13 +5,22 @@ from __future__ import annotations
 import json
 import urllib.request
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Protocol
 
 ANSWER_MARKER = "ANSWER:"
 
 
+@dataclass(frozen=True)
+class ProviderAnswer:
+    """An answer together with what producing it cost. A provider may return this instead of a bare string."""
+
+    text: str
+    cost_nano: int = 0  # real cost of the call in nano-dollars (1 USD = 1_000_000_000); 0 when unknown
+
+
 class Provider(Protocol):
-    def solve(self, task_prompt: str) -> str: ...
+    def solve(self, task_prompt: str) -> str | ProviderAnswer: ...
 
 
 def extract_answer(text: str, marker: str = ANSWER_MARKER, require_marker: bool = False) -> str:

@@ -10,6 +10,7 @@ tracked in integer nano-dollars (1 USD = 1_000_000_000).
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
@@ -19,6 +20,8 @@ from vw_client.model import MAX_FEE_BPS, all_in
 MICRO = 1_000_000
 NANO = 1_000_000_000
 MODES = ("recorded", "live")
+PAIRINGS = ("agreement", "spec")
+TASK_CLASS_PATTERN = r"^[a-z0-9][a-z0-9_.-]{0,31}$"
 
 
 class ConfigError(Exception):
@@ -92,7 +95,8 @@ class LiveSettings:
     api_key: str = field(repr=False)
     low_cost_models: tuple[str, ...]
     trusted_model: str
-    daily_spend_cap_nano: int
+    daily_spend_cap_nano: int  # all callers together, per UTC day
+    key_daily_spend_cap_nano: int  # one API key, per UTC day
     request_spend_cap_nano: int
     low_cost_in_nano_per_mtok: int  # nano-dollars per million prompt tokens
     low_cost_out_nano_per_mtok: int
@@ -115,7 +119,17 @@ class Settings:
     max_expected_chars: int = 500
     max_body_bytes: int = 512 * 1024
     eval_max_items: int = 50
-    max_task_classes: int = 64
+    trial_eval_max_items: int = 5  # an unkeyed upload uses one trial run per item
+    # The task classes callers may name. The operator sets them; the first is the default.
+    task_classes: tuple[str, ...] = ("default", "arith", "string", "trace")
+    # Pairing rule: "agreement" (vw_client.selection) or "spec" (SPEC v0.1 section 5).
+    pairing: str = "agreement"
+    pair_explore_bps: int = 500
+    pair_min_jobs: int = 3
+    pair_prior_weight: int = 8
+    # Keyed evaluations on metered (live) providers pay for the two single-model baseline calls at
+    # model cost plus this margin.
+    baseline_margin_bps: int = 2000
     # Fixed one-minute windows.
     rate_per_key_per_minute: int = 120
     rate_per_ip_per_minute: int = 60
@@ -125,7 +139,7 @@ class Settings:
     trusted_proxy_hops: int = 1
     # Which low-cost model stands for "one low-cost model alone" in evaluations. None: first of the pool.
     baseline_low_cost_model: str | None = None
-    # Recorded mode only: which recorded models form the low-cost pool. Empty: the client replay's pool of three.
+    # Recorded mode only: which recorded models form the low-cost pool. Empty: the client replay's pool of five.
     recorded_low_cost_models: tuple[str, ...] = ()
     live: LiveSettings | None = None
 
@@ -133,13 +147,22 @@ class Settings:
         if self.mode not in MODES:
             raise ConfigError(f"VW_MODE must be one of {MODES}, got {self.mode!r}")
         if self.mode == "live" and self.live is None:
-            raise ConfigError("live mode needs the VW_LIVE_* settings, including VW_LIVE_DAILY_SPEND_CAP_USD")
-        for name in ("trial_runs_per_ip_per_day", "trial_daily_spend_cap_nano"):
+            raise ConfigError("live mode needs the VW_LIVE_* settings, including both daily spend caps")
+        if self.pairing not in PAIRINGS:
+            raise ConfigError(f"VW_PAIRING must be one of {PAIRINGS}, got {self.pairing!r}")
+        if not self.task_classes or len(set(self.task_classes)) != len(self.task_classes):
+            raise ConfigError("VW_TASK_CLASSES must name at least one task class, each once")
+        for name in self.task_classes:
+            if not re.fullmatch(TASK_CLASS_PATTERN, name):
+                raise ConfigError(f"task class {name!r} must match {TASK_CLASS_PATTERN}")
+        if not 0 <= self.pair_explore_bps <= 10_000:
+            raise ConfigError("pair_explore_bps must be within 0..10000")
+        for name in ("trial_runs_per_ip_per_day", "trial_daily_spend_cap_nano", "pair_min_jobs", "baseline_margin_bps"):
             if getattr(self, name) < 0:
                 raise ConfigError(f"{name} must not be negative")
         positive = (
-            "max_prompt_chars", "max_expected_chars", "max_body_bytes", "eval_max_items", "max_task_classes",
-            "rate_per_key_per_minute", "rate_per_ip_per_minute", "trusted_proxy_hops",
+            "max_prompt_chars", "max_expected_chars", "max_body_bytes", "eval_max_items", "trial_eval_max_items",
+            "rate_per_key_per_minute", "rate_per_ip_per_minute", "trusted_proxy_hops", "pair_prior_weight",
         )  # fmt: skip
         for name in positive:
             if getattr(self, name) <= 0:
@@ -163,6 +186,13 @@ class Settings:
             max_prompt_chars=_int(env, "VW_MAX_PROMPT_CHARS", cls.max_prompt_chars),
             max_body_bytes=_int(env, "VW_MAX_BODY_BYTES", cls.max_body_bytes),
             eval_max_items=_int(env, "VW_EVAL_MAX_ITEMS", cls.eval_max_items),
+            trial_eval_max_items=_int(env, "VW_TRIAL_EVAL_MAX_ITEMS", cls.trial_eval_max_items),
+            task_classes=_list(env.get("VW_TASK_CLASSES", "")) or cls.task_classes,
+            pairing=env.get("VW_PAIRING", cls.pairing).strip().lower(),
+            pair_explore_bps=_int(env, "VW_PAIR_EXPLORE_BPS", cls.pair_explore_bps),
+            pair_min_jobs=_int(env, "VW_PAIR_MIN_JOBS", cls.pair_min_jobs),
+            pair_prior_weight=_int(env, "VW_PAIR_PRIOR_WEIGHT", cls.pair_prior_weight),
+            baseline_margin_bps=_int(env, "VW_BASELINE_MARGIN_BPS", cls.baseline_margin_bps),
             rate_per_key_per_minute=_int(env, "VW_RATE_PER_KEY_PER_MINUTE", cls.rate_per_key_per_minute),
             rate_per_ip_per_minute=_int(env, "VW_RATE_PER_IP_PER_MINUTE", cls.rate_per_ip_per_minute),
             cors_origins=_list(env.get("VW_CORS_ORIGINS", "")),
@@ -175,13 +205,16 @@ class Settings:
 
 
 def _live_from_env(env: Mapping[str, str]) -> LiveSettings:
-    """Refuses to build live settings without a daily spend cap, model prices and a key."""
-    cap = env.get("VW_LIVE_DAILY_SPEND_CAP_USD", "").strip()
-    if not cap:
-        raise ConfigError("live mode refuses to start: VW_LIVE_DAILY_SPEND_CAP_USD is not set")
-    daily_cap = usd_to_nano(cap)
-    if daily_cap <= 0:
-        raise ConfigError("live mode refuses to start: VW_LIVE_DAILY_SPEND_CAP_USD must be above zero")
+    """Refuses to build live settings without both daily spend caps, model prices and a key."""
+    caps = {}
+    for name in ("VW_LIVE_DAILY_SPEND_CAP_USD", "VW_LIVE_KEY_DAILY_SPEND_CAP_USD"):
+        raw = env.get(name, "").strip()
+        if not raw:
+            raise ConfigError(f"live mode refuses to start: {name} is not set")
+        caps[name] = usd_to_nano(raw)
+        if caps[name] <= 0:
+            raise ConfigError(f"live mode refuses to start: {name} must be above zero")
+    daily_cap = caps["VW_LIVE_DAILY_SPEND_CAP_USD"]
     required = (
         "VW_LIVE_BASE_URL", "VW_LIVE_API_KEY", "VW_LIVE_LOW_COST_MODELS", "VW_LIVE_TRUSTED_MODEL",
         "VW_LIVE_LOW_COST_USD_PER_MTOK_IN", "VW_LIVE_LOW_COST_USD_PER_MTOK_OUT",
@@ -203,6 +236,7 @@ def _live_from_env(env: Mapping[str, str]) -> LiveSettings:
         low_cost_models=models,
         trusted_model=trusted,
         daily_spend_cap_nano=daily_cap,
+        key_daily_spend_cap_nano=caps["VW_LIVE_KEY_DAILY_SPEND_CAP_USD"],
         request_spend_cap_nano=request_cap,
         low_cost_in_nano_per_mtok=usd_to_nano(env["VW_LIVE_LOW_COST_USD_PER_MTOK_IN"]),
         low_cost_out_nano_per_mtok=usd_to_nano(env["VW_LIVE_LOW_COST_USD_PER_MTOK_OUT"]),

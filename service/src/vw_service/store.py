@@ -238,9 +238,11 @@ class Store:
 
     def usage(self, key_id: int) -> dict[str, Any]:
         with self._tx() as con:
-            credited, debited = con.execute(
+            credited, debited, baselines = con.execute(
                 "SELECT COALESCE(SUM(CASE WHEN kind = 'credit' THEN amount_micro END), 0),"
-                " COALESCE(-SUM(CASE WHEN kind = 'debit' THEN amount_micro END), 0) FROM ledger WHERE key_id = ?",
+                " COALESCE(-SUM(CASE WHEN kind = 'debit' THEN amount_micro END), 0),"
+                " COALESCE(-SUM(CASE WHEN kind = 'debit' AND reference LIKE 'baseline:%' THEN amount_micro END), 0)"
+                " FROM ledger WHERE key_id = ?",
                 (key_id,),
             ).fetchone()
             by_status = con.execute(
@@ -252,6 +254,7 @@ class Store:
             "by_status": counts,
             "credited_total": int(credited),
             "charged_total": int(debited),
+            "baseline_charged_total": int(baselines),
         }
 
     # ---- receipts ----------------------------------------------------------------------
@@ -338,8 +341,8 @@ class Store:
             ).fetchone()
         return 0 if row is None else int(row[0])
 
-    def window_hit(self, scope: str, subject: str, window_seconds: int, limit: int) -> bool:
-        """Counts one event in the current fixed window unless that would exceed `limit`. True if counted."""
+    def window_hit(self, scope: str, subject: str, window_seconds: int, limit: int, amount: int = 1) -> bool:
+        """Counts `amount` events in the current fixed window unless that would exceed `limit`. True if counted."""
         now = self.now()
         start = now // window_seconds * window_seconds
         with self._tx() as con:
@@ -348,12 +351,12 @@ class Store:
                 "SELECT count FROM windows WHERE scope = ? AND subject = ? AND window_start = ?",
                 (scope, subject, start),
             ).fetchone()
-            if row is not None and int(row[0]) >= limit or limit <= 0:
+            if amount <= 0 or (0 if row is None else int(row[0])) + amount > limit:
                 return False
             con.execute(
-                "INSERT INTO windows (scope, subject, window_start, count) VALUES (?, ?, ?, 1)"
-                " ON CONFLICT (scope, subject, window_start) DO UPDATE SET count = count + 1",
-                (scope, subject, start),
+                "INSERT INTO windows (scope, subject, window_start, count) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT (scope, subject, window_start) DO UPDATE SET count = count + excluded.count",
+                (scope, subject, start, amount),
             )
         return True
 
