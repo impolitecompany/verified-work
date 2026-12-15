@@ -6,7 +6,7 @@ match, the job passes and both are paid. If not, a trusted provider settles it. 
 is released only on a pass, and every outcome feeds a record that callers use to pick providers. A sampled
 audit and a provider bond make cheating unprofitable.
 
-Status: prototype. Unaudited. Nothing is deployed to any network. Do not use it with real funds.
+Status: prototype. Unaudited. Deployed to testnets only (see below). Do not use it with real funds.
 
 ## Layout
 
@@ -15,6 +15,7 @@ Status: prototype. Unaudited. Nothing is deployed to any network. Do not use it 
 | `SPEC.md` | The shared rules: answer canonicalisation and hashing, job lifecycle, fee, receipts, audit policy, ranking |
 | `contracts/` | Foundry project. The unmodified ERC-8183 reference escrow (vendored at a pinned commit) plus `AgreementEvaluator`, which runs commit and reveal, pays on agreement, escalates otherwise and applies the fee |
 | `client/` | Python package `vw_client`: provider ranking, the job runner, an in-memory backend that is the executable reference for the payment rules, and a replay over recorded real model outputs |
+| `service/` | Python package `vw_service`: the hosted HTTP API (answers, trials, evaluations, keys and a credit ledger) |
 | `auditor/` | Python package `vw_auditor`: batch receipts, Merkle proofs, the sampling audit, and exact detection and bond tables |
 
 The three components share hash test vectors (`client/vectors.json`, `auditor/vectors.json`), and each
@@ -27,6 +28,29 @@ Requires Foundry and uv.
 ```
 make test
 ```
+
+## Testnet deployments
+
+Test deployments only: a mock token anyone can mint, a throwaway owner key, and contracts that are unaudited
+and upgradeable by that key. Do not send anything of value. Addresses are the same on both chains because the
+same deployer used the same nonces. Machine-readable copies are in `contracts/deployments/<chainId>.json`.
+
+| Contract | Address |
+|---|---|
+| AgreementEvaluator (proxy) | `0xb9496f75ba332C18Be46885FB73f9B2E0fcbBaB0` |
+| AgreementEvaluator (implementation) | `0xaeE51F5F6818D54cE0AE02268CD9B4e37180571C` |
+| ERC-8183 escrow (proxy) | `0xA79a52db8ff10FbE3ab496F309694995ac8cd08a` |
+| ERC-8183 escrow (implementation) | `0x85Ab7532c5806d891829f154FB227d8C0956a54D` |
+| ProviderSeat | `0x130603B14e1A88386205d2788a588ce33C24A12d` |
+| Mock token (6 decimals) | `0x36746FF37281cac64FDd9b13f08ABe0199Ef427B` |
+| Owner, treasury, deployer | `0xD7598fc47caD3D494Ca8c490dC48bD1925A91BDB` |
+
+| Chain | Chain id | Deployed | Status |
+|---|---|---|---|
+| Tempo testnet (Moderato) | 42431 | 2026-12-15 | Current. Implementation bytecode checked against a clean build. One agreed job and one escalated job settled with the expected balances; about 8.2 million gas per job. |
+| Arc testnet | 5042002 | 2026-12-15 | Superseded. The implementation was built from a working tree that was being edited and does not match the current source; it will be upgraded or retired. Two jobs settled with the expected balances; about 1.37 million gas per job. |
+
+Fee 200 basis points, split between caller and provider; trusted window and settle window 3600 seconds.
 
 ## Background
 
