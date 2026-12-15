@@ -85,4 +85,4 @@ deployment scripts, no external review.
 
 GPL-3.0-only for the code written for this project; see `LICENSE`. Vendored third-party code keeps its own
 licence: the ERC-8183 reference contracts (`contracts/vendor/erc8183`), OpenZeppelin Contracts and forge-std
-(`contracts/lib`) are MIT, with their licence files alongside.
+(`settlement/lib`) are MIT, with their licence files alongside.

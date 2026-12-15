@@ -4,8 +4,8 @@ test = "test"
 script = "script"
 out = "out"
 cache_path = "cache"
-libs = ["../contracts/lib"]
-allow_paths = ["../contracts/lib"]
+libs = ["lib"]
+allow_paths = ["lib"]
 solc_version = "0.8.28"
 evm_version = "cancun"
 optimizer = true
@@ -20,9 +20,9 @@ fs_permissions = [
     { access = "read", path = "./test/fixtures" },
 ]
 remappings = [
-    "@openzeppelin/contracts/=../contracts/lib/openzeppelin-contracts/contracts/",
-    "@openzeppelin/contracts-upgradeable/=../contracts/lib/openzeppelin-contracts-upgradeable/contracts/",
-    "forge-std/=../contracts/lib/forge-std/src/",
+    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+    "@openzeppelin/contracts-upgradeable/=lib/openzeppelin-contracts-upgradeable/contracts/",
+    "forge-std/=lib/forge-std/src/",
 ]
 
 [fuzz]

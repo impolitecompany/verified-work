@@ -14,8 +14,8 @@ would look first.
 | `test/`, `tools/` | | out of scope, useful as executable documentation |
 
 nSLOC counts lines that are neither blank nor comment. Dependencies, unmodified: OpenZeppelin Contracts and
-Contracts Upgradeable v5.6.1 (`UUPSUpgradeable`, `Ownable2StepUpgradeable`, `ERC1967Proxy`), resolved from
-`../contracts/lib`. The older escrow-based contract in `../contracts` (`AgreementEvaluator`, 440 nSLOC) is
+Contracts Upgradeable v5.6.1 (`UUPSUpgradeable`, `Ownable2StepUpgradeable`, `ERC1967Proxy`), copied into `lib/`
+with forge-std. The older escrow-based contract in `../contracts` (`AgreementEvaluator`, 440 nSLOC) is
 being retired and is not part of this audit.
 
 Build and test, from `settlement/`: `forge build`, `forge test` (116 tests, 2 invariants),

@@ -3,7 +3,8 @@ src = "src"
 test = "test"
 script = "script"
 out = "out"
-libs = ["lib"]
+libs = ["../settlement/lib"]
+allow_paths = ["../settlement/lib"]
 solc_version = "0.8.28"
 evm_version = "cancun"
 optimizer = true
@@ -20,9 +21,9 @@ fs_permissions = [
 ]
 
 remappings = [
-    "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
-    "@openzeppelin/contracts-upgradeable/=lib/openzeppelin-contracts-upgradeable/contracts/",
-    "forge-std/=lib/forge-std/src/",
+    "@openzeppelin/contracts/=../settlement/lib/openzeppelin-contracts/contracts/",
+    "@openzeppelin/contracts-upgradeable/=../settlement/lib/openzeppelin-contracts-upgradeable/contracts/",
+    "forge-std/=../settlement/lib/forge-std/src/",
     "erc8183/=vendor/erc8183/",
 ]
 

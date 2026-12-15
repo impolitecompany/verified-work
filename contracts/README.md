@@ -1,3 +1,5 @@
+> **Superseded.** This escrow-based design is replaced by `../settlement` (`WorkSettlement`). It is kept for its testnet deployments and verification record and is not being developed.
+
 # Verified work market: contracts
 
 On-chain part of the prototype: the direct-lane job lifecycle of `../SPEC.md` v0.1 sections 1 and 2, built on
@@ -27,7 +29,7 @@ vendored escrow. What was verified, how, and what was not is in [VERIFICATION.md
 | `VERIFICATION.md` | Verification report: methods, campaigns, findings, limits |
 | `test/fixtures/commitment-vectors.json` | Two v0.1 commitment vectors computed with `cast`, outside Solidity |
 | `vendor/erc8183/` | ERC-8183 reference escrow, unmodified, see `vendor/erc8183/UPSTREAM.md` |
-| `lib/` | OpenZeppelin v5.6.1 (contracts and contracts-upgradeable) and forge-std, copied in, no submodules |
+| `../settlement/lib/` | OpenZeppelin v5.6.1 (contracts and contracts-upgradeable) and forge-std, copied in, no submodules; shared with the settlement project |
 
 ## What is vendored
 

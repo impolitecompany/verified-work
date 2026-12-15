@@ -199,8 +199,7 @@ Local numbers are from `forge test --match-contract GasTest --isolate -vv` (mock
 
 Version 2 against version 1 on Tempo (the evidence rework): steady single settle 89,456 -> 89,605 (+149),
 batch marginal 35,771 -> 35,848 (+77), escalated 97,880 -> 98,078 (+198), unresolved 67,716 -> 70,142
-(+2,426, one evidence slot read), runtime 18,453 -> 19,585 bytes. The version 1 output is kept in
-`gas/before-evidence-rework-*`.
+(+2,426, one evidence slot read), runtime 18,453 -> 19,585 bytes.
 
 Targets: steady single settle <= 150,000: met (89,605). Batch marginal well under 100,000: met (35,848).
 Local "first" numbers are not comparable: Tempo charges about 250,000 gas for every new storage slot and
@@ -251,23 +250,6 @@ A re-opened channel saves 238,600. First-time costs on top: 250,000 per party fo
   caller is protected by `maxFeeBps`, a provider only by the 20% bound.
 - **Over-commitment** of a caller's credit across concurrent jobs is relayer-accounted (see above).
 - Tokens sent to the contract directly are not credited to anyone and cannot be recovered without an upgrade.
-
-## Changes from the brief
-
-1. Three signatures instead of five on the agreed path (reveal signature for a provider that revealed,
-   commit signature otherwise); `ProviderReveal` gained `price`.
-2. `TrustedAnswer` binds both commitments.
-3. `lock(token, until)`: without it the caller could withdraw after the providers worked.
-4. No operator: the contract is the payee and calls `reserve.settle` itself, so `pull` is permissionless.
-5. `closeChannel` (payer only) and `pullAndSettleBatch` added.
-6. Token allowlist gates money coming in (`pull`, `deposit`), not settlement or withdrawal. The trusted
-   allowlist is checked only when a trusted answer is used.
-7. `JobSettled` carries one packed result word; prices are limited to 2^56 - 1 units.
-8. Third signature path through Tempo's signature-verifier precompile for non-secp256k1 accounts (untested
-   with a real passkey signature).
-9. The evidence fallback is `postReveal` / `postTrustedAnswer` / `clearEvidence`; posting commits
-   on-chain was not built.
-10. `optimizer_runs` 1,000,000 -> 200 to fit the 24,576-byte limit (19,585 bytes now).
 
 ## Version 2 against the deployed version 1
 
