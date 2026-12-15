@@ -1,0 +1,189 @@
+# vw_client
+
+Off-chain client library for the verified work market prototype (see `../SPEC.md` v0.1, sections 1,
+2 and 5). It runs one job end to end against a pluggable chain backend and pluggable providers. An
+in-memory backend makes everything testable with no network; it is also the executable reference
+for the Solidity contract.
+
+## What exists
+
+| Module | Contents |
+|---|---|
+| `vw_client/canonical.py` | `canonical`, `answer_hash`, `commitment`, `commitment_preimage`, `keccak256`, `task_class_id`, `to_address` (SPEC section 1) |
+| `vw_client/ranking.py` | `rank`, `pick_pair`, `select_pair`: pure functions over `ProviderRecord`, injectable `random.Random` (SPEC section 5) |
+| `vw_client/model.py` | `JobState`, `Job`, `ProviderRecord`, `Outcome`, `half_fee`, `all_in`, and the `BackendError` exception family |
+| `vw_client/backend.py` | `Backend` Protocol, `MemoryBackend` (SPEC section 2) |
+| `vw_client/clock.py` | `Clock` Protocol and `ManualClock` (test clock) |
+| `vw_client/provider.py` | `Provider` Protocol, `ScriptedProvider`, `OpenAICompatProvider` (stdlib urllib, key passed in by the caller), `extract_answer` (the SPEC `ANSWER:` rule, applied by adapters) |
+| `vw_client/job.py` | `run_job(...) -> JobResult` |
+| `vw_client/replay.py` | replay of recorded model outputs, also `python -m vw_client.replay` |
+| `vw_client/export.py` | replay as one JSON file for an explorer page, also `python -m vw_client.export out.json` |
+| `vectors.json` | canonical, keccak256 and commitment test vectors for the other components |
+| `scripts/make_vectors.py` | regenerates `vectors.json` |
+
+## Running
+
+```
+uv sync
+uv run pytest                           # all tests, no network
+uv run pytest -s tests/test_replay.py   # also prints the replay summaries
+uv run python -m vw_client.replay [--calls PATH] [--seed N] [--mode ranked|best-pair] [--pool 3|5]
+uv run python -m vw_client.export out.json [same options]
+uv run python scripts/make_vectors.py
+uv run --with mypy mypy --strict src && uvx ruff check --line-length 120 .
+```
+
+`tests/test_canonical.py` cross-checks `vectors.json` against `~/.foundry/bin/cast` (`cast keccak`,
+`cast abi-encode --packed`; local hashing only) and skips that one test when cast is not installed.
+The replay tests on real data skip when `real/calls.jsonl` from a checkout of github.com/koko1123/agent-economy (beside this repository, or at `AGENT_ECONOMY_DIR`) or the
+task definitions next to it are missing.
+
+## Canonical answers and commitments (SPEC section 1)
+
+- `canonical(answer)`: NFC; every whitespace run (`str.isspace()`, which is what `\s` matches for a
+  Python `str` pattern; a test checks every code point) becomes one ASCII space; then the wrapper
+  characters `*` `_` `` ` `` `"` `'` and space are stripped from both ends until neither end has
+  one. Nothing inside the answer changes, case is preserved, and `.`, `,`, `(`, `$` are not wrappers.
+- `extract_answer(text, marker="ANSWER:", require_marker=False)` lives in the provider adapter
+  layer. If the output contains the marker it returns the rest of that line after the last marker
+  (the marker is case sensitive); otherwise the output is the bare answer. `require_marker=True`
+  turns a missing marker into "no answer"; the replay uses it because the recorded prompts asked
+  for the marker and an output without one is a truncated chain of thought.
+- `commitment(chain_id, evaluator, job_id, provider, answer_hash, salt)` is
+  `keccak256(abi.encodePacked(uint256, address, uint256, address, bytes32, bytes32))`, 168 bytes
+  packed.
+- `vectors.json` commitment entries carry `chainId` (decimal string), `evaluator`, `jobId` (decimal
+  string), `provider`, `answer`, `answerHash`, `salt`, `packed`, `commitment`.
+
+## Backend interface
+
+Addresses are 20 raw bytes, hashes and task classes are 32 raw bytes, money is integer 6-decimal
+units. `provider`, `caller` and `trusted` arguments stand for `msg.sender`. Every rejected call
+raises a subclass of `BackendError` (a revert on chain).
+
+```python
+class Backend(Protocol):
+    fee_bps: int                 # total fee; jobs snapshot it at open
+    treasury: Address
+    chain_id: int                # bound into every commitment
+    evaluator_address: Address   # bound into every commitment
+    def now(self) -> int: ...
+    def wait_until(self, timestamp: int) -> None: ...
+    def open_job(self, caller, provider_a, provider_b, trusted, task_class, spec_hash, budget,
+                 commit_deadline, reveal_deadline,
+                 max_price_a, max_price_b, max_price_trusted) -> int: ...
+    def commit(self, job_id, provider, commitment) -> None: ...
+    def reveal(self, job_id, provider, answer_hash, salt) -> None: ...
+    def escalate(self, job_id) -> None: ...
+    def submit_trusted(self, job_id, trusted, answer_hash) -> None: ...
+    def settle(self, job_id) -> Job: ...
+    def get_job(self, job_id) -> Job: ...
+    def price_of(self, provider, task_class) -> int: ...
+    def provider_records(self, task_class) -> list[ProviderRecord]: ...
+    def outcomes(self, job_id) -> list[Outcome]: ...
+    def balance_of(self, account) -> int: ...
+```
+
+`MemoryBackend(treasury, fee_bps, clock, *, chain_id, evaluator_address, trusted_window=3600)` adds
+`mint` (test faucet), `set_price`, `set_fee_bps`, `escrow` and `total_supply`.
+
+### Rules implemented by MemoryBackend
+
+States are numbered in spec order: Open 0, Committed 1, Revealed 2, Passed 3, Escalated 4,
+Resolved 5, Refunded 6. "Before a deadline" means `now < deadline`.
+
+- **fee**: `feeBps` is the total fee, 0..2000, snapshotted into the job at open. For a paid provider
+  with price `p`: `half = p * feeBps // 20000`; the caller is charged `p + half`, the provider
+  receives `p - half`, the treasury receives `2 * half`. Computed per payment.
+- **open**: the three providers are distinct; `now < commitDeadline < revealDeadline`; each provider
+  has a positive standing price for the task class; each standing price is `<=` its `max_price_*`
+  (`PriceTooHigh` otherwise); the sum of `p + half` over the three providers is `<= budget`
+  (`BudgetTooSmall` otherwise); the caller holds `budget`, which moves to escrow. Prices are
+  snapshotted into the job. `trustedDeadline = revealDeadline + trusted_window`. Job ids start at 1.
+- **commit**: state Open, sender is A or B, `now < commitDeadline`, one non-zero commitment each.
+  The second commitment moves the job to Committed. Duplicate commitment bytes are not rejected
+  (rejecting them would let one provider block the other by front-running); a copied commitment
+  can never be revealed because the hash binds chain id, evaluator, job id and provider address.
+- **reveal**: allowed in Committed, or in Open once `now >= commitDeadline` (a lone committer may
+  still reveal, but never while the other side could still copy it). `now < revealDeadline`,
+  `answerHash` non-zero, and the v0.1 commitment recomputed with the backend's `chain_id` and
+  `evaluator_address` equals the sender's commitment. The second reveal moves the job to Revealed.
+- **escalate** (anyone): from Revealed when the hashes differ, at any time; from Open or Committed
+  only when `now >= revealDeadline`. Equal hashes cannot be escalated.
+- **submit_trusted**: only the job's trusted provider, only in Escalated, once, non-zero hash,
+  `now < trustedDeadline`.
+- **settle** (anyone) is the only call that moves money out of escrow:
+  - Revealed with equal hashes -> Passed; A and B are paid.
+  - Escalated with a trusted answer -> Resolved; the trusted provider is paid, and so is each cheap
+    provider whose revealed hash equals the trusted hash.
+  - Escalated with no trusted answer and `now >= trustedDeadline` -> Refunded; nobody is paid.
+  - `refund = budget - sum(caller charges)`. Always: `caller charges + refund == budget` and
+    `provider receipts + treasury fee == caller charges`.
+- **outcome records**, written at settle. `matchedFinal` is true for exactly the providers that
+  were paid; `paid` is the standing price or 0; `jobs += 1` per record, `passes += 1` when matched.
+  - Passed: one record each for A and B. No record for the trusted provider.
+  - Resolved: one record each for A, B (also one that never committed) and the trusted provider.
+  - Refunded: a failed record for each cheap provider that did not reveal and for the trusted
+    provider that timed out. A cheap provider that did reveal gets no record at all, since nobody
+    could judge it.
+
+## Ranking (SPEC section 5)
+
+`cost = price + half` is the caller's all-in charge. `score = passRate * (budget - cost)` with
+`passRate = (passes + 1) / (jobs + 2)`, exact `Fraction` arithmetic. Eligible if `cost <= budget`
+and `score > 0`. Top 3 by score, equal scores ordered at random by the injected rng; then 2 of the
+3 uniformly at random.
+
+## run_job
+
+`run_job(backend, caller, task_prompt, task_class, budget, providers_by_address, trusted_address, rng,
+*, commit_window=300, reveal_window=300) -> JobResult`
+
+1. Ranks the backend's provider records for the task class with `backend.fee_bps`, restricted to
+   addresses the caller has a `Provider` for and excluding the trusted provider.
+2. Picks the pair uniformly among the pairs of the top 3 whose all-in costs plus the trusted
+   provider's all-in cost fit the budget. Raises `NotEnoughProviders` (nothing is opened) if none.
+3. Opens the job with `specHash = keccak256(utf8(task_prompt))` and, as price protection, the three
+   prices it ranked with as the maxima.
+4. Each cheap provider solves and commits (commitments use `backend.chain_id` and
+   `backend.evaluator_address`); then each reveals. A provider that raises or returns an empty
+   canonical answer never commits, which the contract sees as a missing reveal.
+5. On agreement it settles (Passed) without asking the trusted provider. Otherwise it waits for the
+   reveal deadline if a reveal is missing, escalates, asks the trusted provider, and settles
+   (Resolved). If the trusted provider also fails, it waits for the trusted deadline and settles
+   (Refunded, `answer is None`).
+
+`JobResult` carries `charges` (caller side, per provider), `payments` (provider side), `fee`,
+`refund`, `escalated`, `agreed`, the pair and the final canonical answer and hash.
+Pass `random.SystemRandom()` as `rng` outside tests: it drives both the pairing and the salts.
+
+## Replay and export
+
+Prices (cheap 10000, trusted 100000), budget (150000) and fee (250 bps) are replay constants.
+`modelCostUsd` figures come from the `usd` field of the recorded solve calls.
+
+- `--mode ranked` (default, pool 3): one task class, SPEC ranking, random pair of the top 3.
+  `--pool 5` adds `deepseek-v4-flash` and `mistral-small-3-2-24b-instruct`.
+- `--mode best-pair` (pool 5): one task class per task type; always pairs the two cheap models that
+  agree most often with the trusted model on that type (chosen in-sample, so this is an upper
+  bound for that policy, not a forecast). Needs `agent_economy.real.tasks` from the repo that holds
+  the calls file; it is imported read-only with bytecode writing off, and the mode is skipped with
+  a message when it is not importable. When task definitions are available both modes also grade
+  the final answer against the ground truth.
+- There is no separate "lenient" mode any more: v0.1 `canonical` strips everything it stripped.
+- `python -m vw_client.export out.json` writes `schema`, `config`, `providers` (jobs, passes,
+  pass rate, price, earned, per-class records), `jobs` (id, task class, pair, agreed or escalated,
+  final answer hash, charges, receipts, fee, refund, model cost) and `totals`.
+
+## Not done
+
+- No real chain backend. Only `MemoryBackend` exists; nothing talks to an RPC node and nothing is
+  deployed or broadcast.
+- No x402 payments and no real token: the ledger inside `MemoryBackend` stands in for the ERC-20.
+- No prompt encryption. Prompts go to providers in the clear and only `specHash` reaches the backend.
+- No batched lane (SPEC section 3) and no audit sampling (SPEC section 4).
+- `OpenAICompatProvider` is only exercised against a mocked HTTP call. No retries, no streaming.
+- Providers are called one after the other in one process; there is no concurrency and no
+  wall-clock timeout on a provider.
+- Answers are compared exactly after SPEC canonicalisation. `6997.` and `6997`, `1,000` and `1000`,
+  or `Paris` and `paris` are different answers.

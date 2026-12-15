@@ -1,0 +1,123 @@
+{
+  "spec": "v0.1",
+  "note": "SPEC section 1 vectors. chainId and jobId are decimal strings. All hashes are keccak256. packed = abi.encodePacked(uint256 chainId, address evaluator, uint256 jobId, address provider, bytes32 answerHash, bytes32 salt).",
+  "canonical": [
+    {
+      "answer": "  Hello   World\n",
+      "canonical": "Hello World",
+      "canonicalHex": "0x48656c6c6f20576f726c64"
+    },
+    {
+      "answer": "**6997**",
+      "canonical": "6997",
+      "canonicalHex": "0x36393937"
+    },
+    {
+      "answer": " `a_b` ",
+      "canonical": "a_b",
+      "canonicalHex": "0x615f62"
+    },
+    {
+      "answer": "'It''s'",
+      "canonical": "It''s",
+      "canonicalHex": "0x4974272773"
+    },
+    {
+      "answer": "**",
+      "canonical": "",
+      "canonicalHex": "0x"
+    },
+    {
+      "answer": "",
+      "canonical": "",
+      "canonicalHex": "0x"
+    },
+    {
+      "answer": "cafe\u0301\t\u00a0 au  lait ",
+      "canonical": "caf\u00e9 au lait",
+      "canonicalHex": "0x636166c3a9206175206c616974"
+    },
+    {
+      "answer": "Hello world",
+      "canonical": "Hello world",
+      "canonicalHex": "0x48656c6c6f20776f726c64"
+    },
+    {
+      "answer": "_* \"x  y\" *_",
+      "canonical": "x y",
+      "canonicalHex": "0x782079"
+    },
+    {
+      "answer": "a*b",
+      "canonical": "a*b",
+      "canonicalHex": "0x612a62"
+    }
+  ],
+  "keccak256": [
+    {
+      "utf8": "",
+      "hash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+    },
+    {
+      "utf8": "Hello World",
+      "hash": "0x592fa743889fc7f92ac2a37bb1f5ba1daf2a5c84741ca0e0061d243a2e6707ba"
+    }
+  ],
+  "commitments": [
+    {
+      "chainId": "31337",
+      "evaluator": "0x5FbDB2315678afecb367f032d93F642f64180aa3",
+      "jobId": "1",
+      "provider": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+      "answer": "  Hello   World\n",
+      "answerHash": "0x592fa743889fc7f92ac2a37bb1f5ba1daf2a5c84741ca0e0061d243a2e6707ba",
+      "salt": "0x0000000000000000000000000000000000000000000000000000000000000001",
+      "packed": "0x0000000000000000000000000000000000000000000000000000000000007a695fbdb2315678afecb367f032d93f642f64180aa30000000000000000000000000000000000000000000000000000000000000001f39fd6e51aad88f6f4ce6ab8827279cfffb92266592fa743889fc7f92ac2a37bb1f5ba1daf2a5c84741ca0e0061d243a2e6707ba0000000000000000000000000000000000000000000000000000000000000001",
+      "commitment": "0x592a1e19ae3abc6983a5e2298e4227918c2c9c8b468c61d8dcbbc3ad18ac12b3"
+    },
+    {
+      "chainId": "31337",
+      "evaluator": "0x5FbDB2315678afecb367f032d93F642f64180aa3",
+      "jobId": "1",
+      "provider": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "answer": "**6997**",
+      "answerHash": "0xce7f09fc246462c6c9c87541e97a2f6b461137755b5c698de27ec7859b98b6f2",
+      "salt": "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "packed": "0x0000000000000000000000000000000000000000000000000000000000007a695fbdb2315678afecb367f032d93f642f64180aa3000000000000000000000000000000000000000000000000000000000000000170997970c51812dc3a010c7d01b50e0d17dc79c8ce7f09fc246462c6c9c87541e97a2f6b461137755b5c698de27ec7859b98b6f2000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "commitment": "0xc8e519fe04e554f9afbe73ea2f7da7b1e5d8c1ce0cfe0f88fa8aed90eabd3408"
+    },
+    {
+      "chainId": "42161",
+      "evaluator": "0x1111111111111111111111111111111111111111",
+      "jobId": "42",
+      "provider": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "answer": "cafe\u0301\t\u00a0 au  lait ",
+      "answerHash": "0xee9143e7ea34357e646f76678d4ba598b40d4d4b133305257f486f85d7711e9c",
+      "salt": "0x000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "packed": "0x000000000000000000000000000000000000000000000000000000000000a4b11111111111111111111111111111111111111111000000000000000000000000000000000000000000000000000000000000002a70997970c51812dc3a010c7d01b50e0d17dc79c8ee9143e7ea34357e646f76678d4ba598b40d4d4b133305257f486f85d7711e9c000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "commitment": "0x2441935968eee509ecb6d0f6c2282ab72878de7fd26f2500e2c63674f3b873ca"
+    },
+    {
+      "chainId": "1",
+      "evaluator": "0x0000000000000000000000000000000000000001",
+      "jobId": "0",
+      "provider": "0x0000000000000000000000000000000000000000",
+      "answer": " `a_b` ",
+      "answerHash": "0x3294bcbe287089c1313a76f2508bdf95c35bf0bb590d43b9148a8f2db4259c47",
+      "salt": "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "packed": "0x00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003294bcbe287089c1313a76f2508bdf95c35bf0bb590d43b9148a8f2db4259c470000000000000000000000000000000000000000000000000000000000000000",
+      "commitment": "0xd9841593cef5de42c0342a015c67ad6d2938845337adaa434ceb5cc39a9f925e"
+    },
+    {
+      "chainId": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+      "evaluator": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "jobId": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+      "provider": "0xffffffffffffffffffffffffffffffffffffffff",
+      "answer": "95095",
+      "answerHash": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+      "salt": "0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "packed": "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6fa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "commitment": "0xcd7a63ebfc05d47e282afc4a187830b8497b0c904cc0c326a6d01f72fc6a349d"
+    }
+  ]
+}

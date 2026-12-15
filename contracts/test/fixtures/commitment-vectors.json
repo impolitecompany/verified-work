@@ -1,0 +1,23 @@
+{
+  "note": "SPEC v0.1 commitment vectors computed outside Solidity with `cast concat-hex` and `cast keccak`. Used to exercise the vector checker when ../client/vectors.json has no v0.1 fields yet. chainId and jobId appear both as decimal strings and as numbers on purpose.",
+  "commitments": [
+    {
+      "chainId": 8453,
+      "evaluator": "0x00000000000000000000000000000000000E7A10",
+      "jobId": "42",
+      "provider": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+      "answerHash": "0x592fa743889fc7f92ac2a37bb1f5ba1daf2a5c84741ca0e0061d243a2e6707ba",
+      "salt": "0x0000000000000000000000000000000000000000000000000000000000000001",
+      "commitment": "0x46701d2d75fa65a2bcd9a9270b24f1c50fef6c9073ede0e827c147c60c77bd7a"
+    },
+    {
+      "chainId": "1",
+      "evaluator": "0x5FbDB2315678afecb367f032d93F642f64180aa3",
+      "jobId": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+      "provider": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "answerHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+      "salt": "0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "commitment": "0x45103d9a64afc93d85727739526e75b087a27ac83dbed04308ceafa862ba87ed"
+    }
+  ]
+}
