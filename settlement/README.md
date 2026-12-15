@@ -4,10 +4,10 @@ Gas-minimal settlement for the verified-work market on Tempo. Custody and caller
 enshrined MPP payment channel (the `TIP20ChannelReserve` precompile, TIP-1034). Commit and reveal happen
 off-chain as EIP-712 signatures; one transaction (or one entry of a batch) settles a whole job.
 
-Status: version 1 (commit 951c368) is deployed on Tempo testnet behind a proxy
-(`deployments/42431.json`). The working tree is version 2, which reworks on-chain evidence (see
-"Time and evidence"); it is tested locally (116 tests), simulated on Tempo's own nodes with
-`eth_simulateV1`, and its upgrade has been simulated against the testnet proxy but not sent. Not audited.
+Status: version 2 is live on Tempo testnet behind a proxy (`deployments/42431.json`), upgraded in place from
+version 1 (commit 951c368); it reworks on-chain evidence (see "Time and evidence"). 116 tests locally,
+simulated on Tempo's own nodes with `eth_simulateV1`, and run end to end with real testnet transactions.
+Not audited; `AUDIT.md` is the context for an auditor.
 
 ## Message flow
 
