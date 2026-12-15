@@ -359,6 +359,34 @@ def main():
     settle("settle, escalated, both revealed, trusted matches neither, steady state", build_job(signer, next(nonce), now, Y, Z, X))
     settle("settle, escalated, B did not reveal (commit signature), trusted matches A", build_job(signer, next(nonce), now, X, None, X, reveal_deadline=now - 60))
     settle("settle, unresolved (no trusted answer after the window), nobody paid", build_job(signer, next(nonce), now, X, Y, None, reveal_deadline=now - 7200))
+    # ---- evidence: jobs whose trusted window ends at now + 6600; the probes that need a later block
+    # time are at the end of the sequence.
+    hidden = keccak(text="never revealed")
+
+    def commitments(job, h_a, h_b):
+        jk = signer.job_key(job[0])
+        return (jk, signer.commitment(jk, PA.address, h_a or hidden, keccak(b"saltA" + jk)),
+                signer.commitment(jk, PB.address, h_b or hidden, keccak(b"saltB" + jk)))
+
+    job_posted = build_job(signer, next(nonce), now, X, Y, X, reveal_deadline=now + 3000)
+    job_late = build_job(signer, next(nonce), now, X, Y, X, reveal_deadline=now + 3000)
+    job_reveal = build_job(signer, next(nonce), now, X, None, None, reveal_deadline=now + 3000)
+    jk_p, ca_p, cb_p = commitments(job_posted, X, Y)
+    post_t = f"postTrustedAnswer({AUTH_T},uint256,bytes32,bytes32,bytes32,bytes)"
+    post_tt = [AUTH_T, "uint256", "bytes32", "bytes32", "bytes32", "bytes"]
+    add("postTrustedAnswer by a third party (new evidence slot)", RELAYER.address, proxy,
+        call_data(post_t, post_tt, [job_posted[0], PRICE_T, ca_p, cb_p, X, job_posted[14]]))
+    # B revealed X for job_reveal (the settler will claim it did not): it posts the reveal itself.
+    jk_r, ca_r, _ = commitments(job_reveal, X, None)
+    salt_b_r = keccak(b"saltB" + jk_r)
+    cb_r = signer.commitment(jk_r, PB.address, X, salt_b_r)
+    add("postReveal by provider B (new evidence slot)", PB.address, proxy,
+        call_data(f"postReveal({AUTH_T},uint256,bytes32,bytes32,uint256,bytes32,bytes,bytes,bytes)",
+                  [AUTH_T, "uint256", "bytes32", "bytes32", "uint256", "bytes32", "bytes", "bytes", "bytes"],
+                  [job_reveal[0], PRICE_B, X, salt_b_r, PRICE_A, ca_r,
+                   sign(PB, signer.reveal_digest(jk_r, PB.address, PRICE_B, X, salt_b_r, ca_r)),
+                   sign(PB, signer.commit_digest(jk_r, PB.address, PRICE_B, cb_r)),
+                   sign(PA, signer.commit_digest(jk_r, PA.address, PRICE_A, ca_r))]))
     batch("settleBatch, 1 agreed job", [agreed()])
     batch("settleBatch, 10 agreed jobs", [agreed() for _ in range(10)])
     batch("settleBatch, 50 agreed jobs", [agreed() for _ in range(50)])
@@ -396,6 +424,27 @@ def main():
     add("deposit(token, amount)", CALLER.address, proxy, call_data("deposit(address,uint256)", ["address", "uint256"], [token, 1_000_000]))
     add("lock(token, until) by the caller", CALLER.address, proxy, call_data("lock(address,uint256)", ["address", "uint256"], [token, now + 86400]))
     add("probe: caller withdraw while locked (must fail: CreditIsLocked)", CALLER.address, proxy, call_data(wd, wt, [token, 1, CALLER.address]))
+    # ---- evidence probes, after the trusted window of the three evidence jobs (now + 6600)
+    def without_trusted(job):
+        j = list(job)
+        j[9], j[10], j[14] = 0, ZERO32, b""
+        return tuple(j)
+
+    add("probe: unresolved although a trusted answer was posted (must fail: TrustedAnswerPosted)", RELAYER.address, proxy,
+        call_data(f"settle({SETTLEMENT_T})", [SETTLEMENT_T], [without_trusted(job_posted)]), at=now + 7000)
+    add("probe: trusted answer first shown after its window (must fail: TrustedAnswerLate)", RELAYER.address, proxy,
+        call_data(f"settle({SETTLEMENT_T})", [SETTLEMENT_T], [job_late]))
+    add("probe: postTrustedAnswer after the window (must fail: TrustedWindowPassed)", RELAYER.address, proxy,
+        call_data(post_t, post_tt, [job_late[0], PRICE_T, *commitments(job_late, X, Y)[1:], X, job_late[14]]))
+    # The settler claims B did not reveal, with B's signed commit to the commitment B's posted reveal opens.
+    claim = list(job_reveal)
+    claim[8] = cb_r
+    claim[13] = sign(PB, signer.commit_digest(jk_r, PB.address, PRICE_B, cb_r))
+    claim[12] = sign(PA, signer.reveal_digest(jk_r, PA.address, PRICE_A, X, keccak(b"saltA" + jk_r), cb_r))
+    add("probe: unresolved claiming a posted reveal is missing (must fail: EvidenceContradicts)", RELAYER.address, proxy,
+        call_data(f"settle({SETTLEMENT_T})", [SETTLEMENT_T], [tuple(claim)]))
+    settle("settle, escalated, after the window, with the posted trusted answer", job_posted)
+    settle("settle, unresolved, after the window (one evidence slot read)", without_trusted(job_late))
     for who, acct in (("caller", CALLER), ("providerA", PA), ("providerB", PB), ("trusted", TP), ("treasury", OWNER)):
         view(f"creditOf({who})", "creditOf(address,address)", ["address", "address"], [token, acct.address])
     add("view: OUSD.balanceOf(settlement)", RELAYER.address, OUSD, call_data("balanceOf(address)", ["address"], [proxy]))
@@ -436,7 +485,17 @@ def main():
             row["error"] = c.get("error")
             expected = lab.split("must fail: ")[-1].rstrip(")") if must_fail else None
             # The node names precompile errors; an error of our own contract shows only as its selector.
-            own = {"CreditIsLocked": sel("CreditIsLocked(uint256)").hex()}
+            rejected = sel("SettlementRejected(bytes32,uint8)").hex()
+            own = {
+                "CreditIsLocked": sel("CreditIsLocked(uint256)").hex(),
+                "TrustedWindowPassed": sel("TrustedWindowPassed()").hex(),
+                # SettlementRejected(jobKey, reason): the reason is the last word of the error data.
+                "EvidenceContradicts": rejected, "TrustedAnswerLate": rejected, "TrustedAnswerPosted": rejected,
+            }
+            reason = {"EvidenceContradicts": 17, "TrustedAnswerLate": 18, "TrustedAnswerPosted": 19}.get(expected)
+            if reason is not None and not json.dumps(row["error"]).rstrip('"}').endswith(f"{reason:064x}"):
+                row["UNEXPECTED"] = True
+                ok = False
             if expected and expected not in json.dumps(row["error"]) and own.get(expected, "?") not in json.dumps(row["error"]):
                 row["UNEXPECTED"] = True
                 ok = False

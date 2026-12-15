@@ -1,15 +1,21 @@
-  89855  pull (credit slot exists)
-  157962  settle, agreed, first job of fresh parties
-  89564  settle, agreed, steady state
-  115030  settle, escalated, first for the trusted provider
-  98010  settle, escalated, steady state
-  90594  settleBatch, 1 agreed job
-  412047  settleBatch, 10 agreed jobs
-  1847917  settleBatch, 50 agreed jobs
-  35896  batch marginal per agreed job
-  477817  settleBatch, 10 escalated jobs
-  468849  pullAndSettleBatch, 1 voucher + 10 agreed jobs
-  79134  withdraw (recipient holds no tokens yet)
-  62034  withdraw (recipient holds tokens)
-  92726  closeChannel
+No files changed, compilation skipped
+Ran 1 test for test/Gas.t.sol:GasTest
+[PASS] test_GasReport() (gas: 7347044)
+Logs:
+  89899  pull (credit slot exists)
+  158079  settle, agreed, first job of fresh parties
+  89681  settle, agreed, steady state
+  115276  settle, escalated, first for the trusted provider
+  98256  settle, escalated, steady state
+  90711  settleBatch, 1 agreed job
+  412821  settleBatch, 10 agreed jobs
+  1851611  settleBatch, 50 agreed jobs
+  35969  batch marginal per agreed job
+  479881  settleBatch, 10 escalated jobs
+  469601  pullAndSettleBatch, 1 voucher + 10 agreed jobs
+  79156  withdraw (recipient holds no tokens yet)
+  62056  withdraw (recipient holds tokens)
+  92748  closeChannel
   33936  lock
+Suite result: ok. 1 passed; 0 failed; 0 skipped; finished in 32.97ms (30.89ms CPU time)
+Ran 1 test suite in 33.70ms (32.97ms CPU time): 1 tests passed, 0 failed, 0 skipped (1 total tests)

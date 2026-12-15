@@ -18,7 +18,8 @@ possible read-only:
 Not covered: `cast wallet sign` with a real keystore, `cast send` itself, fee-token selection, and the
 script's read-backs and assertions after each real transaction.
 
-Usage (from settlement/, after `forge build`): python tools/e2e_verify.py [testnet]
+Usage (from settlement/, after `forge build`): python tools/e2e_verify.py [testnet] [--batch N]
+With `--batch N` the script's batch mode (N + 3 agreed jobs, see e2e.sh) is checked the same way.
 """
 import json
 import os
@@ -45,7 +46,13 @@ def sign_main(role, path):
 
 
 def main():
-    net = sys.argv[1] if len(sys.argv) > 1 else "testnet"
+    args = sys.argv[1:]
+    batch = []
+    if "--batch" in args:
+        i = args.index("--batch")
+        batch = ["--batch", str(int(args[i + 1]))]
+        del args[i:i + 2]
+    net = args[0] if args else "testnet"
     url, chain_id = NETWORKS[net]
     if chain_id != 42431:
         raise SystemExit("e2e.sh is for Tempo testnet only")
@@ -100,7 +107,7 @@ def main():
             **{f"E2E_ADDR_{role}": acct.address for role, acct in ROLES.items()},
         )
         run = subprocess.run(
-            ["bash", str(ROOT / "tools/e2e.sh"), "--settlement", proxy], env=env, capture_output=True, text=True, timeout=300
+            ["bash", str(ROOT / "tools/e2e.sh"), "--settlement", proxy, *batch], env=env, capture_output=True, text=True, timeout=900
         )
         print(run.stdout[-1500:])
         if run.returncode != 0:
@@ -133,6 +140,12 @@ def main():
         good = int(c["status"], 16) == 1
         ok &= good
         print(f"{int(c['gasUsed'], 16):>10}  {t['label']}" + ("" if good else f"   FAILED {c.get('error')}"))
+    if batch:
+        gas = {t["label"]: int(c["gasUsed"], 16) for t, c in zip(txs, res[len(setup):])}
+        single = next(g for label, g in gas.items() if "STEADY-STATE SINGLE" in label)
+        one = next(g for label, g in gas.items() if "settleBatch (1 agreed" in label)
+        many = next(g for label, g in gas.items() if f"settleBatch ({batch[1]} agreed" in label)
+        print(f"steady single settle {single}; settleBatch 1: {one}; settleBatch {batch[1]}: {many}; marginal per job {(many - one) // (int(batch[1]) - 1)}")
     v = {name: int(c["returnData"], 16) for (name, _, _), c in zip(views, res[len(setup) + len(txs):])}
     tol = 20_000
     checks = {

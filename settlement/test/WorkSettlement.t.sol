@@ -343,7 +343,10 @@ contract WorkSettlementTest is SettlementTest {
         _afterTrustedWindow();
         WorkSettlement.Settlement memory s = _build(_auth(5), ANSWER, OTHER, 0);
         ws.settle(s);
-        _expectReject(_build(_auth(5), ANSWER, OTHER, ANSWER), WorkSettlement.Reason.NonceUsed);
+        _expectReject(s, WorkSettlement.Reason.NonceUsed);
+        _expectReject(_build(_auth(5), ANSWER, ANSWER, 0), WorkSettlement.Reason.NonceUsed);
+        // A trusted answer produced now is late before it is a replay.
+        _expectReject(_build(_auth(5), ANSWER, OTHER, ANSWER), WorkSettlement.Reason.TrustedAnswerLate);
     }
 
     function test_Replay_BitmapWords() public {
@@ -1232,20 +1235,37 @@ contract WorkSettlementTest is SettlementTest {
     function _postRevealB(WorkSettlement.JobAuthorization memory a, bytes32 hB) internal returns (bytes32 jobKey) {
         jobKey = _jobKey(a);
         bytes32 cA = _commitment(jobKey, pa, ANSWER, _saltA(jobKey));
+        bytes32 cB = _commitment(jobKey, pb, hB, _saltB(jobKey));
         bytes memory revealSig = _sig(bPk, _revealDigest(jobKey, pb, PRICE_B, hB, _saltB(jobKey), cA));
+        bytes memory commitSigB = _sig(bPk, _commitDigest(jobKey, pb, PRICE_B, cB));
         bytes memory commitSigA = _sig(aPk, _commitDigest(jobKey, pa, PRICE_A, cA));
         vm.prank(pb);
-        ws.postReveal(a, PRICE_B, hB, _saltB(jobKey), PRICE_A, cA, revealSig, commitSigA);
+        ws.postReveal(a, PRICE_B, hB, _saltB(jobKey), PRICE_A, cA, revealSig, commitSigB, commitSigA);
+    }
+
+    function _postTrusted(WorkSettlement.Settlement memory s, bytes32 hA, bytes32 hB) internal {
+        bytes32 jobKey = _jobKey(s.auth);
+        ws.postTrustedAnswer(
+            s.auth,
+            s.priceTrusted,
+            _commitment(jobKey, pa, hA == bytes32(0) ? HIDDEN : hA, _saltA(jobKey)),
+            _commitment(jobKey, pb, hB == bytes32(0) ? HIDDEN : hB, _saltB(jobKey)),
+            s.trustedHash,
+            s.trustedSig
+        );
     }
 
     function test_Evidence_PostedRevealCannotBeClaimedMissing() public {
         WorkSettlement.JobAuthorization memory a = _auth(0);
         bytes32 jobKey = _postRevealB(a, ANSWER);
-        assertEq(ws.evidenceOf(jobKey), 2);
+        bytes32 cB = _commitment(jobKey, pb, ANSWER, _saltB(jobKey));
+        (bytes32 postedA, bytes32 postedB, bytes32 postedT) = ws.postedEvidence(jobKey);
+        assertEq(postedA, bytes32(0));
+        assertEq(postedB, cB);
+        assertEq(postedT, bytes32(0));
         _afterRevealDeadline();
         // The submitter pretends B never revealed. (A committed to ANSWER, as in the posted reveal.)
         WorkSettlement.Settlement memory s = _build(a, ANSWER, ANSWER, 0);
-        bytes32 cB = _commitment(jobKey, pb, ANSWER, s.saltB);
         s.answerHashB = 0;
         s.saltB = 0;
         s.commitmentB = cB;
@@ -1254,15 +1274,22 @@ contract WorkSettlementTest is SettlementTest {
         s.trustedHash = OTHER;
         s.trustedSig = _sig(tPk, _trustedDigest(jobKey, PRICE_T, _commitment(jobKey, pa, ANSWER, s.saltA), cB, OTHER));
         _expectReject(s, WorkSettlement.Reason.EvidenceContradicts);
+        // The same pretence without a trusted answer, as soon as Unresolved is possible.
+        _afterTrustedWindow();
+        s.priceTrusted = 0;
+        s.trustedHash = 0;
+        s.trustedSig = "";
+        _expectReject(s, WorkSettlement.Reason.EvidenceContradicts);
         // With B's reveal the job settles as the agreement it is.
         ws.settle(_build(a, ANSWER, ANSWER, 0));
         assertEq(_credit(pb), NET_B);
-        // The slot can be freed afterwards by anyone.
+        // The slots can be freed afterwards by anyone.
         ws.clearEvidence(a);
-        assertEq(ws.evidenceOf(jobKey), 0);
+        (, postedB,) = ws.postedEvidence(jobKey);
+        assertEq(postedB, bytes32(0));
     }
 
-    function test_Evidence_ClearedWhenReadAtSettlement() public {
+    function test_Evidence_PostedRevealUsedInSettlement() public {
         WorkSettlement.JobAuthorization memory a = _auth(0);
         bytes32 jobKey = _postRevealB(a, OTHER);
         _afterRevealDeadline();
@@ -1284,28 +1311,37 @@ contract WorkSettlementTest is SettlementTest {
         s.trustedSig = _sig(tPk, _trustedDigest(jobKey, PRICE_T, cA, cB, OTHER));
         ws.settle(s);
         assertEq(_credit(pb), NET_B);
-        assertEq(ws.evidenceOf(jobKey), 0);
     }
 
     function test_Evidence_Guards() public {
         WorkSettlement.JobAuthorization memory a = _auth(0);
         bytes32 jobKey = _jobKey(a);
         bytes32 cA = _commitment(jobKey, pa, ANSWER, _saltA(jobKey));
+        bytes32 cB = _commitment(jobKey, pb, ANSWER, _saltB(jobKey));
         bytes memory revealSig = _sig(bPk, _revealDigest(jobKey, pb, PRICE_B, ANSWER, _saltB(jobKey), cA));
+        bytes memory commitSigB = _sig(bPk, _commitDigest(jobKey, pb, PRICE_B, cB));
         bytes memory commitSigA = _sig(aPk, _commitDigest(jobKey, pa, PRICE_A, cA));
         vm.expectRevert(WorkSettlement.NotAProvider.selector);
-        ws.postReveal(a, PRICE_B, ANSWER, _saltB(jobKey), PRICE_A, cA, revealSig, commitSigA);
+        ws.postReveal(a, PRICE_B, ANSWER, _saltB(jobKey), PRICE_A, cA, revealSig, commitSigB, commitSigA);
         vm.startPrank(pb);
         // A reveal bound to a commitment the counterparty never signed cannot be posted.
         vm.expectRevert(WorkSettlement.InvalidEvidence.selector);
-        ws.postReveal(a, PRICE_B, ANSWER, _saltB(jobKey), PRICE_A, bytes32("made up"), revealSig, commitSigA);
+        ws.postReveal(
+            a, PRICE_B, ANSWER, _saltB(jobKey), PRICE_A, bytes32("made up"), revealSig, commitSigB, commitSigA
+        );
+        // Neither can a reveal of another answer or salt than the signed commitment opens ...
         vm.expectRevert(WorkSettlement.InvalidEvidence.selector);
-        ws.postReveal(a, PRICE_B, OTHER, _saltB(jobKey), PRICE_A, cA, revealSig, commitSigA);
+        ws.postReveal(a, PRICE_B, OTHER, _saltB(jobKey), PRICE_A, cA, revealSig, commitSigB, commitSigA);
         vm.expectRevert(WorkSettlement.InvalidEvidence.selector);
-        ws.postReveal(a, PRICE_B, bytes32(0), _saltB(jobKey), PRICE_A, cA, revealSig, commitSigA);
+        ws.postReveal(a, PRICE_B, ANSWER, bytes32("other salt"), PRICE_A, cA, revealSig, commitSigB, commitSigA);
+        // ... or one without the provider's own commit signature (the counterparty's does not do).
+        vm.expectRevert(WorkSettlement.InvalidEvidence.selector);
+        ws.postReveal(a, PRICE_B, ANSWER, _saltB(jobKey), PRICE_A, cA, revealSig, commitSigA, commitSigA);
+        vm.expectRevert(WorkSettlement.InvalidEvidence.selector);
+        ws.postReveal(a, PRICE_B, bytes32(0), _saltB(jobKey), PRICE_A, cA, revealSig, commitSigB, commitSigA);
         vm.warp(revealDeadline);
         vm.expectRevert(WorkSettlement.RevealDeadlinePassed.selector);
-        ws.postReveal(a, PRICE_B, ANSWER, _saltB(jobKey), PRICE_A, cA, revealSig, commitSigA);
+        ws.postReveal(a, PRICE_B, ANSWER, _saltB(jobKey), PRICE_A, cA, revealSig, commitSigB, commitSigA);
         vm.stopPrank();
         vm.expectRevert(WorkSettlement.InvalidEvidence.selector);
         ws.clearEvidence(a);

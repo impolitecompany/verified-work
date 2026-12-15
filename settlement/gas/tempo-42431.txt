@@ -1,11 +1,11 @@
-testnet chain 42431 block 49167041 base fee 0.6 gwei, client tempo/v1.19.4-4483e2a/x86_64-unknown-linux-gnu
-proxy 0x04402ac412a21D2857c3416F87E778f61eAd2bD2  implementation 0xA9f671282405f0eA23de735431FFe37f7018a6A0  runtime 18453 bytes
+testnet chain 42431 block 49171414 base fee 0.6 gwei, client tempo/v1.19.4-4483e2a/x86_64-unknown-linux-gnu
+proxy 0x04402ac412a21D2857c3416F87E778f61eAd2bD2  implementation 0xA9f671282405f0eA23de735431FFe37f7018a6A0  runtime 19585 bytes
        gas   USD floor     USD cap   bytes  call
     287242    0.000172    0.003447      68  setup: holder sends OUSD to the throwaway caller
-  19781848    0.011869    0.237382   18684  deploy implementation
-   1635454    0.000981    0.019625     876  deploy ERC1967Proxy + initialize
+  20932224    0.012559    0.251187   19816  deploy implementation
+   1635476    0.000981    0.019626     876  deploy ERC1967Proxy + initialize
     284716    0.000171    0.003417      68  owner: setTokenAllowed
-    285702    0.000171    0.003428      68  owner: setTrustedProvider
+    285765    0.000171    0.003429      68  owner: setTrustedProvider
     271000    0.000163    0.003252       0  setup: first transaction ever of a new account (relayer): empty call to itself
     271000    0.000163    0.003252       0  setup: first transaction ever of a new account (caller): empty call to itself
     271000    0.000163    0.003252       0  setup: first transaction ever of a new account (providerA): empty call to itself
@@ -16,41 +16,49 @@ proxy 0x04402ac412a21D2857c3416F87E778f61eAd2bD2  implementation 0xA9f671282405f
      31240    0.000019    0.000375    1024  baseline: 1024 zero calldata bytes
     294761    0.000177    0.003537     196  channel open, payer's first (reserve precompile, called by the caller)
      30840    0.000019    0.000370     420  probe: a stranger calls reserve.settle directly (must fail: NotPayeeOrOperator)   [reverted: ErrorObject { code: ServerError(3), message: "execution reverted: TIP20 channel reserve error: NotPayeeOrOperator(NotPayeeOrOperator)", data: Some(RawValue("0x626a2a3d")) }]
-    579892    0.000348    0.006959     420  pull, first (creates the caller's credit slot; contract payee calls reserve.settle)
-     81292    0.000049    0.000976     420  pull, later (credit slot exists)
-     47535    0.000029    0.000570     420  probe: same voucher again (must fail: AmountNotIncreasing)   [reverted: ErrorObject { code: ServerError(3), message: "execution reverted: TIP20 channel reserve error: AmountNotIncreasing(AmountNotIncreasing)", data: Some(RawValue("0x32d2c1a3")) }]
-     47547    0.000029    0.000571     420  probe: voucher above the deposit (must fail: AmountExceedsDeposit)   [reverted: ErrorObject { code: ServerError(3), message: "execution reverted: TIP20 channel reserve error: AmountExceedsDeposit(AmountExceedsDeposit)", data: Some(RawValue("0xbd0d7138")) }]
-     50631    0.000030    0.000608     420  probe: voucher signed by another key (must fail: InvalidSignature)   [reverted: ErrorObject { code: ServerError(3), message: "execution reverted: Signature verifier error: InvalidSignature(InvalidSignature)", data: Some(RawValue("0x8baa579f")) }]
-   1080644    0.000648    0.012968    1380  settle, agreed, FIRST job of fresh parties (new slots: A, B, treasury credit, nonce word)
-     89456    0.000054    0.001073    1380  settle, agreed, steady state
-     89308    0.000054    0.001072    1284  settle, agreed, steady state, EIP-2098 compact signatures
-    347190    0.000208    0.004166    1476  settle, escalated, both revealed, trusted matches A, FIRST for the trusted provider (new slot)
-     97880    0.000059    0.001175    1476  settle, escalated, both revealed, trusted matches A, steady state
-     92420    0.000055    0.001109    1476  settle, escalated, both revealed, trusted matches neither, steady state
-     99136    0.000059    0.001190    1476  settle, escalated, B did not reveal (commit signature), trusted matches A
-     67716    0.000041    0.000813    1380  settle, unresolved (no trusted answer after the window), nobody paid
-     90508    0.000054    0.001086    1476  settleBatch, 1 agreed job
-    410879    0.000247    0.004931   13860  settleBatch, 10 agreed jobs
-   1841723    0.001105    0.022101   68900  settleBatch, 50 agreed jobs
-    476611    0.000286    0.005719   14820  settleBatch, 10 escalated jobs (trusted matches A)
-    413378    0.000248    0.004961   13860  settleBatch non-strict, 10 jobs of which 1 has a bad signature
-    338790    0.000203    0.004065    1380  settle, agreed, steady parties, first nonce of a NEW bitmap word (every 256 jobs)
-    459052    0.000275    0.005509   14372  pullAndSettleBatch, 1 voucher + 10 agreed jobs
-    305779    0.000183    0.003669     100  withdraw, provider A, part of its credit, to itself (no OUSD balance yet: new token slot)
-     56479    0.000034    0.000678     100  withdraw, provider A, part of its credit, to itself (existing OUSD holder)
-     56479    0.000034    0.000678     100  withdraw, provider B, part of its credit, to an existing OUSD holder
-     61391    0.000037    0.000737     100  withdraw, trusted provider, ALL of its credit (clears the slot), to an existing holder
-     79341    0.000048    0.000952     356  closeChannel by the caller (capture = settled; reserve refunds the rest)
+    579936    0.000348    0.006959     420  pull, first (creates the caller's credit slot; contract payee calls reserve.settle)
+     81336    0.000049    0.000976     420  pull, later (credit slot exists)
+     47579    0.000029    0.000571     420  probe: same voucher again (must fail: AmountNotIncreasing)   [reverted: ErrorObject { code: ServerError(3), message: "execution reverted: TIP20 channel reserve error: AmountNotIncreasing(AmountNotIncreasing)", data: Some(RawValue("0x32d2c1a3")) }]
+     47591    0.000029    0.000571     420  probe: voucher above the deposit (must fail: AmountExceedsDeposit)   [reverted: ErrorObject { code: ServerError(3), message: "execution reverted: TIP20 channel reserve error: AmountExceedsDeposit(AmountExceedsDeposit)", data: Some(RawValue("0xbd0d7138")) }]
+     50675    0.000030    0.000608     420  probe: voucher signed by another key (must fail: InvalidSignature)   [reverted: ErrorObject { code: ServerError(3), message: "execution reverted: Signature verifier error: InvalidSignature(InvalidSignature)", data: Some(RawValue("0x8baa579f")) }]
+   1080749    0.000648    0.012969    1380  settle, agreed, FIRST job of fresh parties (new slots: A, B, treasury credit, nonce word)
+     89605    0.000054    0.001075    1380  settle, agreed, steady state
+     89457    0.000054    0.001073    1284  settle, agreed, steady state, EIP-2098 compact signatures
+    347436    0.000208    0.004169    1476  settle, escalated, both revealed, trusted matches A, FIRST for the trusted provider (new slot)
+     98078    0.000059    0.001177    1476  settle, escalated, both revealed, trusted matches A, steady state
+     92656    0.000056    0.001112    1476  settle, escalated, both revealed, trusted matches neither, steady state
+     99654    0.000060    0.001196    1476  settle, escalated, B did not reveal (commit signature), trusted matches A
+     70142    0.000042    0.000842    1380  settle, unresolved (no trusted answer after the window), nobody paid
+    303963    0.000182    0.003648     772  postTrustedAnswer by a third party (new evidence slot)
+    312025    0.000187    0.003744    1124  postReveal by provider B (new evidence slot)
+     90579    0.000054    0.001087    1476  settleBatch, 1 agreed job
+    411691    0.000247    0.004940   13860  settleBatch, 10 agreed jobs
+   1845625    0.001107    0.022148   68900  settleBatch, 50 agreed jobs
+    478779    0.000287    0.005745   14820  settleBatch, 10 escalated jobs (trusted matches A)
+    413899    0.000248    0.004967   13860  settleBatch non-strict, 10 jobs of which 1 has a bad signature
+    338851    0.000203    0.004066    1380  settle, agreed, steady parties, first nonce of a NEW bitmap word (every 256 jobs)
+    459938    0.000276    0.005519   14372  pullAndSettleBatch, 1 voucher + 10 agreed jobs
+    305801    0.000183    0.003670     100  withdraw, provider A, part of its credit, to itself (no OUSD balance yet: new token slot)
+     56501    0.000034    0.000678     100  withdraw, provider A, part of its credit, to itself (existing OUSD holder)
+     56501    0.000034    0.000678     100  withdraw, provider B, part of its credit, to an existing OUSD holder
+     61413    0.000037    0.000737     100  withdraw, trusted provider, ALL of its credit (clears the slot), to an existing holder
+     79363    0.000048    0.000952     356  closeChannel by the caller (capture = settled; reserve refunds the rest)
      56161    0.000034    0.000674     196  channel open, same payer again (payer holds a storage credit from the close)
      30983    0.000019    0.000372     228  requestClose on the reserve by the payer (second channel)
      26820    0.000016    0.000322     228  probe: reserve.withdraw 898 s after requestClose (must fail: CloseNotReady)   [reverted: ErrorObject { code: ServerError(3), message: "execution reverted: TIP20 channel reserve error: CloseNotReady(CloseNotReady)", data: Some(RawValue("0x02b81e29")) }]
-     81304    0.000049    0.000976     420  pull during the close grace period (899 s after requestClose)
+     81348    0.000049    0.000976     420  pull during the close grace period (899 s after requestClose)
      60295    0.000036    0.000724     228  reserve.withdraw by the payer 900 s after requestClose (refunds deposit - settled)
     277942    0.000167    0.003335      68  deposit: approve (token precompile)
-     71185    0.000043    0.000854      68  deposit(token, amount)
+     71207    0.000043    0.000854      68  deposit(token, amount)
      33816    0.000020    0.000406      68  lock(token, until) by the caller
-     30097    0.000018    0.000361     100  probe: caller withdraw while locked (must fail: CreditIsLocked)   [reverted: execution reverted]
-batch marginal per agreed job: 35771 gas
-credits {'caller': 12558988, 'providerA': 958300, 'providerB': 1025648, 'trusted': 0, 'treasury': 68064} token balance 14611000
+     30119    0.000018    0.000361     100  probe: caller withdraw while locked (must fail: CreditIsLocked)   [reverted: execution reverted]
+     62747    0.000038    0.000753    1380  probe: unresolved although a trusted answer was posted (must fail: TrustedAnswerPosted)   [reverted: execution reverted]
+     68459    0.000041    0.000822    1476  probe: trusted answer first shown after its window (must fail: TrustedAnswerLate)   [reverted: execution reverted]
+     38230    0.000023    0.000459     772  probe: postTrustedAnswer after the window (must fail: TrustedWindowPassed)   [reverted: execution reverted]
+     61880    0.000037    0.000743    1380  probe: unresolved claiming a posted reveal is missing (must fail: EvidenceContradicts)   [reverted: execution reverted]
+    104776    0.000063    0.001257    1476  settle, escalated, after the window, with the posted trusted answer
+     70164    0.000042    0.000842    1380  settle, unresolved, after the window (one evidence slot read)
+batch marginal per agreed job: 35848 gas
+credits {'caller': 12447888, 'providerA': 968200, 'providerB': 1025648, 'trusted': 99000, 'treasury': 70264} token balance 14611000
 parity {'channelId_local_equals_node': True, 'voucherDigest_local_equals_node': True, 'expiringNonceHash': '0x362cfa5c25cdebde63c21d286b3482781a7154af72d3088477e30bc4320a00c9', 'expiringNonceHash_same_in_second_simulation': True, 'sum_of_credits_equals_token_balance': True, 'caller_fee_units_deducted_in_simulation': 352, 'caller_token_balance_as_expected': True, 'verifier_valid_secp256k1': 1, 'verifier_wrong_signer': 0, 'verifier_garbage': 0, 'authorizationDigest_local_equals_contract': True}
 wrote settlement/gas/tempo-42431.json

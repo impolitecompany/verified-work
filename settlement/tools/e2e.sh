@@ -13,11 +13,20 @@
 # It prints the gas of every transaction and the token balance change of every party, and fails if a
 # credit or a balance differs from the expected amount.
 #
+# With `--batch N` (N >= 2, for example 10) steps 3 and 4 are replaced by a steady-state gas measurement
+# with N + 3 agreed jobs, all in one nonce bitmap word:
+#   a. pullAndSettleBatch with the voucher and 1 job: the warm-up, which creates the credit slots of the
+#      providers and the nonce word (about 250,000 gas each on Tempo, once)
+#   b. settle with 1 job:        the steady-state single settlement
+#   c. settleBatch with 1 job
+#   d. settleBatch with N jobs:  (d - c) / (N - 1) is the marginal gas per job
+# and the summary prints b, d and the marginal figure from the real receipts.
+#
 # THIS SCRIPT SENDS TRANSACTIONS. It refuses every chain except 42431.
 #
 # Usage (from settlement/, after deploying with script/Deploy.s.sol):
 #   tools/e2e.sh --owner NAME --caller NAME --provider-a NAME --provider-b NAME --trusted NAME \
-#                --password-file FILE [--settlement ADDRESS] [--rpc URL] [--fee-token ADDRESS]
+#                --password-file FILE [--settlement ADDRESS] [--rpc URL] [--fee-token ADDRESS] [--batch N]
 # NAME is a foundry keystore account name (`cast wallet list`). All keystores share the password file.
 # The owner account is also the relayer; it must be the contract owner if the trusted provider is not
 # allowlisted yet. The five accounts must be different. Each needs a little fee token for gas; the
@@ -42,6 +51,7 @@ TOKEN="0x20c0000000000000000000006a37da5c996874be" # OUSD on Tempo testnet
 SETTLEMENT=""
 FEE_TOKEN=""
 PASSWORD_FILE=""
+BATCH=0
 OWNER_NAME="" CALLER_NAME="" A_NAME="" B_NAME="" T_NAME=""
 
 DEPOSIT="${DEPOSIT:-1000000}"   # channel deposit, token units (6 decimals)
@@ -67,10 +77,14 @@ while [ $# -gt 0 ]; do
     --rpc) RPC="$2"; shift 2 ;;
     --token) TOKEN="$2"; shift 2 ;;
     --fee-token) FEE_TOKEN="$2"; shift 2 ;;
+    --batch) BATCH="$2"; shift 2 ;;
     -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
+
+case "$BATCH" in ''|*[!0-9]*) die "--batch needs a number" ;; esac
+{ [ "$BATCH" -eq 0 ] || { [ "$BATCH" -ge 2 ] && [ "$BATCH" -le 200 ]; }; } || die "--batch must be between 2 and 200"
 
 OFFLINE="${E2E_OFFLINE_DIR:-}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/vw-e2e.XXXXXX")"
@@ -147,6 +161,7 @@ send() {
     ${fee[@]+"${fee[@]}"} "$to" "$@" > "$RECEIPT"
   [ "$(jq -r .status "$RECEIPT")" = "0x1" ] || die "transaction '$label' failed: $(jq -r .transactionHash "$RECEIPT")"
   local gas; gas="$(printf '%d' "$(jq -r .gasUsed "$RECEIPT")")"
+  LAST_GAS="$gas"
   printf '%10d  %s  %s\n' "$gas" "$(jq -r .transactionHash "$RECEIPT")" "$label" | tee -a "$GAS_REPORT"
 }
 
@@ -189,11 +204,20 @@ fi
 
 HALF_A=$((PRICE_A * FEE_BPS / 20000)); HALF_B=$((PRICE_B * FEE_BPS / 20000)); HALF_T=$((PRICE_T * FEE_BPS / 20000))
 BUDGET=$((PRICE_A + HALF_A + PRICE_B + HALF_B + PRICE_T + HALF_T))
-[ "$VOUCHER" -ge $((2 * BUDGET)) ] || die "VOUCHER must cover two budgets of $BUDGET"
+if [ "$BATCH" -eq 0 ]; then
+  # Job 1 agreed (A and B paid). Job 2 escalated, the trusted answer equals A's (trusted and A paid).
+  EARN_A=$((2 * (PRICE_A - HALF_A))); EARN_B=$((PRICE_B - HALF_B)); EARN_T=$((PRICE_T - HALF_T))
+  EARN_FEE=$((4 * HALF_A + 2 * HALF_B + 2 * HALF_T))
+  [ "$VOUCHER" -ge $((2 * BUDGET)) ] || die "VOUCHER must cover two budgets of $BUDGET"
+else
+  # N + 3 agreed jobs: A and B are paid for each, the trusted provider for none.
+  JOBS=$((BATCH + 3))
+  EARN_A=$((JOBS * (PRICE_A - HALF_A))); EARN_B=$((JOBS * (PRICE_B - HALF_B))); EARN_T=0
+  EARN_FEE=$((JOBS * 2 * (HALF_A + HALF_B)))
+  [ "$VOUCHER" -ge $((EARN_A + EARN_B + EARN_FEE)) ] \
+    || die "VOUCHER must cover $JOBS agreed jobs: $((EARN_A + EARN_B + EARN_FEE)) (set VOUCHER and DEPOSIT)"
+fi
 [ "$DEPOSIT" -ge "$VOUCHER" ] || die "DEPOSIT must be at least VOUCHER"
-# Job 1 agreed (A and B paid). Job 2 escalated, the trusted answer equals A's (trusted and A paid).
-EARN_A=$((2 * (PRICE_A - HALF_A))); EARN_B=$((PRICE_B - HALF_B)); EARN_T=$((PRICE_T - HALF_T))
-EARN_FEE=$((4 * HALF_A + 2 * HALF_B + 2 * HALF_T))
 CHARGED=$((EARN_A + EARN_B + EARN_T + EARN_FEE))
 
 echo "settlement $SETTLEMENT  token $TOKEN  fee ${FEE_BPS} bps"
@@ -315,9 +339,12 @@ EOF
  "message":{"jobKey":"$JOB_KEY","provider":"$PB","price":"$PRICE_B","commitment":"$c_b"}}
 EOF
   # Signed and exchanged off-chain before anybody reveals. Not sent on-chain in this run: the contract
-  # needs a commit signature only for a provider that did not reveal.
-  sign_typed A "$WORK/commit-a-$i.json" > "$WORK/commit-a-$i.sig"
-  sign_typed B "$WORK/commit-b-$i.json" > "$WORK/commit-b-$i.sig"
+  # needs a commit signature only for a provider that did not reveal. (Skipped in batch mode, which only
+  # measures gas, to keep the number of keystore signatures down.)
+  if [ "$BATCH" -eq 0 ]; then
+    sign_typed A "$WORK/commit-a-$i.json" > "$WORK/commit-a-$i.sig"
+    sign_typed B "$WORK/commit-b-$i.json" > "$WORK/commit-b-$i.sig"
+  fi
 
   # Each provider reveals, naming the other's commitment.
   cat > "$WORK/reveal-a-$i.json" <<EOF
@@ -344,19 +371,54 @@ EOF
   if [ -n "$OFFLINE" ]; then cp "$WORK"/*-"$i".json "$OFFLINE"/; fi
 }
 
-NONCE0=$((NOW * 4))
-build_job 1 "$NONCE0" "$ANSWER_X" "$ANSWER_X" none
-JOB1="$JOB"; JOB1_KEY="$JOB_KEY"
-build_job 2 $((NONCE0 + 1)) "$ANSWER_X" "$ANSWER_Y" "$ANSWER_X"
-JOB2="$JOB"; JOB2_KEY="$JOB_KEY"
+if [ "$BATCH" -eq 0 ]; then
+  NONCE0=$((NOW * 4))
+  build_job 1 "$NONCE0" "$ANSWER_X" "$ANSWER_X" none
+  JOB1="$JOB"; JOB1_KEY="$JOB_KEY"
+  build_job 2 $((NONCE0 + 1)) "$ANSWER_X" "$ANSWER_Y" "$ANSWER_X"
+  JOB2="$JOB"; JOB2_KEY="$JOB_KEY"
+  LAST_NONCE=$((NONCE0 + 1))
+else
+  # The first nonce of a bitmap word nobody has used: the warm-up creates the word, the rest reuse it.
+  NONCE0=$(( (NOW / 64 + 1) * 256 ))
+  [ "$JOBS" -le 256 ] || die "too many jobs for one nonce word"
+  echo "signing $JOBS jobs (3 signatures each) ..." >&2
+  build_job 1 "$NONCE0" "$ANSWER_X" "$ANSWER_X" none
+  JOB1="$JOB"; JOB1_KEY="$JOB_KEY"
+  build_job 2 $((NONCE0 + 1)) "$ANSWER_X" "$ANSWER_X" none
+  JOB2="$JOB"; JOB2_KEY="$JOB_KEY"
+  build_job 3 $((NONCE0 + 2)) "$ANSWER_X" "$ANSWER_X" none
+  JOB3="$JOB"
+  JOB_LIST=""
+  n=3
+  while [ "$n" -lt "$JOBS" ]; do
+    build_job $((n + 1)) $((NONCE0 + n)) "$ANSWER_X" "$ANSWER_X" none
+    JOB_LIST="${JOB_LIST:+$JOB_LIST,}$JOB"
+    n=$((n + 1))
+  done
+  LAST_NONCE=$((NONCE0 + JOBS - 1))
+fi
 if [ -n "$OFFLINE" ]; then cp "$WORK/voucher.json" "$OFFLINE"/; fi
 
 # ---------------------------------------------------------------------------------------------------
-# 4. Pull and settle both jobs in one transaction
+# 4. Pull and settle
 # ---------------------------------------------------------------------------------------------------
 
-send OWNER "relayer: pullAndSettleBatch (1 voucher, 1 agreed + 1 escalated job)" "$SETTLEMENT" \
-  "pullAndSettleBatch(($DESC_T,uint96,bytes)[],${SETTLEMENT_T}[],bool)" "[($DESC,$VOUCHER,$VOUCHER_SIG)]" "[$JOB1,$JOB2]" true
+LAST_GAS=0
+if [ "$BATCH" -eq 0 ]; then
+  # Both jobs in one transaction.
+  send OWNER "relayer: pullAndSettleBatch (1 voucher, 1 agreed + 1 escalated job)" "$SETTLEMENT" \
+    "pullAndSettleBatch(($DESC_T,uint96,bytes)[],${SETTLEMENT_T}[],bool)" "[($DESC,$VOUCHER,$VOUCHER_SIG)]" "[$JOB1,$JOB2]" true
+else
+  send OWNER "relayer: pullAndSettleBatch (1 voucher, 1 agreed job) - warm-up, creates slots" "$SETTLEMENT" \
+    "pullAndSettleBatch(($DESC_T,uint96,bytes)[],${SETTLEMENT_T}[],bool)" "[($DESC,$VOUCHER,$VOUCHER_SIG)]" "[$JOB1]" true
+  send OWNER "relayer: settle (1 agreed job) - STEADY-STATE SINGLE SETTLE" "$SETTLEMENT" "settle($SETTLEMENT_T)" "$JOB2"
+  GAS_SINGLE="$LAST_GAS"
+  send OWNER "relayer: settleBatch (1 agreed job)" "$SETTLEMENT" "settleBatch(${SETTLEMENT_T}[],bool)" "[$JOB3]" true
+  GAS_BATCH_1="$LAST_GAS"
+  send OWNER "relayer: settleBatch ($BATCH agreed jobs)" "$SETTLEMENT" "settleBatch(${SETTLEMENT_T}[],bool)" "[$JOB_LIST]" true
+  GAS_BATCH_N="$LAST_GAS"
+fi
 
 if [ -z "$OFFLINE" ]; then
   echo "--- credits after settlement"
@@ -365,8 +427,8 @@ if [ -z "$OFFLINE" ]; then
   expect_eq "credit of the trusted provider" "$(($(credit "$TP") - CRED0_TP))" "$EARN_T"
   expect_eq "credit of the treasury (fees)" "$(($(credit "$TREASURY") - TREASURY_CREDIT0))" "$EARN_FEE"
   expect_eq "credit of the caller (voucher minus charges)" "$(($(credit "$CALLER") - CRED0_CALLER))" "$((VOUCHER - CHARGED))"
-  expect_eq "job 1 nonce used" "$(rcall "$SETTLEMENT" "isNonceUsed(address,uint256)(bool)" "$CALLER" "$NONCE0")" "true"
-  expect_eq "job 2 nonce used" "$(rcall "$SETTLEMENT" "isNonceUsed(address,uint256)(bool)" "$CALLER" "$((NONCE0 + 1))")" "true"
+  expect_eq "first job's nonce used" "$(rcall "$SETTLEMENT" "isNonceUsed(address,uint256)(bool)" "$CALLER" "$NONCE0")" "true"
+  expect_eq "last job's nonce used" "$(rcall "$SETTLEMENT" "isNonceUsed(address,uint256)(bool)" "$CALLER" "$LAST_NONCE")" "true"
   echo "--- transactions (continued)"
 fi
 
@@ -377,7 +439,9 @@ fi
 W="withdraw(address,uint256,address)"
 send A "provider A: withdraw" "$SETTLEMENT" "$W" "$TOKEN" "$EARN_A" "$PA"
 send B "provider B: withdraw" "$SETTLEMENT" "$W" "$TOKEN" "$EARN_B" "$PB"
-send TRUSTED "trusted provider: withdraw" "$SETTLEMENT" "$W" "$TOKEN" "$EARN_T" "$TP"
+if [ "$EARN_T" -gt 0 ]; then
+  send TRUSTED "trusted provider: withdraw" "$SETTLEMENT" "$W" "$TOKEN" "$EARN_T" "$TP"
+fi
 send CALLER "caller: closeChannel (capture = settled, reserve refunds the rest)" "$SETTLEMENT" \
   "closeChannel($DESC_T,uint96,uint96,bytes)" "$DESC" "$VOUCHER" "$VOUCHER" 0x
 send CALLER "caller: withdraw remaining credit" "$SETTLEMENT" "$W" "$TOKEN" "$((VOUCHER - CHARGED))" "$CALLER"
@@ -411,4 +475,12 @@ echo "      owner/relayer balance change = $DELTA_O (gas only; the treasury cred
 
 echo "--- gas per transaction"
 cat "$GAS_REPORT"
+if [ "$BATCH" -gt 0 ]; then
+  echo "--- steady-state gas from the receipts above"
+  echo "  single settle (settle, 1 agreed job):        $GAS_SINGLE"
+  echo "  settleBatch, 1 job:                          $GAS_BATCH_1"
+  echo "  settleBatch, $BATCH jobs:                         $GAS_BATCH_N"
+  echo "  marginal per job ((N jobs - 1 job) / (N-1)): $(( (GAS_BATCH_N - GAS_BATCH_1) / (BATCH - 1) ))"
+  echo "  average per job in the batch of $BATCH:           $(( GAS_BATCH_N / BATCH ))"
+fi
 echo "e2e: all assertions passed"

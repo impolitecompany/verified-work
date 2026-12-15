@@ -63,6 +63,30 @@ import {ITIP20ChannelReserve} from "./interfaces/ITIP20ChannelReserve.sol";
  *        answer has a different commitment and the settlement is rejected. Off-chain rule: the trusted
  *        provider answers only after it holds both signed ProviderCommit messages.
  *
+ *      TIME AND EVIDENCE
+ *        T = revealDeadline + trustedWindow is the end of the trusted window. For one job:
+ *          - Agreed (both reveals, same answer): any time before `expiry`.
+ *          - A reveal may be claimed missing only from `revealDeadline` on.
+ *          - A trusted answer is accepted in a settlement before T. From T on it is accepted only if it
+ *            was put on record with `postTrustedAnswer` before T, and then until `expiry`.
+ *          - Unresolved: only from T on and only if no trusted answer is on record for the job.
+ *          - Nothing settles and nothing is recorded from `expiry` on.
+ *        So at T exactly one of "this trusted answer" and "unresolved" stays possible, and which one
+ *        was decided before T, on-chain; there is no instant at which a settler can choose between them.
+ *        `postReveal` (before `revealDeadline`) does the same for a reveal: a settlement that claims the
+ *        provider did not reveal the commitment it posted is rejected. Evidence is keyed by commitment,
+ *        so it never affects a settlement that uses another commitment for that provider.
+ *        WATCHER DUTY. Signatures carry no time, so the contract can only honour what reached the chain.
+ *        A provider that revealed and sees no JobSettled should call `postReveal` with enough margin
+ *        before `revealDeadline`; a trusted provider that answered and sees no JobSettled should call
+ *        `postTrustedAnswer` with enough margin before T. Margin: the time to get one transaction
+ *        included under load; at least a minute, and a few percent of the window, is a sane default.
+ *        A party that did neither can be settled around: unpaid, with the caller keeping the answer.
+ *        Settlement as Unresolved is open to anyone, the caller included. Restricting it to the
+ *        providers would not help (an unresolved job and an expired one move the same money, and a
+ *        caller needs only one colluding provider), and it would stop the relayer from recording
+ *        failures to reveal and to answer.
+ *
  *      STORAGE LAYOUT RULES
  *        1. No ordinary state variables. All state lives in the ERC-7201 struct `SettlementStorage` at
  *           `STORAGE_LOCATION` (namespace id "verifiedwork.storage.WorkSettlement").
@@ -133,7 +157,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     }
 
     /// @notice Agreed: both low-cost answers equal. Escalated: the trusted answer decided.
-    ///         Unresolved: no trusted answer by the end of its window; nobody paid.
+    ///         Unresolved: no trusted answer used or put on record by the end of its window; nobody paid.
     enum Outcome {
         Agreed,
         Escalated,
@@ -159,7 +183,9 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         OverBudget,
         NonceUsed,
         InsufficientCredit,
-        EvidenceContradicts
+        EvidenceContradicts,
+        TrustedAnswerLate,
+        TrustedAnswerPosted
     }
 
     /// @dev One slot. `lockedUntil` is the account's own promise not to withdraw before that time.
@@ -183,8 +209,12 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         mapping(address caller => mapping(uint256 word => uint256 bits)) nonceBitmap;
         mapping(address token => bool) tokenAllowed;
         mapping(address provider => bool) trustedAllowed;
-        // jobKey => bit 0: provider A posted its reveal, bit 1: provider B posted its reveal.
-        mapping(bytes32 jobKey => uint256 flags) evidence;
+        // Unused since the evidence rework; kept so that the layout stays append-only.
+        mapping(bytes32 jobKey => uint256 flags) deprecatedEvidence;
+        // jobKey => role => what was posted on-chain in time. Roles 0 and 1 (providers A and B): the
+        // commitment that the reveal posted with `postReveal` opens. Role 2 (trusted provider): the
+        // EIP-712 struct hash of the TrustedAnswer posted with `postTrustedAnswer`.
+        mapping(bytes32 jobKey => mapping(uint256 role => bytes32 value)) posted;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -235,6 +265,10 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     uint256 private constant _FLAG_MATCHED_A = 4;
     uint256 private constant _FLAG_MATCHED_B = 8;
 
+    uint256 private constant _ROLE_A = 0;
+    uint256 private constant _ROLE_B = 1;
+    uint256 private constant _ROLE_TRUSTED = 2;
+
     // ---------------------------------------------------------------------------------------------
     // Events and errors
     // ---------------------------------------------------------------------------------------------
@@ -284,6 +318,15 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         bytes32 counterpartyCommitment,
         bytes signature
     );
+    event TrustedAnswerPosted(
+        bytes32 indexed jobKey,
+        address indexed trustedProvider,
+        uint256 price,
+        bytes32 commitmentA,
+        bytes32 commitmentB,
+        bytes32 answerHash,
+        bytes signature
+    );
     event TreasuryUpdated(address indexed previousTreasury, address indexed newTreasury);
     event FeeUpdated(uint256 previousFeeBps, uint256 newFeeBps);
     event TokenAllowed(address indexed token, bool allowed);
@@ -306,6 +349,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     error NotAProvider();
     error RevealDeadlinePassed();
     error InvalidEvidence();
+    error TrustedWindowPassed();
 
     // ---------------------------------------------------------------------------------------------
     // Setup and owner functions
@@ -371,7 +415,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     }
 
     /// @notice Stops `settle`, `settleBatch`, `pull` and `deposit`. Never stops `withdraw`,
-    ///         `closeChannel`, `lock` or `postReveal`.
+    ///         `closeChannel`, `lock`, `postReveal` or `postTrustedAnswer`.
     function setPaused(bool paused_) external onlyOwner {
         _s().config.paused = paused_;
         emit PausedSet(paused_);
@@ -532,14 +576,20 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
      * @notice Fallback against a submitter that withholds a reveal: a low-cost provider publishes its
      *         signed reveal on-chain before the reveal deadline. The reveal data is in the event, so
      *         anyone can build the settlement, and a settlement that claims this provider did not reveal
-     *         is rejected. Costs the provider one new storage slot per job; cleared at settlement.
-     * @dev The counterparty's signed ProviderCommit must be supplied, so that a provider cannot block a
-     *      job by publishing a reveal bound to a commitment nobody made.
+     *         the commitment it posted is rejected. Costs the provider one new storage slot per job.
+     * @dev The evidence is the commitment the posted reveal opens, and it only ever contradicts a
+     *      settlement that uses that same commitment for this provider. The provider's own signed
+     *      ProviderCommit over that commitment is required, so a posted reveal always opens a commitment
+     *      the provider signed; a reveal of anything else cannot be posted, and a provider that signed
+     *      two commitments cannot use the evidence of one against a settlement of the other.
+     *      The counterparty's signed ProviderCommit must be supplied as well, so that the posted reveal
+     *      names a commitment the counterparty made.
      * @param auth                    The job (not verified here; a wrong one only wastes the sender's gas).
-     * @param price                   The provider's price as signed in its reveal.
+     * @param price                   The provider's price as signed in its commit and its reveal.
      * @param counterpartyPrice       The other provider's price as signed in its commit.
      * @param counterpartyCommitment  The other provider's commitment.
      * @param revealSig               The sender's ProviderReveal signature.
+     * @param commitSig               The sender's ProviderCommit signature.
      * @param counterpartyCommitSig   The other provider's ProviderCommit signature.
      */
     function postReveal(
@@ -550,6 +600,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         uint256 counterpartyPrice,
         bytes32 counterpartyCommitment,
         bytes calldata revealSig,
+        bytes calldata commitSig,
         bytes calldata counterpartyCommitSig
     ) external {
         bool isA = msg.sender == auth.providerA;
@@ -558,7 +609,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         if (answerHash == bytes32(0) || counterpartyCommitment == bytes32(0)) revert InvalidEvidence();
         bytes32 jobKey = _hashAuthorization(auth);
         bytes32 separator = _domainSeparator();
-        address other = isA ? auth.providerB : auth.providerA;
+        bytes32 commitment = _commitment(jobKey, msg.sender, answerHash, salt);
         if (
             !_validSignature(
                     msg.sender,
@@ -568,23 +619,74 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
                     revealSig
                 )
                 || !_validSignature(
+                    msg.sender, _typedHash(separator, _commitHash(jobKey, msg.sender, price, commitment)), commitSig
+                )
+        ) revert InvalidEvidence();
+        {
+            address other = isA ? auth.providerB : auth.providerA;
+            if (!_validSignature(
                     other,
                     _typedHash(separator, _commitHash(jobKey, other, counterpartyPrice, counterpartyCommitment)),
                     counterpartyCommitSig
-                )
-        ) revert InvalidEvidence();
+                )) revert InvalidEvidence();
+        }
         SettlementStorage storage $ = _s();
         if (_nonceUsed($, auth.caller, auth.nonce)) revert SettlementRejected(jobKey, Reason.NonceUsed);
-        $.evidence[jobKey] |= isA ? _FLAG_REVEALED_A : _FLAG_REVEALED_B;
+        $.posted[jobKey][isA ? _ROLE_A : _ROLE_B] = commitment;
         emit RevealPosted(jobKey, msg.sender, price, answerHash, salt, counterpartyCommitment, revealSig);
     }
 
-    /// @notice Frees the evidence slot of a job whose nonce is used. Settlement itself only clears it
-    ///         on the path that reads it (a reveal claimed missing), to keep the common path cheap.
+    /**
+     * @notice Puts a trusted answer on record before the trusted window ends. Anyone holding the signed
+     *         answer may call this; the trusted provider should, whenever the job is not settled shortly
+     *         before `revealDeadline + trustedWindow`.
+     * @dev Two effects. (1) The job can no longer be settled as Unresolved, whatever commitments the
+     *      settler presents, so the answer cannot be made worthless by leaving it out. (2) The posted
+     *      answer, and only it, stays usable in a settlement after the window (until `expiry`).
+     *      A trusted answer that was neither used in a settlement nor posted before the window ended is
+     *      worthless afterwards. Blocking Unresolved costs nobody anything: an unresolved job and an
+     *      expired job move the same money (none).
+     *      A later valid post replaces an earlier one while the window is open; a trusted provider that
+     *      signs two answers for one job lets whoever holds them choose.
+     */
+    function postTrustedAnswer(
+        JobAuthorization calldata auth,
+        uint256 price,
+        bytes32 commitmentA,
+        bytes32 commitmentB,
+        bytes32 answerHash,
+        bytes calldata trustedSig
+    ) external {
+        if (block.timestamp >= auth.expiry || _trustedWindowOver(auth.revealDeadline, _s().config.trustedWindow)) {
+            revert TrustedWindowPassed();
+        }
+        if (
+            answerHash == bytes32(0) || commitmentA == bytes32(0) || commitmentB == bytes32(0)
+                || price > auth.maxPriceTrusted || price > MAX_PRICE
+        ) revert InvalidEvidence();
+        SettlementStorage storage $ = _s();
+        if (!$.trustedAllowed[auth.trustedProvider]) revert InvalidEvidence();
+        bytes32 jobKey = _hashAuthorization(auth);
+        bytes32 structHash = _trustedHash(jobKey, price, commitmentA, commitmentB, answerHash);
+        if (!_validSignature(auth.trustedProvider, _typedHash(_domainSeparator(), structHash), trustedSig)) {
+            revert InvalidEvidence();
+        }
+        if (_nonceUsed($, auth.caller, auth.nonce)) revert SettlementRejected(jobKey, Reason.NonceUsed);
+        $.posted[jobKey][_ROLE_TRUSTED] = structHash;
+        emit TrustedAnswerPosted(jobKey, auth.trustedProvider, price, commitmentA, commitmentB, answerHash, trustedSig);
+    }
+
+    /// @notice Frees the evidence slots of a job whose nonce is used. Settlement never clears them, to
+    ///         keep it cheap.
     function clearEvidence(JobAuthorization calldata auth) external {
         SettlementStorage storage $ = _s();
         if (!_nonceUsed($, auth.caller, auth.nonce)) revert InvalidEvidence();
-        delete $.evidence[_hashAuthorization(auth)];
+        bytes32 jobKey = _hashAuthorization(auth);
+        mapping(uint256 => bytes32) storage posted = $.posted[jobKey];
+        delete posted[_ROLE_A];
+        delete posted[_ROLE_B];
+        delete posted[_ROLE_TRUSTED];
+        delete $.deprecatedEvidence[jobKey];
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -607,8 +709,15 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         return _s().nonceBitmap[caller][word];
     }
 
-    function evidenceOf(bytes32 jobKey) external view returns (uint256) {
-        return _s().evidence[jobKey];
+    /// @notice What was posted on-chain for a job: the commitment opened by each provider's posted reveal
+    ///         and the struct hash of the posted trusted answer (zero where nothing was posted).
+    function postedEvidence(bytes32 jobKey)
+        external
+        view
+        returns (bytes32 commitmentA, bytes32 commitmentB, bytes32 trustedAnswer)
+    {
+        mapping(uint256 => bytes32) storage posted = _s().posted[jobKey];
+        return (posted[_ROLE_A], posted[_ROLE_B], posted[_ROLE_TRUSTED]);
     }
 
     function treasury() external view returns (address) {
@@ -780,8 +889,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
             if (answered) {
                 w.outcome = Outcome.Escalated;
             } else {
-                // Written without the sum revealDeadline + trustedWindow so that it cannot overflow.
-                if (block.timestamp < a.revealDeadline || block.timestamp - a.revealDeadline < cfg.trustedWindow) {
+                if (!_trustedWindowOver(a.revealDeadline, cfg.trustedWindow)) {
                     return (jobKey, Reason.TrustedWindowNotOver);
                 }
                 w.outcome = Outcome.Unresolved;
@@ -822,13 +930,14 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
             )) return (jobKey, Reason.BadSignatureB);
         if (answered) {
             if (!$.trustedAllowed[a.trustedProvider]) return (jobKey, Reason.TrustedProviderNotAllowed);
-            if (!_validSignature(
-                    a.trustedProvider,
-                    _typedHash(
-                        separator, _trustedHash(jobKey, s.priceTrusted, w.commitmentA, w.commitmentB, s.trustedHash)
-                    ),
-                    s.trustedSig
-                )) return (jobKey, Reason.BadTrustedSignature);
+            bytes32 structHash = _trustedHash(jobKey, s.priceTrusted, w.commitmentA, w.commitmentB, s.trustedHash);
+            if (!_validSignature(a.trustedProvider, _typedHash(separator, structHash), s.trustedSig)) {
+                return (jobKey, Reason.BadTrustedSignature);
+            }
+            // After its window a trusted answer counts only if it was put on record in time.
+            if (
+                _trustedWindowOver(a.revealDeadline, cfg.trustedWindow) && $.posted[jobKey][_ROLE_TRUSTED] != structHash
+            ) return (jobKey, Reason.TrustedAnswerLate);
         }
 
         // 3. Who is paid what. Prices are below 2^56 and feeBps at most 2000: no overflow.
@@ -869,14 +978,17 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         uint256 bit = 1 << (a.nonce & 0xff);
         if (word & bit != 0) return (jobKey, Reason.NonceUsed);
         if (w.flags & (_FLAG_REVEALED_A | _FLAG_REVEALED_B) != (_FLAG_REVEALED_A | _FLAG_REVEALED_B)) {
-            // A reveal is claimed missing: reject if that provider published it with `postReveal`.
-            uint256 posted = $.evidence[jobKey];
-            if (posted != 0) {
-                if (posted & ~w.flags & (_FLAG_REVEALED_A | _FLAG_REVEALED_B) != 0) {
-                    return (jobKey, Reason.EvidenceContradicts);
-                }
-                delete $.evidence[jobKey];
-            }
+            // A reveal is claimed missing: reject if that provider published, with `postReveal`, the
+            // reveal of the very commitment this settlement uses for it.
+            mapping(uint256 => bytes32) storage posted = $.posted[jobKey];
+            if (
+                (w.flags & _FLAG_REVEALED_A == 0 && posted[_ROLE_A] == w.commitmentA)
+                    || (w.flags & _FLAG_REVEALED_B == 0 && posted[_ROLE_B] == w.commitmentB)
+            ) return (jobKey, Reason.EvidenceContradicts);
+        }
+        // A trusted answer on record: the job is not unresolved, whatever this settlement presents.
+        if (w.outcome == Outcome.Unresolved && $.posted[jobKey][_ROLE_TRUSTED] != bytes32(0)) {
+            return (jobKey, Reason.TrustedAnswerPosted);
         }
         if (w.charge != 0) {
             mapping(address => Account) storage accounts = $.accounts[a.token];
@@ -897,6 +1009,11 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
 
         _emitSettled(jobKey, a, w);
         return (jobKey, Reason.None);
+    }
+
+    /// @dev True from `revealDeadline + trustedWindow` on; written without the sum so it cannot overflow.
+    function _trustedWindowOver(uint256 revealDeadline, uint256 window) private view returns (bool) {
+        return block.timestamp >= revealDeadline && block.timestamp - revealDeadline >= window;
     }
 
     function _emitSettled(bytes32 jobKey, JobAuthorization calldata a, Work memory w) private {

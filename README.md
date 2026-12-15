@@ -53,7 +53,7 @@ Chain 42431, deployed 2026-12-15, same throwaway owner key. Record: `settlement/
 | Contract | Address |
 |---|---|
 | WorkSettlement (proxy) | `0x109dfe04AADf891C3F3445C5395B5577c0b58aAd` |
-| WorkSettlement (implementation) | `0x25a138081716A4Fda683422aeb05674b65880326` |
+| WorkSettlement (implementation) | `0xC1eEc25315D43D4Fb992CC45FAFFba5Dc4404089` (upgraded 2026-12-15 from `0x25a138081716A4Fda683422aeb05674b65880326`) |
 
 End-to-end run (`settlement/tools/e2e.sh`): channel open, one agreed and one escalated job settled in a
 single transaction `0x1b3b370cf595d9eda810994b34eaca5354977d63b37677638d53631c9b66625c`, withdrawals, channel
