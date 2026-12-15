@@ -368,18 +368,10 @@ def play(backend: LocalBackend, env: Env, scenario: Scenario) -> Job:
     return backend.settle(job_id)
 
 
-def known_outcome_difference(job: Job, env: Env) -> set[tuple[bytes, int, bool]]:
-    """Discrepancy D1: on a Refunded job the contract still emits a failed Outcome for a cheap provider
-    that revealed; the reference backend writes no record for it."""
-    if job.state is not JobState.REFUNDED:
-        return set()
-    return {(provider, 0, False) for provider in (env.a, env.b) if provider in job.reveals}
-
-
 def test_differential_reference_versus_contracts(env: Env) -> None:
     chain = env.chain
     seen: set[JobState] = set()
-    d1_cases = 0
+    refunds_with_a_reveal = 0
     for index, scenario in enumerate(scenarios(32, seed=20261215)):
         chain.set_fee_bps(scenario.fee_bps)
         memory = env.mirror(scenario.fee_bps, scenario.prices)
@@ -401,33 +393,125 @@ def test_differential_reference_versus_contracts(env: Env) -> None:
         assert (on_chain.charges, on_chain.payouts) == (reference.charges, reference.payouts), label
         assert (on_chain.fee, on_chain.refund, on_chain.fee_bps) == (reference.fee, reference.refund, reference.fee_bps)
         assert sum(on_chain.charges.values()) + on_chain.refund == budget
-        extra = known_outcome_difference(reference, env)
-        d1_cases += bool(extra)
-        assert simple_outcomes(chain, on_chain.job_id) == simple_outcomes(memory, reference.job_id) | extra, label
+        assert simple_outcomes(chain, on_chain.job_id) == simple_outcomes(memory, reference.job_id), label
+        refunds_with_a_reveal += reference.state is JobState.REFUNDED and bool(reference.reveals)
         assert chain.balance_of(chain.evaluator_address) == 0
         seen.add(reference.state)
     assert seen == {JobState.PASSED, JobState.RESOLVED, JobState.REFUNDED}
-    assert d1_cases > 0  # the scenario set does exercise the known difference
+    assert refunds_with_a_reveal > 0  # the set covers "revealed, then the trusted provider timed out"
+    stats = {r.address: (r.jobs, r.passes) for r in chain.provider_records(CLASS)}
+    assert all(stats[p][0] >= stats[p][1] for p in stats) and sum(jobs for jobs, _ in stats.values()) > 0
+
+
+# ---- behaviour both sides now share ------------------------------------------------------------
+
+
+def test_refunded_job_leaves_no_record_for_a_provider_that_revealed(env: Env) -> None:
+    """Both sides agree: when the trusted provider times out nobody could judge a revealed answer."""
+    memory = env.mirror()
+    memory.mint(env.caller, START)
+    both_revealed = Scenario(PRICES, FEE_BPS, 0, a="x", b="y", trusted=None)
+    for backend in (env.chain, memory):
+        job = play(backend, env, both_revealed)
+        assert job.state is JobState.REFUNDED and job.refund == sum(all_in(p, FEE_BPS) for p in PRICES)
+        assert simple_outcomes(backend, job.job_id) == {(env.trusted, 0, False)}
+    one_silent = Scenario(PRICES, FEE_BPS, 0, a="x", b="silent", trusted=None)
+    for backend in (env.chain, memory):
+        job = play(backend, env, one_silent)
+        assert simple_outcomes(backend, job.job_id) == {(env.b, 0, False), (env.trusted, 0, False)}
+        stats = {r.address: (r.jobs, r.passes) for r in backend.provider_records(CLASS)}
+        assert stats == {env.a: (0, 0), env.b: (1, 0), env.trusted: (2, 0)}
+
+
+def test_zero_answer_hash_is_rejected(env: Env) -> None:
+    """Both sides agree: a zero answerHash is refused in reveal and in the trusted submission."""
+    zero = bytes(32)
+    memory = env.mirror()
+    memory.mint(env.caller, START)
+    for backend in (env.chain, memory):
+        job_id = env.open(backend)
+        backend.commit(job_id, env.a, commitment(backend.chain_id, backend.evaluator_address, job_id, env.a, zero, SALT_A))
+        backend.commit(job_id, env.b, env.seal(backend, job_id, env.b, "x", SALT_B))
+        with pytest.raises(m.InvalidParams):
+            backend.reveal(job_id, env.a, zero, SALT_A)
+        backend.reveal(job_id, env.b, answer_hash("x"), SALT_B)
+        backend.wait_until(backend.get_job(job_id).reveal_deadline)
+        backend.escalate(job_id)
+        with pytest.raises(m.InvalidParams):
+            backend.submit_trusted(job_id, env.trusted, zero)
+        backend.submit_trusted(job_id, env.trusted, answer_hash("x"))
+        assert set(backend.settle(job_id).payouts) == {env.b, env.trusted}
+
+
+# ---- deployment layout and the deployments file ---------------------------------------------------
+
+
+def test_evaluator_and_escrow_sit_behind_proxies(env: Env, node: Any) -> None:
+    slot = int("360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc", 16)  # ERC-1967 implementation
+    chain = env.chain
+    for proxy in (chain.evaluator.address, chain.escrow.address):
+        implementation = node.eth.get_storage_at(proxy, slot)[-20:]
+        assert int.from_bytes(implementation) != 0 and node.eth.get_code(web3.Web3.to_checksum_address(implementation))
+    assert chain.evaluator.functions.owner().call() == web3.Web3.to_checksum_address(env.admin)
+    assert chain.escrow.functions.whitelistedHooks(chain.evaluator.address).call()  # the proxy is the hook
+    with pytest.raises(web3.exceptions.ContractLogicError):  # initialize runs once
+        chain.evaluator.functions.initialize(
+            chain.escrow.address, chain.token.address, chain_module.ZERO_ADDRESS, chain.evaluator.address,
+            chain.evaluator.address, 0, 1, 1,
+        ).call({"from": web3.Web3.to_checksum_address(env.outsider)})  # fmt: skip
+    with pytest.raises(m.NotParticipant):  # only the owner sets the fee
+        chain._send(chain.evaluator.functions.setFeeBps(1), env.outsider, "setFeeBps", None)
+
+
+def test_load_deployment_reads_the_committed_files() -> None:
+    directory = chain_module.DEFAULT_DEPLOYMENTS
+    files = sorted(directory.glob("*.json")) if directory.exists() else []
+    if not files:
+        pytest.skip("no deployment files in ../contracts/deployments")
+    for path in files:
+        deployment = chain_module.load_deployment(int(path.stem))
+        assert deployment.chain_id == int(path.stem) and 0 <= deployment.fee_bps <= 2_000
+        for address in (deployment.evaluator, deployment.escrow, deployment.token, deployment.seat, deployment.owner):
+            assert len(address) == 20 and address != bytes(20)
+        assert deployment.evaluator != deployment.evaluator_implementation
+    with pytest.raises(FileNotFoundError):
+        chain_module.load_deployment(999_999_999)
+
+
+def test_attach_to_an_existing_local_deployment(env: Env, node: Any, tmp_path: Any) -> None:
+    import json
+
+    chain = env.chain
+    record = {
+        "broadcast": True, "chainId": 31337, "deployer": chain.evaluator.functions.owner().call(),
+        "escrow": chain.escrow.address, "escrowImplementation": chain.escrow.address,
+        "evaluator": chain.evaluator.address, "evaluatorImplementation": chain.token.address,
+        "feeBps": FEE_BPS, "owner": chain.evaluator.functions.owner().call(),
+        "seat": chain.evaluator.functions.seat().call(), "settleWindow": 3600, "token": chain.token.address,
+        "treasury": chain.evaluator.functions.treasury().call(), "trustedWindow": 3600,
+    }  # fmt: skip
+    (tmp_path / "31337.json").write_text(json.dumps(record), encoding="utf-8")
+    height = node.eth.block_number
+    attached = ChainBackend.attach(node, keeper=env.admin, deployments=tmp_path)
+    assert node.eth.block_number == height  # attaching sends nothing
+    assert attached.evaluator_address == chain.evaluator_address and attached.fee_bps == FEE_BPS
+    assert {r.address for r in attached.provider_records(CLASS)} == {env.a, env.b, env.trusted}
+    job_id = env.open(attached)  # and it is a working backend
+    assert chain.get_job(job_id).state is JobState.OPEN
+
+    record["token"] = chain.escrow.address  # a file that disagrees with the chain is refused
+    (tmp_path / "31337.json").write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(chain_module.ChainError):
+        ChainBackend.attach(node, keeper=env.admin, deployments=tmp_path)
+    record["evaluator"] = "0x" + "12" * 20  # an address with no code (as in a simulated deployment file)
+    (tmp_path / "31337.json").write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(chain_module.ChainError):
+        ChainBackend.attach(node, keeper=env.admin, deployments=tmp_path)
 
 
 # ---- discrepancies between the contracts and the reference backend, pinned ------------------
 # Each test states what each side does. If one of them starts failing, a side changed: update the
 # README discrepancy list along with the test.
-
-
-def test_discrepancy_refunded_job_outcome_for_a_provider_that_revealed(env: Env) -> None:
-    scenario = Scenario(PRICES, FEE_BPS, 0, a="x", b="y", trusted=None)  # mismatch, trusted times out
-    memory = env.mirror()
-    memory.mint(env.caller, START)
-    on_chain, reference = play(env.chain, env, scenario), play(memory, env, scenario)
-    assert on_chain.state is reference.state is JobState.REFUNDED
-    assert simple_outcomes(memory, reference.job_id) == {(env.trusted, 0, False)}
-    assert simple_outcomes(env.chain, on_chain.job_id) == {
-        (env.a, 0, False), (env.b, 0, False), (env.trusted, 0, False),
-    }  # fmt: skip
-    chain_stats = {r.address: (r.jobs, r.passes) for r in env.chain.provider_records(CLASS)}
-    memory_stats = {r.address: (r.jobs, r.passes) for r in memory.provider_records(CLASS)}
-    assert chain_stats[env.a] == (1, 0) and memory_stats[env.a] == (0, 0)  # reputation diverges here
 
 
 def test_discrepancy_caller_may_not_be_a_provider_on_chain(env: Env) -> None:
@@ -456,26 +540,6 @@ def test_discrepancy_failed_open_leaves_an_unfunded_escrow_job(env: Env) -> None
     with pytest.raises(m.PriceTooHigh):
         env.open(memory, caps=(1, 1, 1))
     assert env.open(memory) == first + 1  # the reference open is atomic
-
-
-def test_discrepancy_zero_answer_hash_is_accepted_on_chain(env: Env) -> None:
-    zero = bytes(32)
-    memory = env.mirror()
-    memory.mint(env.caller, START)
-    for backend in (env.chain, memory):
-        job_id = env.open(backend)
-        for provider, salt in ((env.a, SALT_A), (env.b, SALT_B)):
-            sealed = commitment(backend.chain_id, backend.evaluator_address, job_id, provider, zero, salt)
-            backend.commit(job_id, provider, sealed)
-        if backend is memory:
-            with pytest.raises(m.InvalidParams):
-                backend.reveal(job_id, env.a, zero, SALT_A)
-        else:
-            backend.reveal(job_id, env.a, zero, SALT_A)
-            backend.reveal(job_id, env.b, zero, SALT_B)
-            job = backend.settle(job_id)  # pays both: the contract tracks reveals with a flag, not the hash
-            assert job.state is JobState.PASSED and set(job.payouts) == {env.a, env.b}
-            assert job.final_hash is None  # a zero final hash reads as "no final answer" off chain
 
 
 def test_discrepancy_unknown_job_errors(env: Env) -> None:

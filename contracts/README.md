@@ -3,13 +3,28 @@
 On-chain part of the prototype: the direct-lane job lifecycle of `../SPEC.md` v0.1 sections 1 and 2, built on
 the official ERC-8183 reference escrow. Unaudited prototype. Nothing here is deployed anywhere.
 
+`AgreementEvaluator` is a UUPS implementation that runs behind an `ERC1967Proxy`, the same pattern as the
+vendored escrow. What was verified, how, and what was not is in [VERIFICATION.md](VERIFICATION.md).
+
 ## Layout
 
 | Path | What |
 |---|---|
-| `src/AgreementEvaluator.sol` | All custom logic: `AgreementEvaluator` plus the 35-line `ProviderSeat` forwarder it deploys |
+| `src/AgreementEvaluator.sol` | All custom logic: `AgreementEvaluator` (UUPS implementation, ERC-7201 storage) plus the 35-line `ProviderSeat` forwarder its proxy deploys in `initialize` |
 | `src/IReputationSink.sol` | Minimal reputation adapter interface (not the ERC-8004 ABI) |
-| `test/AgreementEvaluator.t.sol` | Forge tests, 65 cases including one fuzz test |
+| `test/AgreementEvaluator.t.sol` | Forge unit tests, 65 cases including one fuzz test |
+| `test/Regression.t.sol` | Regression tests for the two defects fixed during verification |
+| `test/Upgrade.t.sol` | Proxy, initializer, ownership, upgrade and storage-layout tests |
+| `test/Adversarial.t.sol` | Malicious token / sink mocks, front-running, collusion, escrow admin powers, rounding, boundaries, gas |
+| `test/DeployScript.t.sol`, `test/UpgradeScript.t.sol` | Deployment and upgrade script logic end to end, in the test EVM |
+| `test/Gas.t.sol`, `test/FeeFuzz.t.sol` | Gas and storage writes of the lifecycle calls; fuzz tests of the fee formula |
+| `test/harness/MarketHarness.sol` | Differential stateful handler shared by the Foundry invariant suite and Echidna |
+| `test/invariant/`, `test/echidna/`, `test/symbolic/` | Foundry invariants, Echidna properties, Halmos proofs |
+| `script/Deploy.s.sol` | Local / testnet deployment script (mock token, escrow, evaluator, configuration); refuses chains outside its allowlist |
+| `script/Upgrade.s.sol` | Deploys a new implementation and upgrades the evaluator proxy named in `deployments/<chainId>.json`; same allowlist; run `make storage-check` first |
+| `tools/` | Storage-layout check, invariant statistics, anvil dry runs, mutation test (works on a temporary copy, never on this tree) |
+| `storage-layout.snapshot.json` | Pinned ERC-7201 storage layout, checked by `make storage-check` |
+| `VERIFICATION.md` | Verification report: methods, campaigns, findings, limits |
 | `test/fixtures/commitment-vectors.json` | Two v0.1 commitment vectors computed with `cast`, outside Solidity |
 | `vendor/erc8183/` | ERC-8183 reference escrow, unmodified, see `vendor/erc8183/UPSTREAM.md` |
 | `lib/` | OpenZeppelin v5.6.1 (contracts and contracts-upgradeable) and forge-std, copied in, no submodules |
@@ -130,11 +145,21 @@ All deadlines are strict: an action is allowed only while `now < deadline`. The 
 
 ## Public interface of AgreementEvaluator
 
-Constructor:
-`(ERC8183 escrow, IERC20 token, IReputationSink reputationSink, address owner, address treasury, uint16 feeBps, uint256 trustedWindow, uint256 settleWindow)`.
-`escrow`, `token`, `reputationSink`, `owner`, `trustedWindow` and `settleWindow` are immutable.
-`reputationSink` may be `address(0)`. The constructor deploys the `ProviderSeat`. SPEC default for
-`trustedWindow` is 3600.
+Deployment: deploy the implementation (its constructor only calls `_disableInitializers()`), then an
+`ERC1967Proxy(implementation, abi.encodeCall(initialize, (...)))`. Everything else talks to the proxy address.
+
+`initialize(ERC8183 escrow, IERC20 token, IReputationSink reputationSink, address owner, address treasury, uint16 feeBps, uint256 trustedWindow, uint256 settleWindow)`,
+callable once. `escrow`, `token`, `reputationSink`, `seat`, `trustedWindow` and `settleWindow` are set there
+and have no setter (they are storage now, not immutables, so only an upgrade can change them).
+`reputationSink` may be `address(0)`. `initialize` deploys the `ProviderSeat`; because it runs as a
+delegatecall of the proxy, the seat's controller is the proxy. SPEC default for `trustedWindow` is 3600.
+
+Upgrades and ownership: UUPS (`upgradeToAndCall`, owner only) and `Ownable2StepUpgradeable`
+(`transferOwnership` then `acceptOwnership` by the new owner). All state is in one ERC-7201 namespace,
+`verifiedwork.storage.AgreementEvaluator`; the layout rules are in the contract documentation and the layout
+is pinned by `storage-layout.snapshot.json` (`make storage-check`) and `test_Upgrade_StorageLayoutIsPinned`.
+`setTreasury` and `setFeeBps` revert with `Unauthorized()` for a non-owner; the inherited ownership and
+upgrade functions revert with OpenZeppelin's `OwnableUnauthorizedAccount(address)`.
 
 ```solidity
 struct OpenParams {
@@ -151,6 +176,10 @@ struct OpenParams {
     uint48 revealDeadline;
 }
 
+function initialize(...) external;                                        // once, through the proxy constructor
+function upgradeToAndCall(address newImplementation, bytes data) external payable; // owner only (UUPS)
+function transferOwnership(address newOwner) external;                    // owner only; pending until accepted
+function acceptOwnership() external;                                      // pending owner only
 function setTreasury(address treasury) external;                          // owner only
 function setFeeBps(uint16 feeBps) external;                               // owner only, <= 2000, later jobs only
 function setPrice(bytes32 taskClass, uint256 price) external;             // provider's standing price
@@ -201,8 +230,13 @@ event Finalized(uint256 indexed jobId, State state, bytes32 finalHash);
 event Outcome(uint256 indexed jobId, address indexed provider, bytes32 indexed taskClass, bool paid, bool matchedFinal);
 ```
 
-`Outcome` is emitted in `finalize`: always for A and B, and for the trusted provider only when the job
-escalated. If a reputation sink is set, `recordOutcome` is called with the same five values.
+`Outcome` is emitted in `finalize`: for A and B, and for the trusted provider only when the job escalated.
+One exception: when the trusted provider timed out (job Refunded with no final answer), a cheap provider
+that did reveal gets no `Outcome` at all, because nobody could judge its answer; a cheap provider that did
+not reveal and the trusted provider still get a failed one. If a reputation sink is set, `recordOutcome` is
+called with the same five values, exactly when the event is emitted.
+
+A zero `answerHash` is rejected in `reveal` and `submitTrusted` (`EmptyAnswerHash`).
 
 The hook blocks `settleClaim` on our jobs (a client-side payment path that would bypass the reveal logic),
 blocks claim approval or rejection by anyone but `AgreementEvaluator`, refuses funding after the commit
@@ -233,7 +267,8 @@ at 0.
 - The three providers must be distinct and none may be the caller.
 - `feeBps` is snapshotted per job; the treasury address is not, so a treasury change by the owner applies
   to jobs already open.
-- The owner is fixed at deployment (no ownership transfer).
+- Ownership is two-step transferable (`Ownable2StepUpgradeable`). `renounceOwnership` is inherited and not
+  disabled: renouncing freezes the fee, the treasury and the implementation for good.
 
 ## Known gaps and risks
 
@@ -258,7 +293,7 @@ Unaudited. An auditor should look at these first, in this order:
 5. Reputation sink. `recordOutcome` is called without try/catch at the end of `finalize`. A reverting sink
    blocks settlement, and jobs then fall back to the expiry refund. This was chosen over try/catch because a
    caught failure can be forced by whoever calls `finalize` with a tight gas limit, which would let a
-   provider skip a bad record. The sink is immutable and must be trusted. No ERC-8004 adapter exists yet;
+   provider skip a bad record. The sink has no setter (only an upgrade can replace it) and must be trusted. No ERC-8004 adapter exists yet;
    writing one against the real registry ABI is future work.
 6. Trusted provider. It sees both revealed hashes before answering and its answer is final. It can pay or
    starve either cheap provider at will. There is no dispute path in this lane.
@@ -266,10 +301,32 @@ Unaudited. An auditor should look at these first, in this order:
    paid; the SPEC relies on unpredictable pairing for this, which is outside this contract. A provider
    whose address is blacklisted by the token makes `finalize` revert, so the whole job falls back to the
    expiry refund. The same holds for a blacklisted treasury.
-8. Owner powers. The owner can redirect fees of jobs already open by changing the treasury, and can change
-   `feeBps` for later jobs up to 2000. It cannot touch budgets, prices or outcomes.
+8. Owner powers and the upgrade key. Without an upgrade the owner can redirect fees of jobs already open by
+   changing the treasury, and can change `feeBps` for later jobs up to 2000; it cannot touch budgets, prices
+   or outcomes. With an upgrade it can do anything the evaluator can do, and the evaluator decides who the
+   escrow pays. Precisely, a malicious or compromised owner key can, in one upgrade plus one call per job:
+   - release the whole remaining budget of every job of this evaluator that is funded and not yet expired
+     on the escrow, to any address (`test_Upgrade_MaliciousUpgradeTakesBudgetsInFlight`): the new
+     implementation files a claim through the seat and approves it as evaluator;
+   - instead, close any such job with a full refund to the caller, so providers that earned their price get
+     nothing, or simply refuse to settle until expiry with the same result;
+   - rewrite any stored job, price, fee snapshot or outcome, emit arbitrary `Outcome` events and call the
+     reputation sink with arbitrary records;
+   - change the settings that have no setter (escrow, token, seat, sink, windows) and brick the contract.
+   It cannot take tokens that are not escrowed for a job of this evaluator: the evaluator and the seat
+   hold no tokens between calls, callers approve the escrow and not the evaluator, and a job whose escrow
+   entry has expired or was settled has nothing left to release
+   (`test_Upgrade_MaliciousUpgradeCannotTakeAfterExpiryOrSettlement`). So the exposure at any moment is the
+   sum of the budgets of the funded, unexpired jobs. There is no timelock, no multisig and no guardian in
+   this repository: the owner is a single address chosen at `initialize`. For anything beyond a testnet
+   the owner must be a timelock controlled by a multisig or a KMS-held key, so that callers and providers
+   can see an upgrade coming and let their jobs finish first. That is NOT implemented here.
 9. `ProviderSeat` is the provider of every job. Its only authority check is `msg.sender == controller`.
-10. No batched lane (SPEC section 3), no deployment script, no gas optimisation, no invariant test suite.
+10. No batched lane (SPEC section 3), no gas optimisation. `script/Deploy.s.sol` is a local / testnet
+    script with a mock token; there is no production deployment procedure.
+11. Findings of the verification pass that are still open (caller-chosen trusted provider, reputation
+    griefing with short deadlines, the settle window, the job description gas cost and others) are listed
+    with reproductions in VERIFICATION.md.
 
 ## Running the tests
 
@@ -278,9 +335,16 @@ download, and nothing is deployed or broadcast.
 
 ```shell
 cd contracts
-forge build
-forge test
-forge fmt --check
+make ci            # forge fmt --check, forge build, forge test, storage layout check
+make gas           # gas of openJob / commit / reveal / finalize
+make fuzz-deep     # heavy invariant campaign with call statistics (about 15 minutes)
+make echidna       # Echidna campaign, 500k calls (needs echidna and crytic-compile)
+make halmos        # symbolic proofs (needs uvx)
+make slither       # static analysis (needs uvx)
+make smt           # solc SMTChecker on AgreementEvaluator
+make deploy-dry-run  # simulate script/Deploy.s.sol against an anvil it starts and stops; no broadcast
+make upgrade-dry-run # simulate script/Upgrade.s.sol the same way
+make mutation      # mutation test of the default suite, in a temporary copy (about 20 minutes)
 ```
 
 The suite reads `../client/vectors.json` (read-only `fs_permissions` entry in `foundry.toml`) and checks
@@ -299,3 +363,7 @@ snapshot; full refund when nobody delivers; missed settle window; the hook gates
 commitment vectors; and a fuzz test over prices, slack, fee (0..2000) and six outcomes asserting
 caller charges + refund == budget and provider receipts + treasury == caller charges, with nothing left in
 our contracts or the escrow.
+
+## Testnet deployments
+
+See the table in the repository README; addresses are in `deployments/<chainId>.json` (42431 Tempo testnet, 5042002 Arc testnet).

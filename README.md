@@ -38,7 +38,7 @@ same deployer used the same nonces. Machine-readable copies are in `contracts/de
 | Contract | Address |
 |---|---|
 | AgreementEvaluator (proxy) | `0xb9496f75ba332C18Be46885FB73f9B2E0fcbBaB0` |
-| AgreementEvaluator (implementation) | `0xaeE51F5F6818D54cE0AE02268CD9B4e37180571C` |
+| AgreementEvaluator (implementation) | `0xaeE51F5F6818D54cE0AE02268CD9B4e37180571C` on Tempo testnet, `0x1eD0616C3F0184222bfff103E973A40410e59CA6` on Arc testnet |
 | ERC-8183 escrow (proxy) | `0xA79a52db8ff10FbE3ab496F309694995ac8cd08a` |
 | ERC-8183 escrow (implementation) | `0x85Ab7532c5806d891829f154FB227d8C0956a54D` |
 | ProviderSeat | `0x130603B14e1A88386205d2788a588ce33C24A12d` |
@@ -48,7 +48,7 @@ same deployer used the same nonces. Machine-readable copies are in `contracts/de
 | Chain | Chain id | Deployed | Status |
 |---|---|---|---|
 | Tempo testnet (Moderato) | 42431 | 2026-12-15 | Current. Implementation bytecode checked against a clean build. One agreed job and one escalated job settled with the expected balances; about 8.2 million gas per job. |
-| Arc testnet | 5042002 | 2026-12-15 | Superseded. The implementation was built from a working tree that was being edited and does not match the current source; it will be upgraded or retired. Two jobs settled with the expected balances; about 1.37 million gas per job. |
+| Arc testnet | 5042002 | 2026-12-15 | Upgraded the same day to implementation `0x1eD0616C3F0184222bfff103E973A40410e59CA6`, bytecode checked against a clean build (the first implementation was built from a working tree that was being edited). Two jobs settled with the expected balances before the upgrade; about 1.37 million gas per job. |
 
 Fee 200 basis points, split between caller and provider; trusted window and settle window 3600 seconds.
 

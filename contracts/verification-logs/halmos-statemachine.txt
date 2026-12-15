@@ -1,0 +1,14 @@
+Running 12 tests for test/symbolic/StateMachine.symbolic.t.sol:StateMachineSymbolic
+[PASS] check_step_from_Committed(uint8,address,bytes32,bytes32,uint256) (paths: 27, time: 18.51s, bounds: [])
+[PASS] check_step_from_CommittedOneReveal(uint8,address,bytes32,bytes32,uint256) (paths: 26, time: 18.15s, bounds: [])
+[PASS] check_step_from_Escalated(uint8,address,bytes32,bytes32,uint256) (paths: 17, time: 12.85s, bounds: [])
+[PASS] check_step_from_EscalatedAnswered(uint8,address,bytes32,bytes32,uint256) (paths: 15, time: 13.90s, bounds: [])
+[PASS] check_step_from_Open(uint8,address,bytes32,bytes32,uint256) (paths: 31, time: 18.65s, bounds: [])
+[PASS] check_step_from_OpenOneCommit(uint8,address,bytes32,bytes32,uint256) (paths: 33, time: 20.50s, bounds: [])
+[PASS] check_step_from_OpenSoleReveal(uint8,address,bytes32,bytes32,uint256) (paths: 25, time: 17.33s, bounds: [])
+[PASS] check_step_from_Passed(uint8,address,bytes32,bytes32,uint256) (paths: 12, time: 11.81s, bounds: [])
+[PASS] check_step_from_Refunded(uint8,address,bytes32,bytes32,uint256) (paths: 12, time: 9.15s, bounds: [])
+[PASS] check_step_from_Registered(uint8,address,bytes32,bytes32,uint256) (paths: 16, time: 9.43s, bounds: [])
+[PASS] check_step_from_Resolved(uint8,address,bytes32,bytes32,uint256) (paths: 12, time: 14.31s, bounds: [])
+[PASS] check_step_from_Revealed(uint8,address,bytes32,bytes32,uint256) (paths: 14, time: 13.04s, bounds: [])
+Symbolic test result: 12 passed; 0 failed; time: 177.76s

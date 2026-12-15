@@ -10,6 +10,7 @@ import {MockUSDC} from "erc8183/mocks/MockUSDC.sol";
 
 import {AgreementEvaluator, ProviderSeat} from "../src/AgreementEvaluator.sol";
 import {IReputationSink} from "../src/IReputationSink.sol";
+import {EvaluatorDeployer} from "./utils/EvaluatorDeployer.sol";
 
 contract RecordingSink is IReputationSink {
     struct Record {
@@ -80,7 +81,7 @@ abstract contract Fixture is Test {
         escrow =
             ERC8183(address(new ERC1967Proxy(address(impl), abi.encodeCall(ERC8183.initialize, (treasury, admin)))));
         sink = new RecordingSink();
-        ae = new AgreementEvaluator(
+        ae = EvaluatorDeployer.deploy(
             escrow, IERC20(address(usdc)), sink, admin, treasury, uint16(FEE_BPS), TRUSTED_WINDOW, SETTLE_WINDOW
         );
 
@@ -836,8 +837,13 @@ contract FeeTest is Fixture {
         vm.prank(admin);
         vm.expectRevert(AgreementEvaluator.FeeTooHigh.selector);
         ae.setFeeBps(2001);
+        // the same cap applies at initialisation (the revert bubbles up through the proxy constructor)
+        AgreementEvaluator impl = new AgreementEvaluator();
+        bytes memory init = abi.encodeCall(
+            AgreementEvaluator.initialize, (escrow, IERC20(address(usdc)), sink, admin, treasury, 2001, 1, 1)
+        );
         vm.expectRevert(AgreementEvaluator.FeeTooHigh.selector);
-        new AgreementEvaluator(escrow, IERC20(address(usdc)), sink, admin, treasury, 2001, 1, 1);
+        new ERC1967Proxy(address(impl), init);
     }
 
     function test_Fee_IsKeptByTreasuryNotBurned() public {
@@ -1054,7 +1060,7 @@ contract HookAndWiringTest is Fixture {
     }
 
     function test_NoSink_Works() public {
-        AgreementEvaluator bare = new AgreementEvaluator(
+        AgreementEvaluator bare = EvaluatorDeployer.deploy(
             escrow,
             IERC20(address(usdc)),
             IReputationSink(address(0)),

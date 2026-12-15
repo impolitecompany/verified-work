@@ -5,7 +5,7 @@
   "escrow": "0xA79a52db8ff10FbE3ab496F309694995ac8cd08a",
   "escrowImplementation": "0x85Ab7532c5806d891829f154FB227d8C0956a54D",
   "evaluator": "0xb9496f75ba332C18Be46885FB73f9B2E0fcbBaB0",
-  "evaluatorImplementation": "0xaeE51F5F6818D54cE0AE02268CD9B4e37180571C",
+  "evaluatorImplementation": "0x1eD0616C3F0184222bfff103E973A40410e59CA6",
   "feeBps": 200,
   "owner": "0xD7598fc47caD3D494Ca8c490dC48bD1925A91BDB",
   "seat": "0x130603B14e1A88386205d2788a588ce33C24A12d",

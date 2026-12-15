@@ -275,10 +275,21 @@ Prices (cheap 10000, trusted 100000), budget (150000) and fee (250 bps) are repl
 `ChainBackend(w3, evaluator_address, *, keeper)` implements `Backend` on `AgreementEvaluator` and the
 vendored ERC-8183 escrow, with ABIs and bytecode loaded from `../contracts/out`. `run_job` runs
 against it unchanged. `deploy_local(w3, *, admin, treasury, fee_bps, trusted_window=3600,
-settle_window=3600, prices=None, balances=None)` deploys MockUSDC, the escrow implementation behind
-an `ERC1967Proxy` initialised with `initialize(treasury, admin)`, and `AgreementEvaluator`; whitelists
-the evaluator as hook, allowlists the token, leaves the escrow fees at zero (all as in the forge
-test `setUp`), then sets prices and mints balances, and returns a `ChainBackend`.
+settle_window=3600, prices=None, balances=None)` deploys MockUSDC and the two UUPS contracts, each
+behind its own `ERC1967Proxy`: the escrow implementation initialised with `initialize(treasury,
+admin)`, and the `AgreementEvaluator` implementation (no constructor arguments) initialised with
+`initialize(escrow, token, reputationSink, owner, treasury, feeBps, trustedWindow, settleWindow)`.
+The evaluator is the proxy address with the implementation ABI everywhere (hook whitelist,
+commitments, `ChainBackend`). It then allowlists the token, leaves the escrow fees at zero (all as
+in the forge test `setUp`), sets prices, mints balances, and returns a `ChainBackend`.
+
+Existing deployments: `load_deployment(chain_id)` reads `../contracts/deployments/<chainId>.json`
+into a `Deployment` (proxy and implementation addresses, token, seat, owner, treasury, fee and
+windows). It is a pure file read for any chain id and contacts no node. A file with
+`"broadcast": false` comes from a simulated run, so its addresses hold no code.
+`ChainBackend.attach(w3, *, keeper)` loads the file for the node's chain id, checks that the
+evaluator address holds code and that the escrow, token and seat it reports match the file, and
+returns a backend without sending anything. Like the constructor it only accepts chain id 31337.
 
 Safety properties of the prototype:
 
@@ -314,14 +325,13 @@ The differential test drives 32 seeded scenarios (prices, fee 0..2000 bps, budge
 provider answering x, y, committing without revealing or not at all, trusted answering x, y, z or
 timing out) through both backends with the same code. Token balance changes of caller, both cheap
 providers, trusted provider and treasury are identical in all 32, as are the end state, final hash,
-charges, receipts, fee and refund. The differences below are each pinned by a `test_discrepancy_*`
-test in `tests/test_chain.py`.
+charges, receipts, fee, refund and the per-provider outcome records, with no exceptions. The
+remaining differences below are each pinned by a `test_discrepancy_*` test in `tests/test_chain.py`
+(9 and 10 are documented only).
 
-1. **Outcome on a Refunded job for a cheap provider that revealed.** The contract emits
-   `Outcome(paid=false, matchedFinal=false)` for it, so it counts as a failed job. The reference
-   writes no record. SPEC.md says only "outcome record per provider per job", which is what the
-   contract does; the reference follows the later instruction that nobody could judge that answer.
-   No money differs; reputation does.
+1. Resolved. On a Refunded job a cheap provider that revealed gets no outcome record on either side
+   (it could not be judged); one that did not reveal, and the trusted provider that timed out, get
+   a failed record on both. Pinned by `test_refunded_job_leaves_no_record_for_a_provider_that_revealed`.
 2. **ERC-8183 expiry.** `finalize` after `revealDeadline + trustedWindow + settleWindow` pays nobody
    and refunds the caller, even when both reveals matched or the trusted provider answered; the
    outcome is then `paid=false, matchedFinal=true`. The reference has no expiry and still pays, as
@@ -336,9 +346,9 @@ test in `tests/test_chain.py`.
    store Escalated at once (the reference stays Revealed until `escalate`), and a missing reveal
    escalates by time inside `submitTrusted` and `finalize`. The reference rejects `submit_trusted`
    and `settle` until `escalate` was called. Same money and end states.
-6. **A zero `answerHash` is accepted by the contract** in `reveal` and `submitTrusted`; the
-   reference rejects it. Two providers revealing zero are paid as a normal agreement, and the
-   final hash then reads as "none" off chain.
+6. Resolved. A zero `answerHash` is rejected on both sides in `reveal` and in the trusted submission
+   (`EmptyAnswerHash` on chain, `InvalidParams` in the client). Pinned by
+   `test_zero_answer_hash_is_rejected`.
 7. **Unknown job.** The contract answers `WrongState` (or `Unauthorized` in `submitTrusted`) because
    it cannot tell an unknown job from one in the wrong state; the reference raises `UnknownJob`.
 8. **Price 0** withdraws an offer on chain (`setPrice(class, 0)`); the reference rejects a
@@ -351,26 +361,27 @@ test in `tests/test_chain.py`.
 ### Gas per job
 
 `python -m vw_client.chain_replay --limit 30` (best-pair mode, pool 5, seed 0, fee 250 bps, Anvil
-defaults, contracts built with the optimizer at 200 runs). 30 jobs: 25 agreed, 5 resolved by the
-trusted provider.
+defaults, contracts built with the optimizer at 200 runs, both contracts behind ERC1967 proxies).
+30 jobs: 25 agreed, 5 resolved by the trusted provider.
 
 | Step | Sender | Agreed job, mean gas | Escalated job, mean gas |
 |---|---|---|---|
-| createJob | caller | 150,874 | 150,190 |
-| openJob | caller | 413,252 | 413,255 |
+| createJob | caller | 156,571 | 155,887 |
+| openJob | caller | 430,546 | 430,549 |
 | approve | caller | 46,330 | 46,330 |
-| fund | caller | 97,220 | 97,220 |
-| open sequence, total | caller | 707,676 | 706,995 |
-| commits (both) | cheap providers | 111,005 | 88,201 |
-| reveals (both) | cheap providers | 143,903 | 118,205 |
-| trusted submit | trusted provider | 0 | 54,735 |
-| finalize | anyone | 301,880 | 310,942 |
-| total | | 1,264,464 | 1,279,078 |
+| fund | caller | 104,832 | 104,832 |
+| open sequence, total | caller | 738,279 | 737,598 |
+| commits (both) | cheap providers | 120,850 | 96,073 |
+| reveals (both) | cheap providers | 153,821 | 126,140 |
+| trusted submit | trusted provider | 0 | 61,806 |
+| finalize | anyone | 320,585 | 329,765 |
+| total | | 1,333,535 | 1,351,382 |
 
-Mean over all 30 jobs: 1,266,900 gas (min 1,199,501, max 1,339,779). One commit is about 55,500 gas
-(52,914 for a lone committer) and one reveal about 72,000. The caller carries 56% of the gas, and
-`openJob` alone is a third of the job. Cost in dollars is `gas * gas price * ETH price`; this
-measures execution gas only, not an L2's data fee.
+Mean over all 30 jobs: 1,336,509 gas (min 1,265,700, max 1,416,739), 5.5% more than the 1,266,900
+measured before the evaluator moved behind a proxy. One commit is about 60,400 gas (57,837 for a
+lone committer) and one reveal about 76,900. The caller carries 55% of the gas, and `openJob` alone
+is about a third of the job. Cost in dollars is `gas * gas price * ETH price`; this measures
+execution gas only, not an L2's data fee.
 
 ## Not done
 

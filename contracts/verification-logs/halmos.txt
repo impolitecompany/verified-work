@@ -1,0 +1,56 @@
+Running 18 tests for test/symbolic/AccessControl.symbolic.t.sol:AccessControlSymbolic
+[PASS] check_acceptOwnership_onlyPendingOwner(address) (paths: 2, time: 0.43s, bounds: [])
+[PASS] check_afterAction_onlyEscrow(address,uint256,bytes4,bytes) (paths: 5, time: 1.27s, bounds: [data=[0, 65, 1024]])
+[PASS] check_beforeAction_onlyEscrow(address,uint256,bytes4,bytes) (paths: 5, time: 0.82s, bounds: [data=[0, 65, 1024]])
+[PASS] check_commit_onlyCheapProviders(address,uint256,bytes32) (paths: 4, time: 1.97s, bounds: [])
+[PASS] check_escrowClaimPaths_blocked(address,uint8,uint256,bytes32) (paths: 11, time: 2.60s, bounds: [])
+[PASS] check_initialize_neverAgain(address,address,address,address,address,address,uint16,uint256,uint256) (paths: 8, time: 1.18s, bounds: [])
+[ERROR] check_openJob_onlyEscrowClient(address,uint256,uint256) (paths: 5, time: 22.84s, bounds: [])
+[PASS] check_openJob_onlyOnce(address,uint256) (paths: 2, time: 0.23s, bounds: [])
+[PASS] check_renounceOwnership_onlyOwner(address) (paths: 2, time: 0.32s, bounds: [])
+[PASS] check_reveal_onlyCheapProviders(address,uint256,bytes32,bytes32,uint256) (paths: 4, time: 2.92s, bounds: [])
+[PASS] check_seatClaim_onlyController(address,uint256,uint256,bytes32) (paths: 2, time: 0.32s, bounds: [])
+[PASS] check_seatOpen_onlyController(address,uint256,address,uint256) (paths: 3, time: 0.51s, bounds: [])
+[PASS] check_setFeeBps_onlyOwner(address,uint16) (paths: 3, time: 0.52s, bounds: [])
+[PASS] check_setPrice_onlyOwnEntry(address,bytes32,uint256,address,bytes32) (paths: 4, time: 2.00s, bounds: [])
+[PASS] check_setTreasury_onlyOwner(address,address) (paths: 3, time: 0.52s, bounds: [])
+[PASS] check_submitTrusted_onlyTrustedProvider(address,uint256,bytes32,uint256) (paths: 3, time: 0.76s, bounds: [])
+[PASS] check_transferOwnership_onlyOwner(address,address) (paths: 3, time: 0.40s, bounds: [])
+[PASS] check_upgrade_onlyOwner(address,address) (paths: 3, time: 0.39s, bounds: [])
+Symbolic test result: 17 passed; 1 failed; time: 40.64s
+Running 10 tests for test/symbolic/FeeAndCommitment.symbolic.t.sol:FeeAndCommitmentSymbolic
+[PASS] check_budgetCoversEveryPayoutSubset(uint256[3],uint256,uint256,bool[3]) (paths: 22, time: 27.38s, bounds: [])
+[PASS] check_commitmentOf_bindsChainAndContract(uint256,address,bytes32,bytes32) (paths: 2, time: 0.01s, bounds: [])
+[PASS] check_commitment_bindsEveryField(uint256[2],address[2],uint256[2],address[2],bytes32[2],bytes32[2]) (paths: 11, time: 8.09s, bounds: [])
+[PASS] check_commitment_layoutIs168Bytes(uint256,address,uint256,address,bytes32,bytes32) (paths: 3, time: 0.01s, bounds: [])
+[PASS] check_commitment_preimageIsInjective(uint256,address,uint256,address,bytes32,bytes32) (paths: 3, time: 0.01s, bounds: [])
+[TIMEOUT] check_halfFee_bounds(uint256,uint256) (paths: 5, time: 60.15s, bounds: [])
+[TIMEOUT] check_halfFee_bounds_atTenFees(uint256) (paths: 29, time: 73.77s, bounds: [])
+[TIMEOUT] check_halfFee_isFloor(uint256,uint256) (paths: 6, time: 62.58s, bounds: [])
+[TIMEOUT] check_halfFee_isFloor_atTenFees(uint256) (paths: 46, time: 198.52s, bounds: [])
+[TIMEOUT] check_halfFee_revertsIffMulOverflows(uint256,uint256) (paths: 8, time: 60.61s, bounds: [])
+Symbolic test result: 5 passed; 5 failed; time: 491.14s
+Running 12 tests for test/symbolic/StateMachine.symbolic.t.sol:StateMachineSymbolic
+Counterexample: 
+[FAIL] check_step_from_Committed(uint8,address,bytes32,bytes32,uint256) (paths: 29, time: 75.46s, bounds: [])
+Counterexample: 
+[FAIL] check_step_from_CommittedOneReveal(uint8,address,bytes32,bytes32,uint256) (paths: 28, time: 24.75s, bounds: [])
+Counterexample: 
+[FAIL] check_step_from_Escalated(uint8,address,bytes32,bytes32,uint256) (paths: 19, time: 13.96s, bounds: [])
+Counterexample: 
+[FAIL] check_step_from_EscalatedAnswered(uint8,address,bytes32,bytes32,uint256) (paths: 17, time: 14.80s, bounds: [])
+[PASS] check_step_from_Open(uint8,address,bytes32,bytes32,uint256) (paths: 33, time: 19.57s, bounds: [])
+[PASS] check_step_from_OpenOneCommit(uint8,address,bytes32,bytes32,uint256) (paths: 35, time: 21.36s, bounds: [])
+[PASS] check_step_from_OpenSoleReveal(uint8,address,bytes32,bytes32,uint256) (paths: 27, time: 18.29s, bounds: [])
+Counterexample: 
+[FAIL] check_step_from_Passed(uint8,address,bytes32,bytes32,uint256) (paths: 14, time: 13.94s, bounds: [])
+Counterexample: 
+[FAIL] check_step_from_Refunded(uint8,address,bytes32,bytes32,uint256) (paths: 14, time: 10.59s, bounds: [])
+[PASS] check_step_from_Registered(uint8,address,bytes32,bytes32,uint256) (paths: 18, time: 9.77s, bounds: [])
+Counterexample: 
+[FAIL] check_step_from_Resolved(uint8,address,bytes32,bytes32,uint256) (paths: 14, time: 14.53s, bounds: [])
+Counterexample: 
+[FAIL] check_step_from_Revealed(uint8,address,bytes32,bytes32,uint256) (paths: 16, time: 13.35s, bounds: [])
+Symbolic test result: 4 passed; 8 failed; time: 251.01s
+FOUNDRY_PROFILE=halmos uvx halmos --forge-build-out out-halmos   --loop 3      1127.61s user 30.57s system 146% cpu 13:10.28 total
+sed 's/\x1b\[[0-9;]*m//g'  0.00s user 0.00s system 0% cpu 13:10.28 total

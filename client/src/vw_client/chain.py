@@ -25,6 +25,7 @@ from .canonical import keccak256
 from .model import Address, Job, JobState, Outcome, ProviderRecord, half_fee
 
 DEFAULT_ARTIFACTS = Path(__file__).resolve().parents[3] / "contracts" / "out"
+DEFAULT_DEPLOYMENTS = Path(__file__).resolve().parents[3] / "contracts" / "deployments"
 ZERO_ADDRESS = "0x" + "00" * 20
 POLL = 0.002  # seconds between receipt polls; Anvil mines at once
 # AgreementEvaluator.State -> SPEC state. None (0) and Registered (1) have no SPEC equivalent.
@@ -41,6 +42,9 @@ ERRORS: dict[str, type[m.BackendError]] = {
     "BadDeadlines": m.InvalidParams,
     "ZeroAddress": m.InvalidParams,
     "EmptyCommitment": m.InvalidParams,
+    "EmptyAnswerHash": m.InvalidParams,
+    "OwnableInvalidOwner": m.InvalidParams,
+    "OwnableUnauthorizedAccount": m.NotParticipant,
     "ExpiryTooEarly": m.InvalidParams,
     "ExpiryTooShort": m.InvalidParams,
     "FeeTooHigh": m.InvalidParams,
@@ -70,6 +74,54 @@ class GasEntry:
     job_id: int | None
     step: str
     gas: int
+
+
+@dataclass(frozen=True)
+class Deployment:
+    """Addresses and settings of one deployment, as written by the deploy script to deployments/<chainId>.json.
+
+    `evaluator` and `escrow` are the proxy addresses. `broadcast` is False for a file produced by a
+    simulated run: such addresses hold no code until someone really deploys.
+    """
+
+    chain_id: int
+    broadcast: bool
+    evaluator: Address
+    evaluator_implementation: Address
+    escrow: Address
+    escrow_implementation: Address
+    token: Address
+    seat: Address
+    owner: Address
+    treasury: Address
+    fee_bps: int
+    trusted_window: int
+    settle_window: int
+
+
+def load_deployment(chain_id: int, deployments: Path = DEFAULT_DEPLOYMENTS) -> Deployment:
+    """Read deployments/<chain_id>.json. A pure file read: no node is contacted and nothing is sent."""
+    path = deployments / f"{chain_id}.json"
+    if not path.exists():
+        raise FileNotFoundError(f"no deployment file for chain {chain_id}: {path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if int(data["chainId"]) != chain_id:
+        raise ValueError(f"{path} is for chain {data['chainId']}, not {chain_id}")
+    return Deployment(
+        chain_id=chain_id,
+        broadcast=bool(data["broadcast"]),
+        evaluator=_raw(data["evaluator"]),
+        evaluator_implementation=_raw(data["evaluatorImplementation"]),
+        escrow=_raw(data["escrow"]),
+        escrow_implementation=_raw(data["escrowImplementation"]),
+        token=_raw(data["token"]),
+        seat=_raw(data["seat"]),
+        owner=_raw(data["owner"]),
+        treasury=_raw(data["treasury"]),
+        fee_bps=int(data["feeBps"]),
+        trusted_window=int(data["trustedWindow"]),
+        settle_window=int(data["settleWindow"]),
+    )
 
 
 def load_artifact(name: str, artifacts: Path = DEFAULT_ARTIFACTS) -> tuple[list[dict[str, Any]], str]:
@@ -124,6 +176,31 @@ class ChainBackend:
             if entry.get("type") == "error":
                 signature = f"{entry['name']}({','.join(i['type'] for i in entry['inputs'])})"
                 self._errors[keccak256(signature.encode())[:4].hex()] = entry["name"]
+
+    @classmethod
+    def attach(
+        cls,
+        w3: Web3,
+        *,
+        keeper: Address,
+        deployments: Path = DEFAULT_DEPLOYMENTS,
+        artifacts: Path = DEFAULT_ARTIFACTS,
+    ) -> ChainBackend:
+        """Bind to an existing deployment listed in deployments/<chain id of the node>.json.
+
+        Sends nothing. Checks that the evaluator address holds code and that the escrow, token and seat
+        the contract reports are the ones in the file. Like the constructor, local chain 31337 only.
+        """
+        require_local(w3)
+        deployment = load_deployment(int(w3.eth.chain_id), deployments)
+        if not w3.eth.get_code(_checksum(deployment.evaluator)):
+            raise ChainError(f"no contract at the evaluator address in {deployments} (file broadcast flag: "
+                             f"{deployment.broadcast})")  # fmt: skip
+        backend = cls(w3, deployment.evaluator, keeper=keeper, artifacts=artifacts)
+        found = (_raw(backend.escrow.address), _raw(backend.token.address), _raw(backend._seat))
+        if found != (deployment.escrow, deployment.token, deployment.seat):
+            raise ChainError("the deployment file does not match what the evaluator reports on chain")
+        return backend
 
     # ---- Backend attributes ----------------------------------------------------------
 
@@ -367,11 +444,15 @@ def deploy_local(
     balances: Mapping[Address, int] | None = None,
     artifacts: Path = DEFAULT_ARTIFACTS,
 ) -> ChainBackend:
-    """Deploy MockUSDC, the ERC-8183 escrow behind an ERC1967 proxy and AgreementEvaluator on local Anvil.
+    """Deploy MockUSDC and the two UUPS contracts, each behind its own ERC1967Proxy, on local Anvil.
 
-    Mirrors the forge test setUp: initialize(treasury, admin) through the proxy constructor, whitelist
-    the evaluator as a hook, allowlist the token, escrow fees left at zero. Then sets the given
-    standing prices ((provider, task class) -> price) and mints the given balances.
+    Mirrors the forge test setUp: the ERC-8183 escrow implementation with initialize(treasury, admin)
+    through its proxy constructor; the AgreementEvaluator implementation (no constructor arguments)
+    with initialize(escrow, token, reputationSink, owner, treasury, feeBps, trustedWindow,
+    settleWindow) through its proxy constructor. The evaluator is the proxy address with the
+    implementation ABI everywhere: hook whitelist, commitments, ChainBackend. Then the token is
+    allowlisted, escrow fees stay zero, the given standing prices ((provider, task class) -> price)
+    are set and the given balances minted.
     Block timestamps are switched to "previous + 1 second" so runs are deterministic.
     """
     require_local(w3)
@@ -392,10 +473,14 @@ def deploy_local(
     init = implementation.encode_abi("initialize", args=[_checksum(treasury), _checksum(admin)])
     proxy = deploy("ERC1967Proxy", implementation.address, init)
     escrow = w3.eth.contract(address=proxy.address, abi=implementation.abi)
-    evaluator = deploy(
-        "AgreementEvaluator", escrow.address, token.address, ZERO_ADDRESS, _checksum(admin), _checksum(treasury),
-        fee_bps, trusted_window, settle_window,
+    evaluator_implementation = deploy("AgreementEvaluator")
+    evaluator_init = evaluator_implementation.encode_abi(
+        "initialize",
+        args=[escrow.address, token.address, ZERO_ADDRESS, _checksum(admin), _checksum(treasury),
+              fee_bps, trusted_window, settle_window],
     )  # fmt: skip
+    evaluator_proxy = deploy("ERC1967Proxy", evaluator_implementation.address, evaluator_init)
+    evaluator = w3.eth.contract(address=evaluator_proxy.address, abi=evaluator_implementation.abi)
     for call in (
         escrow.functions.setHookWhitelist(evaluator.address, True),
         escrow.functions.setPaymentTokenAllowed(token.address, True),

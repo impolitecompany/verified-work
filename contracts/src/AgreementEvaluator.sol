@@ -5,6 +5,9 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
+import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+import {Ownable2StepUpgradeable} from "@openzeppelin/contracts-upgradeable/access/Ownable2StepUpgradeable.sol";
 import {ERC8183} from "erc8183/ERC8183.sol";
 import {IERC8183Hook} from "erc8183/IERC8183Hook.sol";
 import {IReputationSink} from "./IReputationSink.sol";
@@ -14,7 +17,9 @@ import {IReputationSink} from "./IReputationSink.sol";
  * @dev The ERC-8183 `provider` of every verified-work job. ERC-8183 has one provider per job and
  *      forbids the provider from also being the evaluator, while only the provider may set the
  *      budget and file claims. The seat is that provider: a stateless forwarder that only obeys
- *      the AgreementEvaluator that deployed it. It never holds tokens (the payout receiver of every
+ *      the AgreementEvaluator that deployed it (the controller is the evaluator's PROXY address: the seat
+ *      is created inside `initialize`, which runs as a delegatecall of the proxy). It is not upgradeable
+ *      and survives evaluator upgrades unchanged. It never holds tokens (the payout receiver of every
  *      job is the controller) and has no logic of its own.
  */
 contract ProviderSeat {
@@ -72,8 +77,35 @@ contract ProviderSeat {
  *      files a claim for p + half, this contract approves it as evaluator, receives p + half and in the
  *      same call forwards p - half to the provider and 2 * half to the treasury. It then closes the
  *      job with `reject`, which in ERC-8183 refunds `budget - settledAmount` to the client.
+ *
+ *      Upgradeability. This is a UUPS implementation meant to run behind an ERC1967Proxy, the same
+ *      pattern as the vendored escrow. `address(this)` is the proxy everywhere it matters: the seat's
+ *      controller, the escrow's evaluator / hook / payout receiver fields, and the commitment binding.
+ *      The owner (Ownable2Step) authorises upgrades and sets treasury and fee.
+ *
+ *      STORAGE LAYOUT RULES (read before changing any state):
+ *        1. This contract declares NO ordinary state variables. All of its state lives in the single
+ *           ERC-7201 namespaced struct `EvaluatorStorage` at `EVALUATOR_STORAGE_LOCATION`
+ *           (namespace id "verifiedwork.storage.AgreementEvaluator"). The inherited OpenZeppelin
+ *           contracts (Initializable, OwnableUpgradeable, Ownable2StepUpgradeable) use their own ERC-7201
+ *           namespaces; UUPSUpgradeable and ReentrancyGuardTransient use no regular storage.
+ *        2. Never reorder, remove or change the type of an existing member of `EvaluatorStorage` or of
+ *           `JobData`. Never insert a member in the middle.
+ *        3. New top-level state is appended at the END of `EvaluatorStorage`.
+ *        4. `JobData` is the value type of a mapping, so new per-job fields may be appended at the END of
+ *           `JobData` (they read as zero for jobs opened before the upgrade). The fixed-size arrays
+ *           inside it must keep their length.
+ *        5. Do not change the namespace id or the inheritance of storage-bearing parents.
+ *        6. The layout is pinned by `storage-layout.snapshot.json` (`make storage-check`) and by
+ *           test/Upgrade.t.sol. Update the snapshot only together with a reviewed, append-only change.
  */
-contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
+contract AgreementEvaluator is
+    Initializable,
+    Ownable2StepUpgradeable,
+    UUPSUpgradeable,
+    IERC8183Hook,
+    ReentrancyGuardTransient
+{
     using SafeERC20 for IERC20;
 
     /// @notice SPEC section 2 states, plus None (unknown job) and Registered (opened here, not funded yet).
@@ -136,33 +168,37 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
         bool[2] revealed;
     }
 
-    /// @notice The vendored ERC-8183 escrow.
-    ERC8183 public immutable escrow;
-    /// @notice The only payment token this contract opens jobs in (6-decimal, USDC-style).
-    IERC20 public immutable token;
-    /// @notice The ERC-8183 provider of every job opened here.
-    ProviderSeat public immutable seat;
-    /// @notice Optional reputation adapter; address(0) disables the call.
-    IReputationSink public immutable reputationSink;
-    /// @notice Seconds after `revealDeadline` during which the trusted provider may answer.
-    uint256 public immutable trustedWindow;
-    /// @notice Minimum seconds between the trusted deadline and the ERC-8183 expiry, reserved for `finalize`.
-    uint256 public immutable settleWindow;
+    /// @notice All state of this contract. See the storage layout rules in the contract documentation.
+    /// @custom:storage-location erc7201:verifiedwork.storage.AgreementEvaluator
+    struct EvaluatorStorage {
+        /// The vendored ERC-8183 escrow (proxy address). Set once in `initialize`.
+        ERC8183 escrow;
+        /// The only payment token this contract opens jobs in (6-decimal, USDC-style). Set once.
+        IERC20 token;
+        /// The ERC-8183 provider of every job opened here. Deployed once in `initialize`.
+        ProviderSeat seat;
+        /// Optional reputation adapter; address(0) disables the call. Set once.
+        IReputationSink reputationSink;
+        /// Seconds after `revealDeadline` during which the trusted provider may answer. Set once.
+        uint256 trustedWindow;
+        /// Minimum seconds between the trusted deadline and the ERC-8183 expiry. Set once.
+        uint256 settleWindow;
+        /// Address that receives and keeps the fees.
+        address treasury;
+        /// Total fee in basis points for jobs opened from now on; each job snapshots it at `openJob`.
+        uint16 feeBps;
+        /// provider => taskClass => standing price in token units (0 = not offered).
+        mapping(address => mapping(bytes32 => uint256)) priceOf;
+        /// jobId => job.
+        mapping(uint256 => JobData) jobs;
+    }
+
+    /// @dev keccak256(abi.encode(uint256(keccak256("verifiedwork.storage.AgreementEvaluator")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 internal constant EVALUATOR_STORAGE_LOCATION =
+        0x874ebe994e6d2c07fbb55a09444140fa41bf9dd458c7028b932ea50e9343aa00;
 
     /// @notice Highest total fee the owner can configure, in basis points (SPEC: 0..2000).
     uint256 public constant MAX_FEE_BPS = 2000;
-
-    /// @notice Account that may change the treasury and the fee for jobs opened later.
-    address public immutable owner;
-    /// @notice Address that receives and keeps the fees.
-    address public treasury;
-    /// @notice Total fee in basis points for jobs opened from now on; each job snapshots it at `openJob`.
-    uint16 public feeBps;
-
-    /// @notice provider => taskClass => standing price in token units (0 = not offered).
-    mapping(address => mapping(bytes32 => uint256)) public priceOf;
-
-    mapping(uint256 => JobData) private _jobs;
 
     /// @notice Emitted when a provider sets its standing price for a task class.
     event PriceSet(address indexed provider, bytes32 indexed taskClass, uint256 price);
@@ -222,6 +258,8 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
     error AlreadyDone();
     /// @notice Thrown when a commitment is bytes32(0).
     error EmptyCommitment();
+    /// @notice Thrown when a revealed or trusted answer hash is bytes32(0), which is not a valid answer hash.
+    error EmptyAnswerHash();
     /// @notice Thrown when a reveal is attempted without a prior commitment.
     error NotCommitted();
     /// @notice Thrown when (chainId, this, jobId, msg.sender, answerHash, salt) does not hash to the stored commitment.
@@ -233,15 +271,21 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
     /// @notice Thrown by the hook on ERC-8183 actions that would bypass this contract.
     error ActionDisabled();
 
-    /// @param escrow_         Vendored ERC-8183 escrow (proxy address). Must whitelist this contract as a hook.
+    /// @custom:oz-upgrades-unsafe-allow constructor
+    constructor() {
+        _disableInitializers();
+    }
+
+    /// @notice Initializes the proxy. Callable once, and never on the implementation itself.
+    /// @param escrow_         Vendored ERC-8183 escrow (proxy address). Must whitelist this contract's proxy as a hook.
     /// @param token_          Payment token; must be on the escrow's payment token allowlist.
     /// @param reputationSink_ Optional reputation adapter, or address(0).
-    /// @param owner_          Account that may change the treasury and the fee for later jobs.
+    /// @param owner_          Account that may upgrade this contract and change the treasury and the fee for later jobs.
     /// @param treasury_       Address that receives and keeps the fees.
     /// @param feeBps_         Total fee in basis points, 0..2000, split evenly between caller and provider.
     /// @param trustedWindow_  Seconds the trusted provider has after `revealDeadline`.
     /// @param settleWindow_   Minimum seconds between the trusted deadline and the ERC-8183 expiry.
-    constructor(
+    function initialize(
         ERC8183 escrow_,
         IERC20 token_,
         IReputationSink reputationSink_,
@@ -250,21 +294,79 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
         uint16 feeBps_,
         uint256 trustedWindow_,
         uint256 settleWindow_
-    ) {
+    ) external initializer {
         if (
             address(escrow_) == address(0) || address(token_) == address(0) || owner_ == address(0)
                 || treasury_ == address(0)
         ) revert ZeroAddress();
         if (feeBps_ > MAX_FEE_BPS) revert FeeTooHigh();
-        owner = owner_;
-        treasury = treasury_;
-        feeBps = feeBps_;
-        escrow = escrow_;
-        token = token_;
-        reputationSink = reputationSink_;
-        trustedWindow = trustedWindow_;
-        settleWindow = settleWindow_;
-        seat = new ProviderSeat(escrow_);
+        __Ownable_init(owner_);
+        EvaluatorStorage storage $ = _s();
+        $.treasury = treasury_;
+        $.feeBps = feeBps_;
+        $.escrow = escrow_;
+        $.token = token_;
+        $.reputationSink = reputationSink_;
+        $.trustedWindow = trustedWindow_;
+        $.settleWindow = settleWindow_;
+        // Runs as a delegatecall of the proxy, so the seat's controller is the proxy address.
+        $.seat = new ProviderSeat(escrow_);
+    }
+
+    /// @dev UUPS: only the owner may upgrade.
+    function _authorizeUpgrade(address newImplementation) internal override onlyOwner {}
+
+    function _s() internal pure returns (EvaluatorStorage storage $) {
+        assembly {
+            $.slot := EVALUATOR_STORAGE_LOCATION
+        }
+    }
+
+    // ---------------------------------------------------------------- Settings getters
+
+    /// @notice The vendored ERC-8183 escrow.
+    function escrow() public view returns (ERC8183) {
+        return _s().escrow;
+    }
+
+    /// @notice The only payment token this contract opens jobs in (6-decimal, USDC-style).
+    function token() public view returns (IERC20) {
+        return _s().token;
+    }
+
+    /// @notice The ERC-8183 provider of every job opened here.
+    function seat() public view returns (ProviderSeat) {
+        return _s().seat;
+    }
+
+    /// @notice Optional reputation adapter; address(0) disables the call.
+    function reputationSink() public view returns (IReputationSink) {
+        return _s().reputationSink;
+    }
+
+    /// @notice Seconds after `revealDeadline` during which the trusted provider may answer.
+    function trustedWindow() public view returns (uint256) {
+        return _s().trustedWindow;
+    }
+
+    /// @notice Minimum seconds between the trusted deadline and the ERC-8183 expiry, reserved for `finalize`.
+    function settleWindow() public view returns (uint256) {
+        return _s().settleWindow;
+    }
+
+    /// @notice Address that receives and keeps the fees.
+    function treasury() public view returns (address) {
+        return _s().treasury;
+    }
+
+    /// @notice Total fee in basis points for jobs opened from now on; each job snapshots it at `openJob`.
+    function feeBps() public view returns (uint16) {
+        return _s().feeBps;
+    }
+
+    /// @notice Standing price of `provider` for `taskClass` in token units (0 = not offered).
+    function priceOf(address provider, bytes32 taskClass) public view returns (uint256) {
+        return _s().priceOf[provider][taskClass];
     }
 
     // ---------------------------------------------------------------- Owner settings
@@ -272,18 +374,18 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
     /// @notice Changes the address that receives fees. Applies to every later settlement. Owner only.
     /// @param treasury_ New treasury; cannot be address(0).
     function setTreasury(address treasury_) external {
-        if (msg.sender != owner) revert Unauthorized();
+        if (msg.sender != owner()) revert Unauthorized();
         if (treasury_ == address(0)) revert ZeroAddress();
-        treasury = treasury_;
+        _s().treasury = treasury_;
         emit TreasurySet(treasury_);
     }
 
     /// @notice Changes the total fee for jobs opened afterwards. Jobs already opened keep theirs. Owner only.
     /// @param feeBps_ Total fee in basis points, 0..2000.
     function setFeeBps(uint16 feeBps_) external {
-        if (msg.sender != owner) revert Unauthorized();
+        if (msg.sender != owner()) revert Unauthorized();
         if (feeBps_ > MAX_FEE_BPS) revert FeeTooHigh();
-        feeBps = feeBps_;
+        _s().feeBps = feeBps_;
         emit FeeBpsSet(feeBps_);
     }
 
@@ -293,7 +395,7 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
     /// @param taskClass Task class.
     /// @param price     Gross price in token units; 0 withdraws the offer.
     function setPrice(bytes32 taskClass, uint256 price) external {
-        priceOf[msg.sender][taskClass] = price;
+        _s().priceOf[msg.sender][taskClass] = price;
         emit PriceSet(msg.sender, taskClass, price);
     }
 
@@ -309,13 +411,14 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
     /// @param jobId ERC-8183 job id returned by `createJob`; this is the SPEC jobId.
     /// @param p     Job parameters, see OpenParams.
     function openJob(uint256 jobId, OpenParams calldata p) external nonReentrant {
-        JobData storage j = _jobs[jobId];
+        EvaluatorStorage storage $ = _s();
+        JobData storage j = $.jobs[jobId];
         if (j.state != State.None) revert WrongState();
 
-        ERC8183.Job memory ej = escrow.getJob(jobId);
+        ERC8183.Job memory ej = $.escrow.getJob(jobId);
         if (ej.client != msg.sender) revert Unauthorized();
         if (
-            ej.status != ERC8183.JobStatus.Open || ej.provider != address(seat) || ej.evaluator != address(this)
+            ej.status != ERC8183.JobStatus.Open || ej.provider != address($.seat) || ej.evaluator != address(this)
                 || ej.hook != address(this)
         ) revert JobNotBound();
 
@@ -327,11 +430,11 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
                 || p.providerA == msg.sender || p.providerB == msg.sender || p.trustedProvider == msg.sender
         ) revert DuplicateParty();
         if (p.commitDeadline <= block.timestamp || p.revealDeadline <= p.commitDeadline) revert BadDeadlines();
-        if (ej.expiredAt < uint256(p.revealDeadline) + trustedWindow + settleWindow) revert ExpiryTooEarly();
+        if (ej.expiredAt < uint256(p.revealDeadline) + $.trustedWindow + $.settleWindow) revert ExpiryTooEarly();
 
-        if (escrow.platformFeeBP() != 0 || escrow.evaluatorFeeBP() != 0) revert EscrowFeeNotZero();
+        if ($.escrow.platformFeeBP() != 0 || $.escrow.evaluatorFeeBP() != 0) revert EscrowFeeNotZero();
 
-        uint16 fee = feeBps;
+        uint16 fee = $.feeBps;
         uint256 priceA = _snapshotPrice(p.providerA, p.taskClass, p.maxPriceA);
         uint256 priceB = _snapshotPrice(p.providerB, p.taskClass, p.maxPriceB);
         uint256 priceT = _snapshotPrice(p.trustedProvider, p.taskClass, p.maxPriceTrusted);
@@ -353,7 +456,7 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
 
         emit JobRegistered(jobId, msg.sender, p);
 
-        seat.open(jobId, address(token), p.budget);
+        $.seat.open(jobId, address($.token), p.budget);
     }
 
     /// @notice Posts the caller's commitment. Only provider A or B, only while Open, strictly before commitDeadline.
@@ -361,7 +464,8 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
     /// @param commitment `commitmentOf(jobId, msg.sender, answerHash, salt)`: binds this chain, this contract,
     ///                   the job and the provider.
     function commit(uint256 jobId, bytes32 commitment) external {
-        JobData storage j = _jobs[jobId];
+        EvaluatorStorage storage $ = _s();
+        JobData storage j = $.jobs[jobId];
         if (j.state != State.Open) revert WrongState();
         uint256 i = _cheapIndex(j, msg.sender);
         if (block.timestamp >= j.commitDeadline) revert DeadlinePassed();
@@ -373,14 +477,16 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
         if (j.commitment[1 - i] != bytes32(0)) j.state = State.Committed;
     }
 
-    /// @notice Reveals the caller's answer hash and salt. Strictly before revealDeadline.
+    /// @notice Reveals the caller's answer hash and salt. Strictly before revealDeadline. A zero answer hash
+    ///         is rejected, so a provider that committed to one can never reveal.
     /// @dev    Reveals open once both commitments are in, or once commitDeadline has passed, so that
     ///         a late committer can never read the other provider's answer first.
     /// @param jobId      Job id.
     /// @param answerHash keccak256 of the canonical answer (SPEC section 1).
     /// @param salt       Salt used in the commitment.
     function reveal(uint256 jobId, bytes32 answerHash, bytes32 salt) external {
-        JobData storage j = _jobs[jobId];
+        EvaluatorStorage storage $ = _s();
+        JobData storage j = $.jobs[jobId];
         State s = j.state;
         if (s != State.Open && s != State.Committed) revert WrongState();
         uint256 i = _cheapIndex(j, msg.sender);
@@ -388,6 +494,7 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
         if (s == State.Open && block.timestamp < j.commitDeadline) revert RevealNotOpen();
         if (j.commitment[i] == bytes32(0)) revert NotCommitted();
         if (j.revealed[i]) revert AlreadyDone();
+        if (answerHash == bytes32(0)) revert EmptyAnswerHash();
         if (commitmentOf(jobId, msg.sender, answerHash, salt) != j.commitment[i]) revert CommitmentMismatch();
 
         j.revealed[i] = true;
@@ -408,13 +515,15 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
     /// @dev    Allowed once the cheap reveals differ, or once revealDeadline has passed with a reveal
     ///         missing, and strictly before revealDeadline + trustedWindow.
     /// @param jobId      Job id.
-    /// @param answerHash keccak256 of the canonical answer.
+    /// @param answerHash keccak256 of the canonical answer; cannot be bytes32(0).
     function submitTrusted(uint256 jobId, bytes32 answerHash) external {
-        JobData storage j = _jobs[jobId];
+        EvaluatorStorage storage $ = _s();
+        JobData storage j = $.jobs[jobId];
         if (msg.sender != j.trustedProvider) revert Unauthorized();
         if (_sync(jobId, j) != State.Escalated) revert WrongState();
-        if (block.timestamp >= uint256(j.revealDeadline) + trustedWindow) revert DeadlinePassed();
+        if (block.timestamp >= uint256(j.revealDeadline) + $.trustedWindow) revert DeadlinePassed();
         if (j.trustedAnswered) revert AlreadyDone();
+        if (answerHash == bytes32(0)) revert EmptyAnswerHash();
 
         j.trustedAnswered = true;
         j.trustedHash = answerHash;
@@ -426,14 +535,17 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
     /// @dev    Revealed (hashes equal)            -> Passed: A and B paid.
     ///         Escalated with a trusted answer    -> Resolved: trusted paid, plus each cheap provider whose
     ///                                               revealed hash equals the trusted hash.
-    ///         Escalated, trusted window elapsed  -> Refunded: nobody paid.
+    ///         Escalated, trusted window elapsed  -> Refunded: nobody paid. A cheap provider that revealed gets
+    ///                                               no Outcome (nobody could judge it); one that did not
+    ///                                               reveal, and the trusted provider, get a failed Outcome.
     ///         If the ERC-8183 job has expired or is no longer Funded, nobody can be paid any more and the
     ///         job ends Refunded regardless of the reveals. For a paid provider with price p the client is
     ///         charged p + half, the provider receives p - half and the treasury 2 * half, with
     ///         half = floor(p * feeBps / 20000) and feeBps as snapshotted at `openJob`.
     /// @param jobId Job id.
     function finalize(uint256 jobId) external nonReentrant {
-        JobData storage j = _jobs[jobId];
+        EvaluatorStorage storage $ = _s();
+        JobData storage j = $.jobs[jobId];
         State s = _sync(jobId, j);
 
         bool[2] memory matched;
@@ -448,14 +560,14 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
                 finalHash = j.trustedHash;
                 matched[0] = j.revealed[0] && j.answerHash[0] == finalHash;
                 matched[1] = j.revealed[1] && j.answerHash[1] == finalHash;
-            } else if (block.timestamp < uint256(j.revealDeadline) + trustedWindow) {
+            } else if (block.timestamp < uint256(j.revealDeadline) + $.trustedWindow) {
                 revert TrustedWindowOpen();
             }
         } else {
             revert WrongState();
         }
 
-        ERC8183.Job memory ej = escrow.getJob(jobId);
+        ERC8183.Job memory ej = $.escrow.getJob(jobId);
         bool funded = ej.status == ERC8183.JobStatus.Funded;
         bool pay = funded && block.timestamp < ej.expiredAt && (s == State.Revealed || trustedDelivered);
         State end = !pay ? State.Refunded : (s == State.Revealed ? State.Passed : State.Resolved);
@@ -470,11 +582,15 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
         }
         // ERC-8183 `reject` by the evaluator is the only transition that closes a Funded job and
         // refunds `budget - settledAmount` to the client. It is used here as "close and refund the rest".
-        if (funded) escrow.reject(jobId, bytes32(uint256(end)), "");
+        if (funded) $.escrow.reject(jobId, bytes32(uint256(end)), "");
 
         emit Finalized(jobId, end, finalHash);
-        _record(jobId, j.cheap[0], j.taskClass, pay && matched[0], matched[0]);
-        _record(jobId, j.cheap[1], j.taskClass, pay && matched[1], matched[1]);
+        // When the trusted provider timed out there is no final answer, so a cheap provider that did reveal
+        // cannot be judged: it gets no Outcome and no reputation-sink call. One that failed to reveal still
+        // gets a failed record, and so does the trusted provider below.
+        bool unjudged = s == State.Escalated && !trustedDelivered;
+        if (!(unjudged && j.revealed[0])) _record(jobId, j.cheap[0], j.taskClass, pay && matched[0], matched[0]);
+        if (!(unjudged && j.revealed[1])) _record(jobId, j.cheap[1], j.taskClass, pay && matched[1], matched[1]);
         if (s == State.Escalated) {
             _record(jobId, j.trustedProvider, j.taskClass, pay && trustedDelivered, trustedDelivered);
         }
@@ -525,13 +641,15 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
     /// @notice Returns the stored job. `state` is the stored state; use `stateOf` for the time-adjusted one.
     /// @param jobId Job id.
     function getJob(uint256 jobId) external view returns (JobData memory) {
-        return _jobs[jobId];
+        EvaluatorStorage storage $ = _s();
+        return $.jobs[jobId];
     }
 
     /// @notice Current state of a job, including an escalation that is due by time but not stored yet.
     /// @param jobId Job id.
     function stateOf(uint256 jobId) external view returns (State) {
-        JobData storage j = _jobs[jobId];
+        EvaluatorStorage storage $ = _s();
+        JobData storage j = $.jobs[jobId];
         return _escalationDue(j) ? State.Escalated : j.state;
     }
 
@@ -545,8 +663,9 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
     /// @param selector Selector of the escrow function being executed.
     /// @param data     ABI-encoded parameters; the first field is always the escrow caller.
     function beforeAction(uint256 jobId, bytes4 selector, bytes calldata data) external view override {
-        if (msg.sender != address(escrow)) revert Unauthorized();
-        JobData storage j = _jobs[jobId];
+        EvaluatorStorage storage $ = _s();
+        if (msg.sender != address($.escrow)) revert Unauthorized();
+        JobData storage j = $.jobs[jobId];
         if (j.state == State.None) revert UnknownJob();
         if (selector == ERC8183.settleClaim.selector) revert ActionDisabled();
         if (selector == ERC8183.approveClaim.selector || selector == ERC8183.rejectClaim.selector) {
@@ -559,9 +678,10 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
     /// @param jobId    ERC-8183 job id.
     /// @param selector Selector of the escrow function that just executed.
     function afterAction(uint256 jobId, bytes4 selector, bytes calldata) external override {
-        if (msg.sender != address(escrow)) revert Unauthorized();
+        EvaluatorStorage storage $ = _s();
+        if (msg.sender != address($.escrow)) revert Unauthorized();
         if (selector == ERC8183.fund.selector) {
-            _jobs[jobId].state = State.Open;
+            $.jobs[jobId].state = State.Open;
             emit JobOpened(jobId);
         }
     }
@@ -579,7 +699,7 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
         view
         returns (uint256 price)
     {
-        price = priceOf[provider][taskClass];
+        price = _s().priceOf[provider][taskClass];
         if (price == 0) revert NoPrice(provider);
         if (price > maxPrice) revert PriceAboveMax(provider, price, maxPrice);
     }
@@ -612,21 +732,23 @@ contract AgreementEvaluator is IERC8183Hook, ReentrancyGuardTransient {
         private
         returns (uint256 cumulative)
     {
+        EvaluatorStorage storage $ = _s();
         uint256 half = halfFee(price, fee);
         cumulative = settled + price + half;
         bytes32 tag = bytes32(uint256(uint160(provider)));
-        seat.claim(jobId, cumulative, tag);
-        uint256 balanceBefore = token.balanceOf(address(this));
-        escrow.approveClaim(jobId, cumulative, tag, "");
-        if (token.balanceOf(address(this)) - balanceBefore != price + half) revert EscrowFeeNotZero();
-        token.safeTransfer(provider, price - half);
-        if (half != 0) token.safeTransfer(treasury, 2 * half);
+        $.seat.claim(jobId, cumulative, tag);
+        uint256 balanceBefore = $.token.balanceOf(address(this));
+        $.escrow.approveClaim(jobId, cumulative, tag, "");
+        if ($.token.balanceOf(address(this)) - balanceBefore != price + half) revert EscrowFeeNotZero();
+        $.token.safeTransfer(provider, price - half);
+        if (half != 0) $.token.safeTransfer($.treasury, 2 * half);
     }
 
     function _record(uint256 jobId, address provider, bytes32 taskClass, bool paid, bool matchedFinal) private {
         emit Outcome(jobId, provider, taskClass, paid, matchedFinal);
-        if (address(reputationSink) != address(0)) {
-            reputationSink.recordOutcome(jobId, provider, taskClass, paid, matchedFinal);
+        IReputationSink sink = _s().reputationSink;
+        if (address(sink) != address(0)) {
+            sink.recordOutcome(jobId, provider, taskClass, paid, matchedFinal);
         }
     }
 }

@@ -1,0 +1,273 @@
+{
+  "namespace": "erc7201:verifiedwork.storage.AgreementEvaluator",
+  "location": "0x874ebe994e6d2c07fbb55a09444140fa41bf9dd458c7028b932ea50e9343aa00",
+  "evaluator_regular_storage": [],
+  "evaluator_namespaced_struct": {
+    "storage": [
+      {
+        "label": "evaluatorStorage",
+        "slot": "0",
+        "offset": 0,
+        "type": "t_struct(EvaluatorStorage)_storage"
+      }
+    ],
+    "types": {
+      "t_address": {
+        "label": "address",
+        "numberOfBytes": "20"
+      },
+      "t_array(t_address)2_storage": {
+        "label": "address[2]",
+        "numberOfBytes": "64",
+        "base": "t_address"
+      },
+      "t_array(t_bool)2_storage": {
+        "label": "bool[2]",
+        "numberOfBytes": "32",
+        "base": "t_bool"
+      },
+      "t_array(t_bytes32)2_storage": {
+        "label": "bytes32[2]",
+        "numberOfBytes": "64",
+        "base": "t_bytes32"
+      },
+      "t_array(t_uint256)2_storage": {
+        "label": "uint256[2]",
+        "numberOfBytes": "64",
+        "base": "t_uint256"
+      },
+      "t_bool": {
+        "label": "bool",
+        "numberOfBytes": "1"
+      },
+      "t_bytes32": {
+        "label": "bytes32",
+        "numberOfBytes": "32"
+      },
+      "t_contract(ERC8183)": {
+        "label": "contract ERC8183",
+        "numberOfBytes": "20"
+      },
+      "t_contract(IERC20)": {
+        "label": "contract IERC20",
+        "numberOfBytes": "20"
+      },
+      "t_contract(IReputationSink)": {
+        "label": "contract IReputationSink",
+        "numberOfBytes": "20"
+      },
+      "t_contract(ProviderSeat)": {
+        "label": "contract ProviderSeat",
+        "numberOfBytes": "20"
+      },
+      "t_enum(State)": {
+        "label": "enum AgreementEvaluator.State",
+        "numberOfBytes": "1"
+      },
+      "t_mapping(t_address,t_mapping(t_bytes32,t_uint256))": {
+        "label": "mapping(address => mapping(bytes32 => uint256))",
+        "numberOfBytes": "32",
+        "key": "t_address",
+        "value": "t_mapping(t_bytes32,t_uint256)"
+      },
+      "t_mapping(t_bytes32,t_uint256)": {
+        "label": "mapping(bytes32 => uint256)",
+        "numberOfBytes": "32",
+        "key": "t_bytes32",
+        "value": "t_uint256"
+      },
+      "t_mapping(t_uint256,t_struct(JobData)_storage)": {
+        "label": "mapping(uint256 => struct AgreementEvaluator.JobData)",
+        "numberOfBytes": "32",
+        "key": "t_uint256",
+        "value": "t_struct(JobData)_storage"
+      },
+      "t_struct(EvaluatorStorage)_storage": {
+        "label": "struct AgreementEvaluator.EvaluatorStorage",
+        "numberOfBytes": "288",
+        "members": [
+          {
+            "label": "escrow",
+            "slot": "0",
+            "offset": 0,
+            "type": "t_contract(ERC8183)"
+          },
+          {
+            "label": "token",
+            "slot": "1",
+            "offset": 0,
+            "type": "t_contract(IERC20)"
+          },
+          {
+            "label": "seat",
+            "slot": "2",
+            "offset": 0,
+            "type": "t_contract(ProviderSeat)"
+          },
+          {
+            "label": "reputationSink",
+            "slot": "3",
+            "offset": 0,
+            "type": "t_contract(IReputationSink)"
+          },
+          {
+            "label": "trustedWindow",
+            "slot": "4",
+            "offset": 0,
+            "type": "t_uint256"
+          },
+          {
+            "label": "settleWindow",
+            "slot": "5",
+            "offset": 0,
+            "type": "t_uint256"
+          },
+          {
+            "label": "treasury",
+            "slot": "6",
+            "offset": 0,
+            "type": "t_address"
+          },
+          {
+            "label": "feeBps",
+            "slot": "6",
+            "offset": 20,
+            "type": "t_uint16"
+          },
+          {
+            "label": "priceOf",
+            "slot": "7",
+            "offset": 0,
+            "type": "t_mapping(t_address,t_mapping(t_bytes32,t_uint256))"
+          },
+          {
+            "label": "jobs",
+            "slot": "8",
+            "offset": 0,
+            "type": "t_mapping(t_uint256,t_struct(JobData)_storage)"
+          }
+        ]
+      },
+      "t_struct(JobData)_storage": {
+        "label": "struct AgreementEvaluator.JobData",
+        "numberOfBytes": "544",
+        "members": [
+          {
+            "label": "state",
+            "slot": "0",
+            "offset": 0,
+            "type": "t_enum(State)"
+          },
+          {
+            "label": "commitDeadline",
+            "slot": "0",
+            "offset": 1,
+            "type": "t_uint48"
+          },
+          {
+            "label": "revealDeadline",
+            "slot": "0",
+            "offset": 7,
+            "type": "t_uint48"
+          },
+          {
+            "label": "trustedAnswered",
+            "slot": "0",
+            "offset": 13,
+            "type": "t_bool"
+          },
+          {
+            "label": "feeBps",
+            "slot": "0",
+            "offset": 14,
+            "type": "t_uint16"
+          },
+          {
+            "label": "client",
+            "slot": "1",
+            "offset": 0,
+            "type": "t_address"
+          },
+          {
+            "label": "trustedProvider",
+            "slot": "2",
+            "offset": 0,
+            "type": "t_address"
+          },
+          {
+            "label": "taskClass",
+            "slot": "3",
+            "offset": 0,
+            "type": "t_bytes32"
+          },
+          {
+            "label": "specHash",
+            "slot": "4",
+            "offset": 0,
+            "type": "t_bytes32"
+          },
+          {
+            "label": "budget",
+            "slot": "5",
+            "offset": 0,
+            "type": "t_uint256"
+          },
+          {
+            "label": "trustedPrice",
+            "slot": "6",
+            "offset": 0,
+            "type": "t_uint256"
+          },
+          {
+            "label": "trustedHash",
+            "slot": "7",
+            "offset": 0,
+            "type": "t_bytes32"
+          },
+          {
+            "label": "cheap",
+            "slot": "8",
+            "offset": 0,
+            "type": "t_array(t_address)2_storage"
+          },
+          {
+            "label": "price",
+            "slot": "10",
+            "offset": 0,
+            "type": "t_array(t_uint256)2_storage"
+          },
+          {
+            "label": "commitment",
+            "slot": "12",
+            "offset": 0,
+            "type": "t_array(t_bytes32)2_storage"
+          },
+          {
+            "label": "answerHash",
+            "slot": "14",
+            "offset": 0,
+            "type": "t_array(t_bytes32)2_storage"
+          },
+          {
+            "label": "revealed",
+            "slot": "16",
+            "offset": 0,
+            "type": "t_array(t_bool)2_storage"
+          }
+        ]
+      },
+      "t_uint16": {
+        "label": "uint16",
+        "numberOfBytes": "2"
+      },
+      "t_uint256": {
+        "label": "uint256",
+        "numberOfBytes": "32"
+      },
+      "t_uint48": {
+        "label": "uint48",
+        "numberOfBytes": "6"
+      }
+    }
+  }
+}

@@ -1,15 +1,22 @@
 [profile.default]
 src = "src"
 test = "test"
+script = "script"
 out = "out"
 libs = ["lib"]
 solc_version = "0.8.28"
 evm_version = "cancun"
 optimizer = true
 optimizer_runs = 200
+# Halmos executes test bytecode itself and does not implement vm.deployCode, which forge's dynamic test
+# linking would substitute for `new` in tests.
+dynamic_test_linking = false
 fs_permissions = [
     { access = "read", path = "../client" },
     { access = "read", path = "./test/fixtures" },
+    { access = "read-write", path = "./cache/invariant-stats.csv" },
+    { access = "read-write", path = "./deployments" },
+    { access = "read-write", path = "./cache/upgrade-script-test.json" },
 ]
 
 remappings = [
@@ -22,8 +29,44 @@ remappings = [
 [fuzz]
 runs = 512
 
+[invariant]
+runs = 256
+depth = 100
+fail_on_revert = true
+show_metrics = true
+
 [fmt]
 line_length = 120
 tab_width = 4
 bracket_spacing = false
 ignore = ["vendor/**", "lib/**"]
+
+# Heavier stateful campaign: FOUNDRY_PROFILE=deep forge test --match-path 'test/invariant/*'  (make fuzz-deep)
+[profile.deep.invariant]
+runs = 2000
+depth = 250
+fail_on_revert = true
+show_metrics = true
+
+[profile.deep.fuzz]
+runs = 20000
+
+# Halmos builds with AST output into its own directory so that it never races with `forge test`.
+# Used by `make halmos` (FOUNDRY_PROFILE=halmos uvx halmos --forge-build-out out-halmos).
+[profile.halmos]
+out = "out-halmos"
+cache_path = "cache-halmos"
+ast = true
+extra_output = ["storageLayout", "metadata"]
+
+# solc SMTChecker on AgreementEvaluator alone: FOUNDRY_PROFILE=smt forge build --force src/AgreementEvaluator.sol
+[profile.smt]
+out = "out-smt"
+cache_path = "cache-smt"
+
+[profile.smt.model_checker]
+contracts = { "src/AgreementEvaluator.sol" = ["AgreementEvaluator"] }
+engine = "chc"
+targets = ["assert", "overflow", "underflow", "divByZero"]
+timeout = 10000
+show_unproved = true

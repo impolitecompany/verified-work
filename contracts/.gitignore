@@ -1,3 +1,9 @@
 out/
 cache/
 broadcast/
+out-halmos/
+cache-halmos/
+out-smt/
+cache-smt/
+crytic-export/
+deployments/31337.json
