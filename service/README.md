@@ -1,0 +1,266 @@
+# vw_service
+
+The hosted HTTP API for the verified work market prototype: the way to use the pipeline without running
+`vw_client` yourself. A caller sends a task that has one checkable answer. Two low-cost models answer
+independently; if their canonical answers match, that is the result; if not, a trusted (expensive) model
+settles it. The caller pays per verified answer out of prepaid credit.
+
+Status: prototype. The default build answers only recorded example tasks, takes no payments and has had
+no external review. Do not put it on the public internet as it is.
+
+Each request runs one job through `vw_client.run_job` on a `MemoryBackend` that the service holds, so
+the payment rules are exactly the ones in `../SPEC.md` section 2.
+
+## Run locally
+
+Requires uv and, for the default recorded mode, a checkout of
+https://github.com/koko1123/agent-economy beside this repository (or at `AGENT_ECONOMY_DIR`).
+
+```
+uv sync
+uv run uvicorn vw_service.app:app                                  # http://127.0.0.1:8000, recorded mode
+uv run python -m vw_service.admin create-key --label me            # prints the key once
+uv run python -m vw_service.admin add-credit --key-id 1 --usd 5
+uv run pytest -q
+uvx ruff check . && uv run --with mypy mypy --strict src
+```
+
+The database is `vw_service.sqlite3` in the working directory unless `VW_DB_PATH` (or `--db` for the
+admin CLI) says otherwise. Run a single process: the job backend lives in process memory.
+
+## Units
+
+- `charged`, `fee`, `max_price`, `balance` and every price are integer micro-dollars (1 USD = 1000000).
+  Credit and charges are never floats.
+- `model_cost_usd` is what the model calls really cost, as a JSON number in USD. It is tracked internally
+  in integer nano-dollars because one call costs far less than a micro-dollar. It is reported for
+  comparison and is not what the caller pays.
+- `fee` is the whole fee kept by the operator for the job. Half of it is already inside `charged`; the
+  other half was taken from what the providers received.
+
+## Endpoints
+
+Errors always have the shape `{"error": {"code": "...", "message": "...", ...}}`. Every response carries
+an `X-Request-Id` header. `POST` bodies need a `Content-Length` and are limited in size (413).
+
+### GET /healthz
+
+```
+curl -s http://127.0.0.1:8000/healthz
+{"status":"ok","version":"0.1.0","mode":"recorded","providers_ready":true}
+```
+
+`providers_ready` is false when recorded mode cannot find its data; the answering endpoints then
+return 503 `providers_unavailable`.
+
+### GET /v1/info
+
+Mode, model names, the placeholder prices and the limits, for an onboarding page.
+
+```
+curl -s http://127.0.0.1:8000/v1/info
+```
+
+### GET /v1/examples?limit=6&offset=0
+
+A slice of the recorded tasks: `{mode, total, examples: [{id, task_type, prompt, expected}]}`. In
+recorded mode these are the only prompts the service answers. `limit` is 1..50. Empty in live mode.
+
+```
+curl -s "http://127.0.0.1:8000/v1/examples?limit=2"
+```
+
+### POST /v1/try
+
+One job, no key, for the onboarding page. Body: `{"prompt": "...", "task_class": "default",
+"max_price": null}`. Same response as `/v1/answers`, plus `"billed": false` and
+`"trial": {"runs_left_today": N}`. `charged` is what a key would have been charged; nobody is.
+
+Limits: 5 runs per address per UTC day (429 `trial_limit_reached`), a shared daily budget of real model
+cost across all unkeyed use (429 `trial_budget_exhausted`, "the shared trial budget for today is used
+up"), and the prompt length cap (422 `prompt_too_long`). A prompt the service cannot answer does not
+use up a run.
+
+```
+curl -s -X POST http://127.0.0.1:8000/v1/try -H 'Content-Type: application/json' -d @prompt.json
+{"answer":"6997","status":"resolved","providers":[{"name":"google-gemma-3-27b-it","role":"low_cost","answered":true,"matched_final":false},{"name":"openai-gpt-6-luna","role":"low_cost","answered":true,"matched_final":false},{"name":"claude-sonnet-5-5","role":"trusted","answered":true,"matched_final":true}],"charged":101000,"fee":2000,"receipt_id":"rcpt_...","model_cost_usd":0.004371,"baseline":{"trusted_model_cost_usd":0.003784},"billed":false,"trial":{"runs_left_today":4}}
+```
+
+(`prompt.json` holds `{"prompt": "<text of a recorded example>"}`; the prompts contain newlines, so a
+file is easier than quoting them in the shell.)
+
+### POST /v1/answers
+
+One job, billed to the key. Needs `Authorization: Bearer <key>`.
+
+| Field | Meaning |
+|---|---|
+| `prompt` | the task; up to `VW_MAX_PROMPT_CHARS` characters |
+| `task_class` | optional, default `"default"`; lower-case name matching `^[a-z0-9][a-z0-9_.-]{0,31}$`. Provider records are kept per class |
+| `max_price` | optional; the most the job may cost, in micro-dollars. It is the job's budget and must cover both low-cost providers and the trusted one with fees (`required_budget` in `/v1/info`), as the SPEC requires. Default: exactly that amount |
+
+The key must hold the whole budget before the job runs (402 `insufficient_credit`, with `balance` and
+`required`), but is debited only what the job charged: both low-cost prices on agreement, the trusted
+price plus any low-cost provider that matched it on escalation, and nothing for `no_answer`.
+
+```
+curl -s -X POST http://127.0.0.1:8000/v1/answers -H "Authorization: Bearer $VW_KEY" \
+  -H 'Content-Type: application/json' -d @prompt.json
+{"answer":"95095","status":"agreed","providers":[{"name":"google-gemma-3-27b-it","role":"low_cost","answered":true,"matched_final":true},{"name":"openai-gpt-6-luna","role":"low_cost","answered":true,"matched_final":true}],"charged":20200,"fee":400,"receipt_id":"rcpt_...","model_cost_usd":0.00054662,"baseline":{"trusted_model_cost_usd":0.00463},"billed":true}
+```
+
+`status` is `agreed`, `resolved` (settled by the trusted model) or `no_answer`. `providers` lists the
+models that were asked; the trusted model appears only when the job escalated.
+`baseline.trusted_model_cost_usd` is what the trusted model alone costs on this task; it is known in
+recorded mode and `null` in live mode. Other errors: 401 `missing_api_key` /
+`invalid_api_key`, 422 `not_a_recorded_example` ("this demo build only answers the recorded example
+tasks"), 422 `max_price_too_low`, 429 `rate_limited`, 503 `upstream_budget_exhausted` (live mode).
+
+### POST /v1/evaluations and GET /v1/evaluations/{id}
+
+"See it on your own data." Upload a JSON list of `{"prompt", "expected"}` (1..50 items), or
+`{"items": [...], "task_class": "..."}`. Returns 202 with an id; the items run as a background job.
+
+```
+curl -s -X POST http://127.0.0.1:8000/v1/evaluations -H "Authorization: Bearer $VW_KEY" \
+  -H 'Content-Type: application/json' -d @items.json
+{"id":"eval_...","status":"queued","items_total":8,"answerable":8,"status_url":"/v1/evaluations/eval_..."}
+
+curl -s http://127.0.0.1:8000/v1/evaluations/eval_... -H "Authorization: Bearer $VW_KEY"
+```
+
+The result has `status` (`queued`, `running`, `done`, `failed`), `items_done`, and when done:
+
+- `summary`: `items`, `evaluated`, `skipped`, and for each of `pipeline`, `trusted_alone` and
+  `low_cost_alone` the `correct` count, `accuracy` (over evaluated items) and `model_cost_usd`. The
+  pipeline also has `charged`, `fee` and counts of `agreed`, `resolved`, `no_answer`.
+- `rows`: per item the SHA-256 and length of the prompt (not the prompt), the canonical `expected`,
+  the pipeline's `status`, `answer`, `correct`, the models it asked, `charged`, `receipt_id`, and what the
+  trusted model alone and the one low-cost model alone answered and cost.
+
+An answer is correct when its canonical form equals the canonical form of `expected` exactly (SPEC
+section 1); no answer counts as wrong. `low_cost_alone` is one fixed model (`VW_BASELINE_LOW_COST_MODEL`,
+default the first of the pool), not a model picked after seeing the results.
+
+With a key, every item is a normal billed job. Without a key, one upload uses one of the address's
+trial runs and every item's model cost counts against the shared trial budget; items that no longer fit
+are returned as `skipped` with a `skip_reason`. Items the service cannot answer are skipped too, and
+the upload is refused (422) only if none can be answered. An evaluation started with a key can only be
+read with that key; one started without is readable by anyone who has its id.
+
+### GET /v1/receipts/{id}
+
+The stored record of one job: `status`, canonical `answer` and `answer_hash`, each asked provider's
+`canonical_answer`, `matched_final`, `charged` and `paid`, plus `budget`, `charged`, `fee`, `refund`,
+`model_cost_usd`, `spec_hash` (keccak256 of the prompt) and `prompt_chars`. The prompt is not stored.
+Receipts of keyed jobs need that key (404 otherwise); trial receipts are readable by id.
+
+```
+curl -s http://127.0.0.1:8000/v1/receipts/rcpt_... -H "Authorization: Bearer $VW_KEY"
+```
+
+### GET /v1/account
+
+```
+curl -s http://127.0.0.1:8000/v1/account -H "Authorization: Bearer $VW_KEY"
+{"key_id":1,"label":"demo","created_at":1797354324,"balance":4959600,"balance_usd":"4.959600","unit":"micro-dollars (1 USD = 1000000)","usage":{"answers":2,"by_status":{"agreed":2,"resolved":0,"no_answer":0},"credited_total":5000000,"charged_total":40400}}
+```
+
+## Configuration
+
+Read once from the environment the process is started with. The service reads no `.env` file and never
+writes to the environment.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `VW_MODE` | `recorded` | `recorded` or `live`. Live must be asked for explicitly |
+| `VW_DB_PATH` | `vw_service.sqlite3` | SQLite file |
+| `AGENT_ECONOMY_DIR` | sibling `agent-economy` | read by `vw_client.replay`: where the recorded calls live |
+| `VW_RECORDED_LOW_COST_MODELS` | the client replay's pool of three | recorded mode: comma-separated recorded model names forming the low-cost pool |
+| `VW_BASELINE_LOW_COST_MODEL` | first of the pool | the model used for "one low-cost model alone" in evaluations |
+| `VW_PRICE_LOW_COST_MICRO` | `10000` | PLACEHOLDER price per accepted low-cost answer, micro-dollars |
+| `VW_PRICE_TRUSTED_MICRO` | `100000` | PLACEHOLDER price when the trusted provider settles a job |
+| `VW_FEE_BPS` | `200` | PLACEHOLDER total fee in basis points, split evenly between caller and provider (0..2000) |
+| `VW_TRIAL_RUNS_PER_IP_PER_DAY` | `5` | unkeyed runs per address per UTC day |
+| `VW_TRIAL_DAILY_SPEND_CAP_USD` | `1.00` | real model cost all unkeyed use may reach per UTC day |
+| `VW_MAX_PROMPT_CHARS` | `4000` | prompt length cap |
+| `VW_MAX_BODY_BYTES` | `524288` | request body cap |
+| `VW_EVAL_MAX_ITEMS` | `50` | items per evaluation upload |
+| `VW_RATE_PER_KEY_PER_MINUTE` | `120` | fixed one-minute window per key |
+| `VW_RATE_PER_IP_PER_MINUTE` | `60` | fixed one-minute window per address, all `/v1` routes |
+| `VW_CORS_ORIGINS` | none | comma-separated origins allowed to call from a browser |
+| `VW_BEHIND_PROXY` | off | trust `X-Forwarded-For`; only set when a proxy you run always sets it |
+| `VW_TRUSTED_PROXY_HOPS` | `1` | how many proxies append to `X-Forwarded-For`; the address that many from the right is used |
+
+Live mode only (`VW_MODE=live`). The service refuses to start if `VW_LIVE_DAILY_SPEND_CAP_USD` or any
+other variable without a default is missing.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `VW_LIVE_DAILY_SPEND_CAP_USD` | none, required | upstream spend allowed per UTC day, all callers together |
+| `VW_LIVE_REQUEST_SPEND_CAP_USD` | `0.05` | upstream spend allowed for one prompt |
+| `VW_LIVE_BASE_URL` | required | OpenAI-compatible base URL (https; http only for loopback) |
+| `VW_LIVE_API_KEY` | required | upstream key |
+| `VW_LIVE_LOW_COST_MODELS` | required | comma-separated, at least two |
+| `VW_LIVE_TRUSTED_MODEL` | required | must not be in the low-cost list |
+| `VW_LIVE_LOW_COST_USD_PER_MTOK_IN` / `_OUT` | required | low-cost model price per million tokens |
+| `VW_LIVE_TRUSTED_USD_PER_MTOK_IN` / `_OUT` | required | trusted model price per million tokens |
+| `VW_LIVE_MAX_TOKENS` | `1024` | output allowance per call |
+
+Before each live call its worst case is bounded from above (prompt bytes counted as tokens plus the
+whole output allowance) and the call is refused if that could pass either cap. Afterwards the cost from
+the reported token usage is booked; if usage is missing or the call failed after it was sent, the worst
+case is booked.
+
+## What is real and what is a placeholder
+
+Real:
+
+- The job logic and money rules: `vw_client.run_job` on `MemoryBackend`, unchanged.
+- Recorded mode's answers and `model_cost_usd`: actual outputs and actual per-call cost of the models in
+  the agent-economy experiment (180 synthetic tasks of three types). Nothing is generated at request time.
+- Keys (only the SHA-256 is stored), the credit ledger with a balance that cannot go below zero,
+  receipts, the trial limits, rate limits and the size limits.
+
+Placeholder:
+
+- Prices and the fee. `VW_PRICE_*` and `VW_FEE_BPS` are made-up numbers; with the defaults a job costs
+  0.0202 USD on agreement and 0.1010 to 0.1111 USD when the trusted model settles it, far above the
+  model cost. Do not read margins off them.
+- Payments. `payments.py` defines `PaymentProvider` and one implementation, `ManualPayments`, which is
+  what `admin add-credit` uses. There is no checkout and no payment processor.
+- Signup. Keys come from the admin CLI.
+- "Providers" are model names inside one process, not independent parties. Commit and reveal happen
+  inside the in-memory backend; nothing is on a chain.
+- Live mode. Implemented and tested against a mocked HTTP transport only. It has never made a real call.
+
+## Not done
+
+- No checkout, no self-serve signup, no refunds, no invoices, no key rotation beyond `revoke-key`.
+- Recorded mode answers 180 fixed prompts and nothing else.
+- The pool and pairing are the SPEC's default: a random pair from the top three low-cost providers of one
+  task class. On the recorded tasks that pair disagrees often, so most jobs are settled by the trusted
+  model and cost close to using it alone. The better per-task-type pairing that the top-level README
+  quotes is not implemented here.
+- One process only. The backend, provider records and job ids live in memory and are lost on restart;
+  the memory backend keeps every job for the life of the process. All jobs run one at a time behind a
+  lock, so live mode would be slow under load. Credit is checked and debited under that lock; two
+  processes on one database could overdraw the hold check (never the balance itself).
+- Evaluations run in the request worker's background queue, not a durable job queue. A restart marks
+  unfinished ones as failed. Items already billed stay billed.
+- Live mode: no retries, no streaming, no timeouts beyond the HTTP client's, one upstream endpoint for all
+  models, one price for all low-cost models, and evaluations make up to two extra unbilled calls per item
+  for the single-model baselines.
+- The key holder must have the full budget (all three providers) in credit even though no job can charge
+  that much.
+- No prompt encryption. Prompts are held in memory for the request and not stored or logged, but in
+  live mode they go to the upstream provider in the clear.
+- Rate limiting is a fixed window in SQLite with one write per request. Addresses are stored as SHA-256
+  hashes, which is weak protection for IPv4.
+- Answers are compared exactly after canonicalisation: `6997.` and `6997` are different answers.
+- No audit sampling, no batched lane, no chain backend, no metrics endpoint, no deployment files, no
+  external review.
+
+## Licence
+
+GPL-3.0-only; see `../LICENSE`.

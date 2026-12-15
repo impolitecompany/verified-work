@@ -1,0 +1,481 @@
+"""The HTTP API. `uvicorn vw_service.app:app` builds the app from the process environment on first use.
+
+No `from __future__ import annotations` here: FastAPI has to resolve the dependency aliases that are
+defined inside `create_app`, which only works when annotations are evaluated where they are written.
+"""
+
+import logging
+import os
+import random
+import secrets
+import time
+from typing import Annotated, Any
+
+from fastapi import BackgroundTasks, Depends, FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from vw_client.canonical import canonical
+
+from . import __version__
+from .config import Settings, micro_to_usd_str, nano_to_usd
+from .errors import ApiError, error_body
+from .evaluations import EvalItem, new_evaluation_id, run_evaluation
+from .logs import configure, log
+from .pipeline import JobReport, Pipeline
+from .providers import LiveProviders, Providers, ProvidersUnavailable, RecordedProviders
+from .store import DAY, KeyRow, Store, subject_for_ip
+
+logger = logging.getLogger("vw_service")
+MINUTE = 60
+TASK_CLASS_PATTERN = r"^[a-z0-9][a-z0-9_.-]{0,31}$"
+
+
+class AnswerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prompt: str = Field(min_length=1)
+    task_class: str = Field(default="default", pattern=TASK_CLASS_PATTERN)
+    max_price: int | None = Field(default=None, gt=0, description="most the caller will pay, integer micro-dollars")
+
+
+class EvalItemIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prompt: str = Field(min_length=1)
+    expected: str = Field(min_length=1)
+
+
+class EvaluationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[EvalItemIn]
+    task_class: str = Field(default="default", pattern=TASK_CLASS_PATTERN)
+
+
+class Envelope:
+    """Outermost ASGI layer: request id, body size limit, one JSON log line per request (no bodies)."""
+
+    def __init__(self, app: ASGIApp, max_body_bytes: int) -> None:
+        self.app = app
+        self.max_body_bytes = max_body_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request_id = secrets.token_hex(8)
+        scope.setdefault("state", {})["request_id"] = request_id
+        started = time.monotonic()
+        status = 0
+        headers = {name.decode("latin-1"): value.decode("latin-1") for name, value in scope["headers"]}
+        length = headers.get("content-length")
+
+        async def tagged_send(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = int(message["status"])
+                message.setdefault("headers", []).append((b"x-request-id", request_id.encode()))
+            await send(message)
+
+        refusal: tuple[int, str, str] | None = None
+        if scope["method"] in ("POST", "PUT", "PATCH"):
+            if length is None or not length.isdigit():
+                refusal = (411, "length_required", "send a Content-Length header; chunked bodies are not accepted")
+            elif int(length) > self.max_body_bytes:
+                refusal = (413, "body_too_large", f"request body is limited to {self.max_body_bytes} bytes")
+        if refusal is not None:
+            response = JSONResponse(error_body(refusal[1], refusal[2]), status_code=refusal[0])
+            await response(scope, receive, tagged_send)
+        else:
+            await self.app(scope, receive, tagged_send)
+        log(
+            logger,
+            "request",
+            request_id=request_id,
+            method=scope["method"],
+            path=scope["path"],
+            status=status,
+            body_bytes=int(length) if length and length.isdigit() else 0,
+            ms=round((time.monotonic() - started) * 1000, 1),
+        )
+
+
+def build_providers(settings: Settings, store: Store) -> tuple[Providers | None, str]:
+    """(providers, reason they are unavailable). Live mode is only ever built when explicitly configured."""
+    if settings.mode == "live":
+        assert settings.live is not None  # Settings refuses live mode without it
+
+        class _Meter:
+            def spent_today(self) -> int:
+                return store.spend_today("live")
+
+            def add(self, nano: int) -> None:
+                store.spend_add("live", nano)
+
+        return LiveProviders(settings.live, _Meter()), ""
+    try:
+        return RecordedProviders.load(low_cost_models=settings.recorded_low_cost_models or None), ""
+    except ProvidersUnavailable as error:
+        return None, str(error)
+
+
+_DEFAULT: Any = object()
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    providers: Providers | None = _DEFAULT,
+    rng: random.Random | None = None,
+) -> FastAPI:
+    """`providers` and `rng` are injection points for tests; by default both follow `settings`."""
+    configure()
+    settings = settings or Settings.from_env(os.environ)
+    store = Store(settings.db_path)
+    store.fail_interrupted_evaluations()
+    reason = ""
+    if providers is _DEFAULT:
+        providers, reason = build_providers(settings, store)
+    pipeline = Pipeline(settings, store, providers, reason, rng)
+    log(logger, "startup", mode=settings.mode, providers_ready=providers is not None, version=__version__)
+
+    app = FastAPI(title="Verified work market API", version=__version__)
+    app.state.settings = settings
+    app.state.store = store
+    app.state.pipeline = pipeline
+    if settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(settings.cors_origins),
+            allow_methods=["GET", "POST"],
+            allow_headers=["Authorization", "Content-Type"],
+        )
+    app.add_middleware(Envelope, max_body_bytes=settings.max_body_bytes)
+
+    # ---- errors ------------------------------------------------------------------------
+
+    @app.exception_handler(ApiError)
+    async def _api_error(request: Request, error: ApiError) -> JSONResponse:
+        return JSONResponse(error.body(), status_code=error.status, headers=error.headers())
+
+    @app.exception_handler(RequestValidationError)
+    async def _invalid(request: Request, error: RequestValidationError) -> JSONResponse:
+        # Field locations and messages only: the rejected input is never echoed or logged.
+        fields = [{"field": ".".join(str(p) for p in e["loc"]), "problem": str(e["msg"])} for e in error.errors()]
+        return JSONResponse(error_body("invalid_request", "the request is not valid", fields=fields), status_code=422)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error(request: Request, error: StarletteHTTPException) -> JSONResponse:
+        code = {404: "not_found", 405: "method_not_allowed"}.get(error.status_code, "http_error")
+        return JSONResponse(error_body(code, str(error.detail)), status_code=error.status_code)
+
+    @app.exception_handler(Exception)
+    async def _crash(request: Request, error: Exception) -> JSONResponse:
+        frame = error.__traceback__
+        while frame is not None and frame.tb_next is not None:
+            frame = frame.tb_next
+        where = f"{frame.tb_frame.f_code.co_filename}:{frame.tb_lineno}" if frame is not None else ""
+        log(logger, "internal_error", request_id=_request_id(request), error_type=type(error).__name__, where=where)
+        return JSONResponse(
+            error_body("internal_error", "internal error", request_id=_request_id(request)), status_code=500
+        )
+
+    # ---- request helpers ---------------------------------------------------------------
+
+    def _request_id(request: Request) -> str:
+        return str(getattr(request.state, "request_id", ""))
+
+    def client_ip(request: Request) -> str:
+        """The peer address, or the forwarded one only when configured as being behind a proxy."""
+        if settings.behind_proxy:
+            hops = [part.strip() for part in request.headers.get("x-forwarded-for", "").split(",") if part.strip()]
+            # Each trusted proxy appends the address it saw; anything left of that is client-supplied.
+            if len(hops) >= settings.trusted_proxy_hops:
+                return hops[-settings.trusted_proxy_hops]
+        return request.client.host if request.client else "unknown"
+
+    def _seconds_left(window: int) -> int:
+        return window - store.now() % window
+
+    def limit_ip(request: Request) -> str:
+        subject = subject_for_ip(client_ip(request))
+        if not store.window_hit("ip", subject, MINUTE, settings.rate_per_ip_per_minute):
+            raise ApiError(
+                429, "rate_limited", "too many requests from this address", retry_after=_seconds_left(MINUTE)
+            )
+        return subject
+
+    def _key_from(request: Request) -> KeyRow | None:
+        header = request.headers.get("authorization")
+        if header is None:
+            return None
+        scheme, _, raw_key = header.partition(" ")
+        key = store.find_key(raw_key.strip()) if scheme.lower() == "bearer" and raw_key.strip() else None
+        if key is None:
+            raise ApiError(401, "invalid_api_key", "the API key is not valid")
+        if not store.window_hit("key", str(key.id), MINUTE, settings.rate_per_key_per_minute):
+            raise ApiError(429, "rate_limited", "too many requests for this key", retry_after=_seconds_left(MINUTE))
+        return key
+
+    def optional_key(request: Request, _: Annotated[str, Depends(limit_ip)]) -> KeyRow | None:
+        return _key_from(request)
+
+    def require_key(request: Request, _: Annotated[str, Depends(limit_ip)]) -> KeyRow:
+        key = _key_from(request)
+        if key is None:
+            raise ApiError(401, "missing_api_key", "send the API key as 'Authorization: Bearer <key>'")
+        return key
+
+    IpSubject = Annotated[str, Depends(limit_ip)]
+    Key = Annotated[KeyRow, Depends(require_key)]
+    MaybeKey = Annotated[KeyRow | None, Depends(optional_key)]
+
+    def check_prompt(prompt: str, field: str = "prompt") -> None:
+        if len(prompt) > settings.max_prompt_chars:
+            raise ApiError(
+                422,
+                "prompt_too_long",
+                f"{field} is limited to {settings.max_prompt_chars} characters",
+                chars=len(prompt),
+                limit=settings.max_prompt_chars,
+            )
+
+    def trial_budget_or_429() -> None:
+        if not pipeline.trial_budget_left():
+            raise ApiError(
+                429,
+                "trial_budget_exhausted",
+                "the shared trial budget for today is used up; get an API key and credit to keep going",
+                retry_after=_seconds_left(DAY),
+            )
+
+    def take_trial_run(subject: str) -> int:
+        """Counts one trial run for this address or raises 429. Returns the runs left today."""
+        limit = settings.trial_runs_per_ip_per_day
+        if not store.window_hit("trial", subject, DAY, limit):
+            raise ApiError(
+                429,
+                "trial_limit_reached",
+                f"this address has used its {limit} trial runs for today; get an API key and credit to keep going",
+                retry_after=_seconds_left(DAY),
+                limit=limit,
+            )
+        return limit - store.window_count("trial", subject, DAY)
+
+    def answer_body(report: JobReport) -> dict[str, Any]:
+        baseline = report.trusted_baseline_nano
+        return {
+            "answer": report.answer,
+            "status": report.status,
+            "providers": [
+                {"name": p.name, "role": p.role, "answered": p.answered, "matched_final": p.matched_final}
+                for p in report.providers
+            ],
+            "charged": report.charged,
+            "fee": report.fee,
+            "receipt_id": report.receipt_id,
+            "model_cost_usd": nano_to_usd(report.model_cost_nano),
+            "baseline": {"trusted_model_cost_usd": None if baseline is None else nano_to_usd(baseline)},
+            "billed": report.billed,
+        }
+
+    def log_job(request: Request, report: JobReport, key_id: int | None) -> None:
+        log(
+            logger,
+            "job",
+            request_id=_request_id(request),
+            receipt_id=report.receipt_id,
+            job_id=report.job_id,
+            key_id=key_id,
+            status=report.status,
+            prompt_chars=report.prompt_chars,
+            charged=report.charged if report.billed else 0,
+            model_cost_nano=report.model_cost_nano,
+        )
+
+    # ---- routes ------------------------------------------------------------------------
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, Any]:
+        return {"status": "ok", "version": __version__, "mode": settings.mode, "providers_ready": providers is not None}
+
+    @app.get("/v1/info")
+    def info(_: IpSubject) -> dict[str, Any]:
+        """What an onboarding page needs to describe the service: mode, placeholder prices, limits."""
+        pricing = settings.pricing
+        return {
+            "mode": settings.mode,
+            "providers_ready": providers is not None,
+            "low_cost_models": list(providers.low_cost_models) if providers else [],
+            "trusted_model": providers.trusted_model if providers else None,
+            "pricing": {
+                "unit": "micro-dollars (1 USD = 1000000)",
+                "placeholder": True,
+                "low_cost_price": pricing.low_cost_price,
+                "trusted_price": pricing.trusted_price,
+                "fee_bps": pricing.fee_bps,
+                "required_budget": pricing.required_budget,
+            },
+            "limits": {
+                "max_prompt_chars": settings.max_prompt_chars,
+                "eval_max_items": settings.eval_max_items,
+                "trial_runs_per_ip_per_day": settings.trial_runs_per_ip_per_day,
+                "trial_daily_spend_cap_usd": nano_to_usd(settings.trial_daily_spend_cap_nano),
+            },
+        }
+
+    @app.get("/v1/examples")
+    def examples(
+        _: IpSubject,
+        limit: Annotated[int, Query(ge=1, le=50)] = 6,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> dict[str, Any]:
+        found = providers.examples(limit, offset) if providers is not None else []
+        total = len(providers) if isinstance(providers, RecordedProviders) else 0
+        return {
+            "mode": settings.mode,
+            "total": total,
+            "examples": [
+                {"id": e.id, "task_type": e.task_type, "prompt": e.prompt, "expected": e.expected} for e in found
+            ],
+        }
+
+    @app.post("/v1/answers")
+    def answers(request: Request, body: AnswerRequest, key: Key) -> dict[str, Any]:
+        check_prompt(body.prompt)
+        calls = pipeline.begin(body.prompt)
+        report = pipeline.run(calls, task_class=body.task_class, max_price=body.max_price, key_id=key.id)
+        log_job(request, report, key.id)
+        return answer_body(report)
+
+    @app.post("/v1/try")
+    def try_it(request: Request, body: AnswerRequest, subject: IpSubject) -> dict[str, Any]:
+        check_prompt(body.prompt)
+        with pipeline.lock:
+            trial_budget_or_429()
+            calls = pipeline.begin(body.prompt)  # an unanswerable prompt does not use up a trial run
+            pipeline.budget_for(body.max_price)
+            runs_left = take_trial_run(subject)
+            try:
+                report = pipeline.run(calls, task_class=body.task_class, max_price=body.max_price, key_id=None)
+            finally:
+                pipeline.book_trial_spend(calls)
+        log_job(request, report, None)
+        return answer_body(report) | {"trial": {"runs_left_today": runs_left}}
+
+    @app.post("/v1/evaluations", status_code=202)
+    def create_evaluation(
+        body: list[EvalItemIn] | EvaluationRequest, background: BackgroundTasks, key: MaybeKey, subject: IpSubject
+    ) -> dict[str, Any]:
+        raw_items = body if isinstance(body, list) else body.items
+        task_class = "default" if isinstance(body, list) else body.task_class
+        if not 1 <= len(raw_items) <= settings.eval_max_items:
+            raise ApiError(
+                422,
+                "bad_item_count",
+                f"send between 1 and {settings.eval_max_items} items",
+                items=len(raw_items),
+                limit=settings.eval_max_items,
+            )
+        for index, item in enumerate(raw_items):
+            check_prompt(item.prompt, f"items[{index}].prompt")
+            if len(item.expected) > settings.max_expected_chars or not canonical(item.expected):
+                raise ApiError(
+                    422,
+                    "bad_expected",
+                    f"items[{index}].expected must be a non-empty answer of at most "
+                    f"{settings.max_expected_chars} characters",
+                )
+        items = [EvalItem(item.prompt, item.expected) for item in raw_items]
+        with pipeline.lock:
+            answerable = 0
+            refusal: ApiError | None = None
+            for entry in items:
+                try:
+                    pipeline.begin(entry.prompt)
+                    answerable += 1
+                except ApiError as error:
+                    refusal = error
+            if answerable == 0 and refusal is not None:
+                raise refusal
+            if key is None:
+                trial_budget_or_429()
+                take_trial_run(subject)  # one upload is one trial run; the spend cap is checked again per item
+            else:
+                pipeline.check_funds(key.id, pipeline.budget_for(None))
+            evaluation_id = new_evaluation_id()
+            store.create_evaluation(evaluation_id, None if key is None else key.id, len(items))
+        background.add_task(
+            run_evaluation,
+            pipeline,
+            evaluation_id,
+            items,
+            task_class=task_class,
+            key_id=None if key is None else key.id,
+        )
+        log(logger, "evaluation_queued", evaluation_id=evaluation_id, items=len(items), key_id=key.id if key else None)
+        return {
+            "id": evaluation_id,
+            "status": "queued",
+            "items_total": len(items),
+            "answerable": answerable,
+            "status_url": f"/v1/evaluations/{evaluation_id}",
+        }
+
+    def _owned(owner: int | None, key: KeyRow | None, what: str) -> None:
+        """Records made with a key are only shown to that key. Trial records are reachable by their random id."""
+        if owner is not None and (key is None or key.id != owner):
+            raise ApiError(404, "not_found", f"no such {what}")
+
+    @app.get("/v1/evaluations/{evaluation_id}")
+    def get_evaluation(evaluation_id: str, key: MaybeKey) -> dict[str, Any]:
+        row = store.get_evaluation(evaluation_id)
+        if row is None:
+            raise ApiError(404, "not_found", "no such evaluation")
+        _owned(row.key_id, key, "evaluation")
+        result = row.result or {}
+        return {
+            "id": row.id,
+            "status": row.status,
+            "items_total": row.items_total,
+            "items_done": row.items_done,
+            "created_at": row.created_at,
+            "finished_at": row.finished_at,
+            "error": row.error,
+            "summary": result.get("summary"),
+            "rows": result.get("rows"),
+        }
+
+    @app.get("/v1/receipts/{receipt_id}")
+    def get_receipt(receipt_id: str, key: MaybeKey) -> dict[str, Any]:
+        found = store.get_receipt(receipt_id)
+        if found is None:
+            raise ApiError(404, "not_found", "no such receipt")
+        _owned(found[0], key, "receipt")
+        return found[1]
+
+    @app.get("/v1/account")
+    def account(key: Key) -> dict[str, Any]:
+        current = store.get_key(key.id)
+        assert current is not None
+        return {
+            "key_id": current.id,
+            "label": current.label,
+            "created_at": current.created_at,
+            "balance": current.balance_micro,
+            "balance_usd": micro_to_usd_str(current.balance_micro),
+            "unit": "micro-dollars (1 USD = 1000000)",
+            "usage": store.usage(current.id),
+        }
+
+    return app
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy `app`, so importing this module (tests, the admin CLI) opens no database and loads no data."""
+    if name == "app":
+        instance = create_app()
+        globals()["app"] = instance
+        return instance
+    raise AttributeError(name)
