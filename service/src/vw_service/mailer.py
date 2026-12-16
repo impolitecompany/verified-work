@@ -5,7 +5,8 @@ VW_DEV_MODE=1) writes the message kind and the link to the log at INFO, never th
 link or token is never logged, only the message kind. `NullMailer` sends nothing: with no mailer configured,
 signup and sign-in are off and credit notices are only logged. `HttpMailer` posts the message as JSON to a
 transactional email API whose URL and key come from configuration; which provider sits behind that URL is
-the operator's choice. Nothing here retries: a signup whose mail could not be sent is refused and can be
+the operator's choice. `SesMailer` sends through Amazon SES (API v2, SendEmail) with credentials from
+boto3's default chain, so on AWS no email secret exists at all. Nothing here retries: a signup whose mail could not be sent is refused and can be
 sent again; a credit notice that could not be sent is logged.
 """
 
@@ -17,7 +18,7 @@ import os
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from .config import ConfigError, SignupSettings
@@ -101,8 +102,49 @@ class HttpMailer:
         log(logger, "mail", kind=message.kind)
 
 
+class SesMailer:
+    """Sends a plain-text message through Amazon SES v2. `client` is an injection point for tests; by
+    default a boto3 `sesv2` client in `region` (boto3's default region when empty)."""
+
+    def __init__(self, sender: str, reply_to: str = "", region: str = "", client: Any = None) -> None:
+        if not sender:
+            raise ConfigError("VW_MAIL_FROM is not set")
+        if client is None:
+            try:
+                import boto3  # type: ignore[import-not-found,import-untyped,unused-ignore]  # optional, as for KMS signing
+            except ImportError as error:
+                raise ConfigError("VW_MAILER=ses needs boto3 (the kms extra of vw-client)") from error
+            client = boto3.client("sesv2", region_name=region or None)
+        self._client, self._from, self._reply_to = client, sender, reply_to
+
+    def __repr__(self) -> str:
+        return "SesMailer(<sender>)"
+
+    def send(self, message: Message) -> None:
+        request: dict[str, Any] = {
+            "FromEmailAddress": self._from,
+            "Destination": {"ToAddresses": [message.to]},
+            "Content": {
+                "Simple": {
+                    "Subject": {"Data": message.subject, "Charset": "UTF-8"},
+                    "Body": {"Text": {"Data": message.text, "Charset": "UTF-8"}},
+                }
+            },
+        }
+        if self._reply_to:
+            request["ReplyToAddresses"] = [self._reply_to]
+        try:
+            self._client.send_email(**request)
+        except Exception as error:  # noqa: BLE001 - any SES or network failure is a failed send
+            log(logger, "mail_failed", kind=message.kind, error_type=type(error).__name__)
+            raise MailError(type(error).__name__) from None
+        log(logger, "mail", kind=message.kind)
+
+
 def mailer_from(settings: SignupSettings, env: Mapping[str, str] | None = None) -> Mailer:
     env = os.environ if env is None else env
+    if settings.mailer == "ses":
+        return SesMailer(settings.mail_from, settings.mail_reply_to, settings.ses_region)
     if settings.mailer == "http":
         return HttpMailer(settings.mail_api_url, env.get(settings.mail_api_key_env, ""), settings.mail_from)
     if settings.mailer == "log":

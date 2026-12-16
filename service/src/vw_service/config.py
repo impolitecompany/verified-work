@@ -239,7 +239,7 @@ class BenchmarkSettings:
 
 
 BILLING_MODES = ("contract", "per_job")
-MAILERS = ("none", "log", "http")
+MAILERS = ("none", "log", "http", "ses")
 
 
 @dataclass(frozen=True)
@@ -303,13 +303,16 @@ class SignupSettings:
     keys_per_account: int = 20  # active keys one account may hold
     session_seconds: int = 7 * 86_400  # how long a browser session lasts
     denylist_path: str = ""  # one blocked domain per line; empty: the list shipped with the package
-    # "none": no email, so no signup and no sign-in; "http": a transactional email API; "log": the link is
-    # written to the log, accepted only with dev_mode (VW_DEV_MODE=1), because a link is a bearer token.
+    # "none": no email, so no signup and no sign-in; "http": a transactional email API; "ses": Amazon SES,
+    # with AWS credentials from boto3's default chain (the task role); "log": the link is written to the
+    # log, accepted only with dev_mode (VW_DEV_MODE=1), because a link is a bearer token.
     mailer: str = "none"
     dev_mode: bool = False
     mail_api_url: str = field(default="", repr=False)
     mail_api_key_env: str = "VW_MAIL_API_KEY"  # the NAME of the variable holding the email API key
     mail_from: str = ""
+    mail_reply_to: str = ""  # optional Reply-To, e.g. a support inbox on another domain
+    ses_region: str = ""  # the SES region; empty: boto3's default region
 
     @property
     def enabled(self) -> bool:
@@ -323,6 +326,8 @@ class SignupSettings:
             raise ConfigError("VW_MAILER=log writes sign-in links to the log and is refused outside development (VW_DEV_MODE=1)")
         if self.mailer == "http" and (not self.mail_api_url or not self.mail_from):
             raise ConfigError("VW_MAILER=http needs VW_MAIL_API_URL and VW_MAIL_FROM")
+        if self.mailer == "ses" and not self.mail_from:
+            raise ConfigError("VW_MAILER=ses needs VW_MAIL_FROM, an address on a domain verified in SES")
         if self.trial_credit_micro < 0 or self.daily_trial_grant_micro < 0 or self.daily_trial_spend_micro < 0:
             raise ConfigError("trial credit settings must not be negative")
         if self.link_seconds < 60 or self.per_ip_per_day < 1 or self.keys_per_account < 1 or self.session_seconds < 60:
@@ -565,6 +570,8 @@ class Settings:
                 mail_api_url=env.get("VW_MAIL_API_URL", "").strip(),
                 mail_api_key_env=env.get("VW_MAIL_API_KEY_ENV", "VW_MAIL_API_KEY").strip(),
                 mail_from=env.get("VW_MAIL_FROM", "").strip(),
+                mail_reply_to=env.get("VW_MAIL_REPLY_TO", "").strip(),
+                ses_region=env.get("VW_SES_REGION", "").strip(),
             ),
             shadow=ShadowSettings(
                 workers=_int(env, "VW_SHADOW_WORKERS", ShadowSettings.workers),

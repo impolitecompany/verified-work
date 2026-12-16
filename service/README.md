@@ -246,7 +246,7 @@ curl -s http://127.0.0.1:8000/v1/account -H "Authorization: Bearer $VW_KEY"
 
 ## Accounts, sessions and keys
 
-Self-service signup needs a mailer (`VW_MAILER=http`, or `log` in development); with none configured
+Self-service signup needs a mailer (`VW_MAILER=ses` or `http`, or `log` in development); with none configured
 (the default) signup and sign-in are off (`404 signup_off`) and keys come from the admin CLI. There are no
 passwords.
 
@@ -292,7 +292,7 @@ own (`VW_PUBLIC_URL`, `VW_FRONTEND_URL`) (`403 origin_not_allowed`). CORS answer
 `VW_CORS_ORIGINS`, with credentials allowed for those and no others. With `VW_FRONTEND_URL` set, the links
 in emails open `{VW_FRONTEND_URL}/verify?token=` and `{VW_FRONTEND_URL}/signin?token=`.
 
-**Mail.** `VW_MAILER=http` POSTs `{"from","to","subject","text"}` with `Authorization: Bearer` (the key read
+**Mail.** `VW_MAILER=ses` sends through Amazon SES (API v2) with credentials from boto3's default chain, from `VW_MAIL_FROM` (an address on a domain verified in SES), with an optional `VW_MAIL_REPLY_TO`; `VW_SES_REGION` picks the SES region. `VW_MAILER=http` POSTs `{"from","to","subject","text"}` with `Authorization: Bearer` (the key read
 from the variable named by `VW_MAIL_API_KEY_ENV`, default `VW_MAIL_API_KEY`) to `VW_MAIL_API_URL`. The log
 mailer writes links to the log and the service refuses to start with it unless `VW_DEV_MODE=1`. Outside it,
 no link or token is logged, only the message kind; addresses are never logged.
@@ -455,8 +455,9 @@ writes to the environment.
 | `VW_PUBLIC_URL` | `http://127.0.0.1:8000` | the service's own URL: base of links in emails without a frontend, and an allowed origin |
 | `VW_FRONTEND_URL` | none | the web frontend's URL: links in emails open it, and it is an allowed origin |
 | `VW_SIGNUP` | on | `0` turns signup and sign-in off even with a mailer |
-| `VW_MAILER` | `none` | `none` (signup off), `http`, or `log` (needs `VW_DEV_MODE=1`) |
-| `VW_MAIL_API_URL`, `VW_MAIL_FROM` | none | the email API and the sender, for `VW_MAILER=http` |
+| `VW_MAILER` | `none` | `none` (signup off), `ses`, `http`, or `log` (needs `VW_DEV_MODE=1`) |
+| `VW_MAIL_API_URL`, `VW_MAIL_FROM` | none | the email API (for `http`) and the sender (for `http` and `ses`) |
+| `VW_MAIL_REPLY_TO`, `VW_SES_REGION` | none | optional Reply-To address; SES region (default: boto3's) |
 | `VW_MAIL_API_KEY_ENV` | `VW_MAIL_API_KEY` | the variable that holds the email API key |
 | `VW_SIGNUP_LINK_SECONDS` | `3600` | how long a verification or sign-in link works |
 | `VW_SIGNUPS_PER_IP_PER_DAY` | `5` | signups per address per UTC day |

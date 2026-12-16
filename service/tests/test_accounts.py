@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from vw_service.accounts import email_key, normalise
 from vw_service.app import create_app
 from vw_service.config import ConfigError, Settings, SignupSettings
-from vw_service.mailer import HttpMailer, MailError, Message, NullMailer, mailer_from
+from vw_service.mailer import HttpMailer, MailError, Message, NullMailer, SesMailer, mailer_from
 from vw_service.sessions import COOKIE
 from vw_service.store import DAY
 
@@ -384,3 +384,41 @@ def test_the_dashboard_form_login_uses_a_session_and_never_puts_the_key_in_a_pag
     raw = operator["Authorization"].removeprefix("Bearer ")
     refused = browser.post("/dashboard", data={"key": raw}, headers=SAME_SITE)
     assert refused.status_code == 409 and refused.json()["error"]["code"] == "no_account"
+
+
+class _FakeSes:
+    def __init__(self, fail: bool = False) -> None:
+        self.requests: list[dict[str, object]] = []
+        self.fail = fail
+
+    def send_email(self, **request: object) -> dict[str, str]:
+        if self.fail:
+            raise RuntimeError("throttled")
+        self.requests.append(request)
+        return {"MessageId": "m-1"}
+
+
+def test_ses_mailer_sends_plain_text_with_reply_to_and_never_logs_the_link(caplog: pytest.LogCaptureFixture) -> None:
+    ses = _FakeSes()
+    mailer = SesMailer("Impolite <noreply@impolite.io>", reply_to="hello@impolitecompany.io", client=ses)
+    with caplog.at_level("INFO"):
+        mailer.send(Message("a@b.co", "Sign in", "Open https://x/?t=secret-token", "sign_in", "https://x/?t=secret-token"))
+    (request,) = ses.requests
+    assert request["FromEmailAddress"] == "Impolite <noreply@impolite.io>"
+    assert request["Destination"] == {"ToAddresses": ["a@b.co"]}
+    assert request["ReplyToAddresses"] == ["hello@impolitecompany.io"]
+    assert "secret-token" not in caplog.text and "a@b.co" not in caplog.text
+    assert "secret" not in repr(mailer)
+
+
+def test_ses_mailer_turns_any_failure_into_mail_error() -> None:
+    with pytest.raises(MailError):
+        SesMailer("noreply@impolite.io", client=_FakeSes(fail=True)).send(Message("a@b.co", "s", "t", "verify"))
+    request_without_reply_to = _FakeSes()
+    SesMailer("noreply@impolite.io", client=request_without_reply_to).send(Message("a@b.co", "s", "t", "verify"))
+    assert "ReplyToAddresses" not in request_without_reply_to.requests[0]
+
+
+def test_ses_mailer_needs_a_sender() -> None:
+    with pytest.raises(ConfigError):
+        SignupSettings(mailer="ses", public_url="https://api.example")
