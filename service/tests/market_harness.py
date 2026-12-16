@@ -187,6 +187,8 @@ def running_market(
             running[spec.name] = RunningProvider(spec, signer, node, access, endpoint, server, thread)
             if "trusted" in spec.roles:
                 backend.set_trusted_provider(signer.address)
+            if "mid" in spec.roles:
+                backend.set_mid_provider(signer.address)
             if register:
                 relayer.register(node.registration(endpoint), kind=spec.kind)
         market = Market(clock, backend, store, market_store, relayer, settings, running, caller, treasury, http)

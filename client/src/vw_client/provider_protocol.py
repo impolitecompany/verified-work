@@ -1,21 +1,39 @@
 """The provider protocol: what a relayer and a provider say to each other over HTTP.
 
-Version `vw-provider/1`. JSON bodies; addresses, hashes and signatures are 0x-prefixed hex; amounts
+Version `vw-provider/2` (version 1 had no mid role; its job authorizations are another format). JSON bodies; addresses, hashes and signatures are 0x-prefixed hex; amounts
 are decimal strings in the settlement token's base units. A provider is identified by the address of
-the key it signs with. The settlement messages it signs (ProviderCommit, ProviderReveal,
+the key it signs with. The settlement messages it signs (ProviderCommit, ProviderReveal, MidAnswer,
 TrustedAnswer) are the contract's and live in `settlement.py`; the two messages defined here (Quote
 and ProviderRegistration) are off-chain only and use their own EIP-712 domain, so a signature on one
 can never be replayed as a settlement message.
 
     GET  /v1/provider   who the provider is: address, roles, task classes, vendor family
     POST /v1/quote      {task_class}                                   -> a signed Quote
-    POST /v1/commit     {authorization, caller_signature, prompt, task_class}
-                                                                       -> price, commitment, ProviderCommit signature
+    POST /v1/prepare    {caller, prompt, task_class}                   -> {ready}: the provider runs its model on the
+                                                                          prompt now, before any job exists, and says
+                                                                          only whether it has a usable answer. The
+                                                                          answer itself stays private until reveal. The
+                                                                          call is unpaid and unbacked, so a provider
+                                                                          limits it (error `prepare_limit`) or does not
+                                                                          offer it (`prepare_not_offered`); a later
+                                                                          commit for the same caller and prompt uses
+                                                                          the answer already made.
+    POST /v1/commit     {authorization, caller_signature, prompt, task_class, blank_ok?}
+                                                                       -> price, commitment, ProviderCommit signature.
+                                                                          A provider with no usable answer declines
+                                                                          (error `no_answer`), so that the relayer can
+                                                                          ask another one; with `blank_ok: true` it
+                                                                          commits to a value it will never open
+                                                                          instead, for a job that has no other pair
+                                                                          (it is then "did not reveal" and not paid).
     POST /v1/reveal     {job_key, counterparty: {price, commitment, signature}}
                                                                        -> answer, answer_hash, salt, ProviderReveal signature
-    POST /v1/trusted    {authorization, caller_signature, prompt, commits: {a, b}}
-                                                                       -> answer, answer_hash, price, TrustedAnswer signature
-                                                                          over both low-cost commitments
+    POST /v1/mid        {authorization, caller_signature, prompt, commits: {a, b}}
+                                                                       -> answer, answer_hash, price, MidAnswer signature
+                                                                          over both low-cost commitments; only the
+                                                                          job's midProvider answers here
+    POST /v1/trusted    the same body                                  -> the same reply with a TrustedAnswer signature;
+                                                                          only the job's trustedProvider answers here
     POST /v1/settled    {job_key}                                      -> a hint that the job was settled; the provider
                                                                           checks the settlement itself
 
@@ -32,9 +50,9 @@ from .canonical import keccak256
 from .model import Address
 from .settlement import Domain, JobAuthorization, from_hex, to_hex, word
 
-PROTOCOL = "vw-provider/1"
+PROTOCOL = "vw-provider/2"
 MARKET_DOMAIN_NAME = "VerifiedWorkMarket"
-ROLES = ("low_cost", "trusted")
+ROLES = ("low_cost", "mid", "trusted")
 
 _DOMAIN_TYPEHASH = keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
 QUOTE_TYPE = "Quote(address provider,bytes32 taskClass,address token,uint256 price,uint256 validUntil)"
@@ -226,6 +244,8 @@ class RevealReply:
 
 @dataclass(frozen=True)
 class TrustedReply:
+    """The reply of a mid or a trusted provider: the signature is a MidAnswer or a TrustedAnswer."""
+
     job_key: bytes
     answer: str
     answer_hash: bytes
@@ -331,8 +351,18 @@ class ProviderClient:
     def quote(self, task_class: str) -> Quote:
         return self._parse(Quote.from_json, self._request("POST", "/v1/quote", {"task_class": task_class}))  # type: ignore[no-any-return]
 
-    def commit(self, auth: JobAuthorization, caller_signature: bytes, prompt: str, task_class: str) -> CommitReply:
-        body = _job_body(auth, caller_signature, prompt, task_class)
+    def prepare(self, caller: Address, prompt: str, task_class: str) -> bool:
+        """Whether the provider has a usable answer for this caller's prompt. It runs its model to find out."""
+        body = {"caller": to_hex(caller), "prompt": prompt, "task_class": task_class}
+        reply = self._request("POST", "/v1/prepare", body)
+        if not isinstance(reply.get("ready"), bool):
+            raise ProtocolError("bad_reply", "prepare must answer {ready: true|false}")
+        return bool(reply["ready"])
+
+    def commit(
+        self, auth: JobAuthorization, caller_signature: bytes, prompt: str, task_class: str, blank_ok: bool = False
+    ) -> CommitReply:
+        body = _job_body(auth, caller_signature, prompt, task_class) | ({"blank_ok": True} if blank_ok else {})
         return self._parse(CommitReply.from_json, self._request("POST", "/v1/commit", body))  # type: ignore[no-any-return]
 
     def reveal(self, job_key: bytes, counterparty: CommitReply) -> RevealReply:
@@ -346,6 +376,15 @@ class ProviderClient:
         body = _job_body(auth, caller_signature, prompt, task_class)
         body["commits"] = {"a": commit_a.to_json(), "b": commit_b.to_json()}
         return self._parse(TrustedReply.from_json, self._request("POST", "/v1/trusted", body))  # type: ignore[no-any-return]
+
+    def mid(
+        self, auth: JobAuthorization, caller_signature: bytes, prompt: str, task_class: str,
+        commit_a: CommitReply, commit_b: CommitReply,
+    ) -> TrustedReply:  # fmt: skip
+        """The mid provider's answer: the same exchange as `trusted`, signed as a MidAnswer."""
+        body = _job_body(auth, caller_signature, prompt, task_class)
+        body["commits"] = {"a": commit_a.to_json(), "b": commit_b.to_json()}
+        return self._parse(TrustedReply.from_json, self._request("POST", "/v1/mid", body))  # type: ignore[no-any-return]
 
     def settled(self, job_key: bytes) -> None:
         """Best effort: a provider that cannot be told still finds out from the settlement itself."""

@@ -15,8 +15,9 @@ from fastapi.testclient import TestClient
 from market_harness import TOKEN, Market, ProviderSpec, key, running_market
 from mpp import Challenge
 from vw_client.caller import CallerAccount, CallerError, verify_settlement
+from vw_client.canonical import answer_hash
 from vw_client.provider_protocol import Registration
-from vw_client.settlement import JobAuthorization, Outcome, Reason, Settlement, from_hex, to_hex
+from vw_client.settlement import JobAuthorization, Outcome, Reason, Settlement, from_hex, to_hex, trusted_hash
 from vw_client.settlement_backend import ChainSettlement, RpcError, SettlementRejected
 
 from vw_service.app import create_app
@@ -38,24 +39,25 @@ def system_or(public: Any) -> Any:
 
 
 AGREE, SPLIT, SPLIT_MID_WRONG, NOBODY = "agree", "split", "split-mid-wrong", "nobody"
+HOLE = "hole"  # provider b has no usable answer for it
 COST = {"a": 100_000, "b": 120_000, "c": 110_000, "mid": 600_000, "top": 5_000_000}
 
 
 def specs(**changes: dict[str, str]) -> list[ProviderSpec]:
     """Three low-cost providers of three families, a middle rung and a trusted provider."""
     answers = {
-        "a": {AGREE: "42", SPLIT: "42", SPLIT_MID_WRONG: "40", NOBODY: ""},
-        "b": {AGREE: "42", SPLIT: "41", SPLIT_MID_WRONG: "41", NOBODY: ""},
-        "c": {AGREE: "42", SPLIT: "42", SPLIT_MID_WRONG: "39", NOBODY: ""},
-        "mid": {AGREE: "0", SPLIT: "42", SPLIT_MID_WRONG: "38", NOBODY: ""},
-        "top": {AGREE: "0", SPLIT: "42", SPLIT_MID_WRONG: "42", NOBODY: ""},
+        "a": {AGREE: "42", SPLIT: "42", SPLIT_MID_WRONG: "40", NOBODY: "", HOLE: "42"},
+        "b": {AGREE: "42", SPLIT: "41", SPLIT_MID_WRONG: "41", NOBODY: "", HOLE: ""},
+        "c": {AGREE: "42", SPLIT: "42", SPLIT_MID_WRONG: "39", NOBODY: "", HOLE: "42"},
+        "mid": {AGREE: "0", SPLIT: "42", SPLIT_MID_WRONG: "38", NOBODY: "", HOLE: "0"},
+        "top": {AGREE: "0", SPLIT: "42", SPLIT_MID_WRONG: "42", NOBODY: "", HOLE: "0"},
     }
     for name, extra in changes.items():
         answers[name] |= extra
     families = {"a": "openai", "b": "google", "c": "mistral", "mid": "anthropic", "top": "anthropic"}
     return [
         ProviderSpec(
-            name, families[name], ("trusted",) if name in ("mid", "top") else ("low_cost",),
+            name, families[name], {"mid": ("mid",), "top": ("trusted",)}.get(name, ("low_cost",)),
             {prompt: (text, COST[name]) for prompt, text in table.items()}, COST[name],
             kind="independent" if name == "c" else "wrapped",
         )
@@ -111,7 +113,7 @@ def test_registration_is_signed_checked_against_the_endpoint_and_waits_for_appro
         created = client.post("/v1/providers", json=registration.to_json())
         assert created.status_code == 201 and created.json() == {"address": a.hex, "status": "pending", "kind": "independent"}
         assert client.get("/v1/providers").json() == {"providers": []}  # not offered jobs until approved
-        world.market_store.set_provider(a.hex, status="approved", kind="wrapped")
+        world.market_store.set_provider(a.hex, status="approved", kind="wrapped", issued_at=registration.issued_at)
         assert [p["address"] for p in client.get("/v1/providers").json()["providers"]] == [a.hex]
         # The provider's access token is kept for calling it and is never shown.
         assert world.market_store.providers()[0].access_token == a.node.access_token
@@ -157,6 +159,9 @@ def test_an_approved_provider_cannot_change_what_was_approved_and_stay_approved(
             assert response.status_code == 201, response.text
             return str(response.json()["status"])
 
+        def approve() -> None:
+            world.market_store.set_provider(a.hex, status="approved", issued_at=world.market_store.providers()[0].issued_at)
+
         def offered() -> list[str]:
             return [row.address for row in world.relayer.db.providers("approved")]
 
@@ -165,14 +170,14 @@ def test_an_approved_provider_cannot_change_what_was_approved_and_stay_approved(
             {"task_classes": ("arith",)},
             {"family": "another-vendor"},
         ):
-            world.market_store.set_provider(a.hex, status="approved")
+            approve()
             assert offered() == [a.hex]
             assert reregister(**change) == "pending", change
             assert offered() == [] and client.get("/v1/providers").json() == {"providers": []}
             stored = world.market_store.providers()[0]
             assert getattr(stored, next(iter(change))) == next(iter(change.values()))  # stored, but not in use
         # Approving again approves what is stored now; the same thing sent again stays approved.
-        world.market_store.set_provider(a.hex, status="approved")
+        approve()
         assert reregister(family="another-vendor") == "approved"
         # A suspended provider stays suspended whatever it sends, and a pending one pending.
         world.market_store.set_provider(a.hex, status="suspended")
@@ -189,7 +194,7 @@ def test_an_approved_provider_cannot_change_what_was_approved_and_stay_approved(
 
 def test_a_changed_endpoint_returns_an_approved_provider_to_pending(tmp_path: Path) -> None:
     from vw_service.db import open_database
-    from vw_service.market_store import MarketStore
+    from vw_service.market_store import MarketStore, RegistrationChanged
 
     store = MarketStore(open_database(str(tmp_path / "m.sqlite3")), clock=lambda: 100.0)
 
@@ -199,14 +204,20 @@ def test_a_changed_endpoint_returns_an_approved_provider_to_pending(tmp_path: Pa
             issued_at=issued_at, signature="0x00", access_token=token,
         )  # fmt: skip
 
-    assert save(10) and store.set_provider("0x01", status="approved")
+    assert save(10) and store.set_provider("0x01", status="approved", issued_at=10)
     assert save(11, token="t2") and store.providers()[0].status == "approved" and store.providers()[0].access_token == "t2"
     assert not save(11, endpoint="https://two.example.com") and not save(5)  # not newer: nothing changes
     assert store.providers()[0].endpoint == "https://one.example.com"
     assert save(12, endpoint="https://two.example.com") and store.providers("approved") == []
     assert store.providers()[0].status == "pending" and store.providers()[0].endpoint == "https://two.example.com"
+    # The race: the operator reviewed registration 11 and approves it after 12 replaced it.
+    with pytest.raises(RegistrationChanged, match="issued_at 12, not 11"):
+        store.set_provider("0x01", status="approved", kind="wrapped", issued_at=11)
+    assert (store.providers()[0].status, store.providers()[0].kind) == ("pending", "independent")
+    with pytest.raises(ValueError, match="needs issued_at"):
+        store.set_provider("0x01", status="approved")
     # Where the operator approves everything (auto_approve), a change is approved like a first registration.
-    assert store.set_provider("0x01", status="approved") and save(13, endpoint="https://three.example.com", status="approved")
+    assert store.set_provider("0x01", status="approved", issued_at=12) and save(13, endpoint="https://three.example.com", status="approved")
     assert store.providers()[0].status == "approved"
 
 
@@ -244,34 +255,62 @@ def test_custodial_answer_agreement_charges_the_key_what_the_contract_charges(wo
 def test_custodial_ladder_middle_provider_decides(world: Market) -> None:
     _, headers = new_key(world)
     seen = set()
-    for _ in range(6):  # whichever pair is chosen, a pair that splits is settled by the middle provider
+    for _ in range(6):  # whichever pair is chosen, a pair that splits is settled by the mid provider
         body = api(world).post("/v1/answers", json={"prompt": SPLIT, "task_class": "arith"}, headers=headers).json()
         assert body["answer"] == "42"
-        seen.add(body["status"])
+        seen.add((body["status"], body["decided_by"]))
         if body["status"] == "resolved":
             roles = {line["role"]: line for line in body["providers"] if line["role"] != "low_cost"}
-            assert set(roles) == {"middle"} and roles["middle"]["paid"] > 0
+            assert set(roles) == {"mid"} and roles["mid"]["paid"] > 0 and roles["mid"]["matched_final"]
             losers = [line for line in body["providers"] if line["role"] == "low_cost" and not line["matched_final"]]
             assert len(losers) == 1 and losers[0]["paid"] == 0
-            assert len(body["settlement"]["jobs"]) == 1
-    assert "resolved" in seen and world.providers["top"].access.calls == 0
+            (job,) = body["settlement"]["jobs"]  # one request, one job
+            event = world.backend.settled_event(from_hex(job["job_key"], 32))
+            assert event is not None and event.outcome is Outcome.MID_DECIDED and event.paid_mid == roles["mid"]["paid"]
+            assert event.mid_provider == world.providers["mid"].address and event.paid_trusted == 0
+            assert event.charged == body["charged"]
+    assert ("resolved", "mid") in seen and seen <= {("resolved", "mid"), ("agreed", "low_cost")}
+    assert world.providers["top"].access.calls == 0  # the trusted provider was never asked
+    assert world.backend.credit_of(TOKEN, world.providers["top"].address) == 0
 
 
 def test_custodial_ladder_escalates_to_the_trusted_provider_and_the_middle_is_not_paid(world: Market) -> None:
     key_id, headers = new_key(world)
     body = api(world).post("/v1/answers", json={"prompt": SPLIT_MID_WRONG, "task_class": "arith"}, headers=headers).json()
-    assert (body["answer"], body["status"]) == ("42", "resolved")
+    assert (body["answer"], body["status"], body["decided_by"]) == ("42", "resolved", "trusted")
     by_role = {line["role"]: line for line in body["providers"]}
-    assert by_role["middle"]["answered"] and by_role["middle"]["paid"] == 0 and not by_role["middle"]["matched_final"]
+    assert by_role["mid"]["answered"] and by_role["mid"]["paid"] == 0 and not by_role["mid"]["matched_final"]
     assert by_role["trusted"]["paid"] > 0 and all(line["paid"] == 0 for line in body["providers"] if line["role"] == "low_cost")
-    statuses = [job["settlement_status"] for job in body["settlement"]["jobs"]]
-    assert statuses == ["superseded", "settled"]
-    dropped, settled = (from_hex(job["job_key"], 32) for job in body["settlement"]["jobs"])
-    assert world.backend.settled_event(dropped) is None and world.backend.settled_event(settled) is not None
+    # One job, settled once, carrying both the mid answer and the trusted answer: no job is dropped.
+    (job,) = body["settlement"]["jobs"]
+    assert job["settlement_status"] == "settled"
+    event = world.backend.settled_event(from_hex(job["job_key"], 32))
+    assert event is not None and event.outcome is Outcome.ESCALATED
+    assert event.flags & 16 and not event.flags & 32 and event.paid_mid == 0  # the mid answer is carried, and unpaid
+    stored = Settlement.from_json(world.market_store.job_settlement(job["job_key"]) or {})
+    assert stored.mid_hash == answer_hash("38") and stored.trusted_hash == answer_hash("42")
     assert world.store.balance(key_id) == 1_000_000 - body["charged"]
-    # Each provider bought its answer once, although it signed for two jobs.
     assert world.providers["top"].access.calls == world.providers["mid"].access.calls == 1
     assert sum(world.providers[name].access.calls for name in ("a", "b", "c")) == 2
+    assert world.backend.posted_evidence(from_hex(job["job_key"], 32)) == (bytes(32),) * 4  # settled in time: nothing posted
+
+
+def test_custodial_nonces_are_consecutive_so_jobs_share_a_nonce_bitmap_word(world: Market) -> None:
+    """The contract keeps used nonces 256 to a storage word; a new word per job is what made settlement dear."""
+    _, headers = new_key(world)
+    nonces = []
+    for prompt in (AGREE, SPLIT, SPLIT_MID_WRONG, AGREE, NOBODY, AGREE):
+        body = api(world).post("/v1/answers", json={"prompt": prompt, "task_class": "arith"}, headers=headers).json()
+        stored = world.market_store.job_settlement(body["settlement"]["jobs"][0]["job_key"]) or {}
+        nonces.append(int(stored["auth"]["nonce"]))
+    assert nonces == list(range(nonces[0], nonces[0] + 6))
+    assert nonces[0] % 256 == 0 and len({n >> 8 for n in nonces}) == 1
+    assert nonces[0] == int(world.clock()) << 16  # a new database starts above anything an older one used
+    # Another caller has its own run, and a nonce that turns out to be used is skipped.
+    other = key("other caller").address
+    first = world.relayer.next_nonce(other)
+    world.backend._nonces.add((other, first + 1))
+    assert [world.relayer.next_nonce(other) for _ in range(2)] == [first + 2, first + 3]
 
 
 def test_no_answer_charges_nothing(world: Market) -> None:
@@ -318,39 +357,39 @@ def test_receipt_carries_the_proofs_and_is_private_to_its_key(world: Market) -> 
     body = api(world).post("/v1/answers", json={"prompt": SPLIT_MID_WRONG, "task_class": "arith"}, headers=headers).json()
     receipt = api(world).get(f"/v1/receipts/{body['receipt_id']}", headers=headers).json()
     assert receipt["status"] == "resolved" and receipt["mode"] == "market" and receipt["prompt_chars"] == len(SPLIT_MID_WRONG)
+    assert receipt["decided_by"] == "trusted"  # which rung's answer is the final one
+    assert {line["role"] for line in receipt["providers"]} == {"low_cost", "mid", "trusted"}
     assert SPLIT_MID_WRONG not in str(receipt)  # no prompt text is stored
     proofs = receipt["proofs"]
-    assert [job["settlement_status"] for job in proofs["jobs"]] == ["superseded", "settled"]
-    assert proofs["jobs"][1]["settlement_batch"] is not None and proofs["jobs"][1]["settlement_tx"] is None
+    assert [job["settlement_status"] for job in proofs["jobs"]] == ["settled"]
+    assert proofs["jobs"][0]["settlement_batch"] is not None and proofs["jobs"][0]["settlement_tx"] is None
     payments = proofs["upstream_payments"]
     assert {p["service"] for p in payments} == {"recorded"} and all(p["reference"].startswith("0x") for p in payments)
     assert {p["provider"] for p in payments} >= {world.providers["top"].hex, world.providers["mid"].hex}
     assert api(world).get(f"/v1/receipts/{body['receipt_id']}", headers=other).status_code == 404
     assert api(world).get(f"/v1/receipts/{body['receipt_id']}").status_code == 404
+    decided = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"}, headers=headers).json()
+    assert api(world).get(f"/v1/receipts/{decided['receipt_id']}", headers=headers).json()["decided_by"] == "low_cost"
 
 
 # ---- non-custodial path ----------------------------------------------------------------------
 
 
-def propose(world: Market, caller: CallerAccount, prompt: str, budget: int = 100_000) -> dict[str, Any]:
-    response = api(world).post(
-        "/v1/jobs",
-        json={"prompt": prompt, "task_class": "arith", "caller": to_hex(caller.address), "budget": budget, "nonces": ["11", "12"]},
-    )
+def propose(world: Market, caller: CallerAccount, prompt: str, budget: int = 100_000, nonce: str | None = "11") -> dict[str, Any]:
+    body = {"prompt": prompt, "task_class": "arith", "caller": to_hex(caller.address), "budget": budget}
+    response = api(world).post("/v1/jobs", json=body if nonce is None else body | {"nonce": nonce})
     assert response.status_code == 200, response.json()
     return response.json()
 
 
-def sign_all(world: Market, caller: CallerAccount, proposal: dict[str, Any], prompt: str) -> list[dict[str, Any]]:
-    signed = []
-    for raw in proposal["authorizations"]:
-        auth = JobAuthorization.from_json(raw)
-        caller.check(
-            auth, prompt=prompt, task_class="arith", token=TOKEN, budget=100_000, max_fee_bps=200,
-            latest_expiry=int(world.clock()) + 3_600,
-        )  # fmt: skip
-        signed.append({"authorization": raw, "signature": to_hex(caller.sign(auth))})
-    return signed
+def sign_one(world: Market, caller: CallerAccount, proposal: dict[str, Any], prompt: str) -> dict[str, Any]:
+    raw = proposal["authorization"]
+    auth = JobAuthorization.from_json(raw)
+    caller.check(
+        auth, prompt=prompt, task_class="arith", token=TOKEN, budget=100_000, max_fee_bps=200,
+        latest_expiry=int(world.clock()) + 3_600,
+    )  # fmt: skip
+    return {"authorization": raw, "signature": to_hex(caller.sign(auth))}
 
 
 def test_non_custodial_caller_signs_its_own_jobs_and_verifies_the_settlement(world: Market) -> None:
@@ -365,65 +404,418 @@ def test_non_custodial_caller_signs_its_own_jobs_and_verifies_the_settlement(wor
     world.backend.lock(caller.address, TOKEN, int(world.clock()) + 86_400)  # the caller's own transaction
 
     proposal = propose(world, caller, SPLIT_MID_WRONG)
-    assert len(proposal["authorizations"]) == 2 and proposal["typed_data"][0]["primaryType"] == "JobAuthorization"
-    signed = sign_all(world, caller, proposal, SPLIT_MID_WRONG)
-    response = api(world).post("/v1/answers", json={"prompt": SPLIT_MID_WRONG, "task_class": "arith", "authorizations": signed})
+    assert "authorizations" not in proposal and proposal["typed_data"]["primaryType"] == "JobAuthorization"
+    assert proposal["typed_data"]["domain"]["version"] == "3" and proposal["flat_fee"] == 0
+    raw = proposal["authorization"]
+    # One authorization names the whole ladder, and its budget covers every rung with fees.
+    assert raw["mid_provider"] == world.providers["mid"].hex and raw["trusted_provider"] == world.providers["top"].hex
+    prices = [int(raw[name]) for name in ("max_price_a", "max_price_b", "max_price_mid", "max_price_trusted")]
+    assert all(prices) and int(raw["budget"]) == sum(price + price * 200 // 20000 for price in prices)
+    assert len(proposal["quotes"]) == 4 and raw["nonce"] == "11"
+    signed = sign_one(world, caller, proposal, SPLIT_MID_WRONG)
+    response = api(world).post("/v1/answers", json={"prompt": SPLIT_MID_WRONG, "task_class": "arith", "authorization": signed})
     body = response.json()
     assert response.status_code == 200, body
     assert (body["answer"], body["status"], body["custody"], body["billed"]) == ("42", "resolved", "non_custodial", False)
-    final = JobAuthorization.from_json(signed[1]["authorization"])
+    assert body["decided_by"] == "trusted"
+    final = JobAuthorization.from_json(raw)
     event = world.backend.settled_event(final.job_key())
     assert event is not None
     verify_settlement(final, event, answer=body["answer"])
     with pytest.raises(CallerError):
         verify_settlement(final, event, answer="41")
     assert world.backend.credit_of(TOKEN, caller.address) == 300_000 - body["charged"]
-    assert world.backend.settled_event(JobAuthorization.from_json(signed[0]["authorization"]).job_key()) is None
     # The service's own caller account was not touched.
     assert world.backend.credit_of(TOKEN, world.caller.address) == 10**12
+    # Without a nonce in the request the relayer hands out the caller's next consecutive one.
+    given = [int(propose(world, caller, AGREE, nonce=None)["authorization"]["nonce"]) for _ in range(3)]
+    assert given == list(range(given[0], given[0] + 3)) and given[0] % 256 == 0
+    # The two-authorization request of the earlier protocol is refused outright.
+    old = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith", "authorizations": [signed]})
+    assert old.status_code == 422
 
 
 def test_non_custodial_requests_are_checked_before_any_provider_works(world: Market) -> None:
     caller = CallerAccount(key("another caller"), world.backend.domain)
     proposal = propose(world, caller, AGREE)
-    signed = sign_all(world, caller, proposal, AGREE)
+    signed = sign_one(world, caller, proposal, AGREE)
 
-    def post(authorizations: list[dict[str, Any]], prompt: str = AGREE) -> tuple[int, str]:
-        response = api(world).post("/v1/answers", json={"prompt": prompt, "task_class": "arith", "authorizations": authorizations})
+    def post(authorization: dict[str, Any], prompt: str = AGREE) -> tuple[int, str]:
+        response = api(world).post("/v1/answers", json={"prompt": prompt, "task_class": "arith", "authorization": authorization})
         return response.status_code, response.json()["error"]["code"]
+
+    def resigned(**changes: str) -> dict[str, Any]:
+        raw = signed["authorization"] | changes
+        return {"authorization": raw, "signature": to_hex(caller.sign(JobAuthorization.from_json(raw)))}
 
     assert post(signed) == (402, "insufficient_credit")  # no credit at the contract yet
     world.backend.deposit(caller.address, TOKEN, 1_000_000)
     assert post(signed) == (402, "credit_not_locked")
     world.backend.lock(caller.address, TOKEN, int(world.clock()) + 86_400)
-    assert post(signed, prompt=SPLIT) == (400, "bad_authorizations")  # signed for another prompt
-    raised = [{**signed[0], "authorization": signed[0]["authorization"] | {"budget": "99999999"}}, signed[1]]
+    assert post(signed, prompt=SPLIT) == (400, "bad_authorization")  # signed for another prompt
+    raised = {**signed, "authorization": signed["authorization"] | {"budget": "99999999"}}
     assert post(raised) == (400, "bad_caller_signature")
-    stranger = signed[0]["authorization"] | {"provider_a": "0x" + "12" * 20}
-    assert post([{"authorization": stranger, "signature": signed[0]["signature"]}]) == (400, "unknown_provider")
-    assert post([signed[0], signed[0]]) == (400, "bad_authorizations")
+    assert post(resigned(provider_a="0x" + "12" * 20)) == (400, "unknown_provider")
+    # The mid rung: its provider must hold the mid role and be on the contract's mid allowlist, be a fifth
+    # party, and come with a price; a trusted provider is not a mid provider.
+    top, mid = world.providers["top"].hex, world.providers["mid"].hex
+    assert post(resigned(mid_provider=world.providers["c"].hex)) == (400, "wrong_role")
+    assert post(resigned(mid_provider=top)) == (400, "wrong_role")
+    assert post(resigned(mid_provider=mid, trusted_provider=mid)) == (400, "wrong_role")
+    assert post(resigned(max_price_mid="0")) == (400, "bad_authorization")
+    assert post(resigned(mid_provider="0x" + "00" * 20)) == (400, "bad_authorization")  # a price for nobody
+    world.backend.set_mid_provider(world.providers["mid"].address, False)
+    assert post(signed) == (400, "wrong_role")
+    world.backend.set_mid_provider(world.providers["mid"].address)
     assert all(provider.access.calls == 0 for provider in world.providers.values())
-    assert api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith", "authorizations": signed}).status_code == 200
+    # A job without a middle rung (zero mid provider, zero mid price) is a valid job.
+    plain = resigned(mid_provider="0x" + "00" * 20, max_price_mid="0", nonce="12")
+    assert api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith", "authorization": plain}).status_code == 200
+    assert api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith", "authorization": signed}).status_code == 200
     assert post(signed) == (409, "nonce_used")
+
+
+def test_a_provider_without_an_answer_is_replaced_and_the_customer_sees_none_of_it(world: Market) -> None:
+    """Custodial path: one request, one job, no commitment that is never opened, nothing to wait for."""
+    _, headers = new_key(world)
+    silent = world.providers["b"].hex
+    for _ in range(6):
+        body = api(world).post("/v1/answers", json={"prompt": HOLE, "task_class": "arith"}, headers=headers).json()
+        assert (body["status"], body["answer"]) == ("agreed", "42") and len(body["settlement"]["jobs"]) == 1
+        assert silent not in {line["provider"] for line in body["providers"]}
+        assert body["settlement"]["status"] == "settled"
+    assert world.providers["b"].node.watch() == [] and world.providers["a"].node.watch() == []
+    assert world.providers["b"].access.calls <= 1  # asked once whether it has an answer, then passed over
+
+
+def test_a_funded_caller_signs_once_because_the_pair_is_asked_before_the_authorization_is_written(world: Market) -> None:
+    caller = CallerAccount(key("caller who signs once"), world.backend.domain)
+    world.fund(caller.address, 200_000)
+    silent = world.providers["b"].address
+    for nonce in range(11, 17):
+        proposal = propose(world, caller, HOLE, nonce=str(nonce))
+        auth = JobAuthorization.from_json(proposal["authorization"])
+        assert silent not in (auth.provider_a, auth.provider_b)
+        signed = sign_one(world, caller, proposal, HOLE)
+        body = api(world).post("/v1/answers", json={"prompt": HOLE, "task_class": "arith", "authorization": signed}).json()
+        assert (body["status"], body["answer"]) == ("agreed", "42")
+    # Unsigned proposals make providers work for nothing, so only so many per caller per hour are prepared.
+    world.relayer.market = replace(world.relayer.market, prepare_unsigned_per_hour=2)
+    world.relayer._unsigned.clear()
+    assert [world.relayer.may_prepare(caller.address, "arith") for _ in range(3)] == [True, True, False]
+    world.clock.advance(3601)
+    assert world.relayer.may_prepare(caller.address, "arith")
+    # A caller without locked credit at the contract is never prepared for: anybody can name any address.
+    assert not world.relayer.may_prepare(key("nobody in particular").address, "arith")
+
+
+def test_without_the_question_first_a_provider_declines_and_the_caller_signs_again(world: Market) -> None:
+    """An unfunded caller's proposal is written without asking the providers. If it names one that has no
+    answer, that provider declines to commit, the job is not run, and the next proposal passes it over."""
+    caller = CallerAccount(key("caller who signs twice"), world.backend.domain)
+    silent = world.providers["b"].address
+    for _ in range(40):
+        proposal = propose(world, caller, HOLE)
+        auth = JobAuthorization.from_json(proposal["authorization"])
+        if silent in (auth.provider_a, auth.provider_b):
+            break
+    else:
+        raise AssertionError("the provider without an answer was never proposed")
+    assert world.providers["b"].access.calls == 0  # nothing was asked of it yet
+    world.fund(caller.address, 200_000)
+    signed = sign_one(world, caller, proposal, HOLE)
+    refused = api(world).post("/v1/answers", json={"prompt": HOLE, "task_class": "arith", "authorization": signed})
+    error = refused.json()["error"]
+    assert refused.status_code == 409 and error["code"] == "provider_declined" and error["declined"] == [to_hex(silent)]
+    assert not world.backend.is_nonce_used(caller.address, auth.nonce) and world.backend.events == []
+    assert world.market_store.open_budget(to_hex(caller.address)) == 0  # an abandoned job reserves nothing
+    again = propose(world, caller, HOLE, nonce="12")
+    second = JobAuthorization.from_json(again["authorization"])
+    assert silent not in (second.provider_a, second.provider_b)
+    body = api(world).post(
+        "/v1/answers", json={"prompt": HOLE, "task_class": "arith", "authorization": sign_one(world, caller, again, HOLE)}
+    ).json()
+    assert (body["status"], body["answer"]) == ("agreed", "42")
+
+
+def test_the_flat_fee_is_in_the_price_the_budget_the_authorization_and_the_receipt(world: Market) -> None:
+    world.backend.set_flat_fee(2_500)
+    assert api(world).get("/v1/info").json()["flat_fee"] == 2_500
+    key_id, headers = new_key(world)
+    quote = world.relayer.worst_case("arith")
+    world.backend.set_flat_fee(0)
+    assert quote == world.relayer.worst_case("arith") + 2_500  # the per-answer price includes it, once
+    world.backend.set_flat_fee(2_500)
+    # Custodial: the key pays the two prices, the caller's half of the percentage fee, and the flat fee.
+    body = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"}, headers=headers).json()
+    paid = sum(line["paid"] for line in body["providers"])
+    assert body["status"] == "agreed" and body["flat_fee"] == 2_500 and body["charged"] == paid + body["fee"]
+    assert body["fee"] > 2_500 and world.store.balance(key_id) == 1_000_000 - body["charged"]
+    receipt = api(world).get(f"/v1/receipts/{body['receipt_id']}", headers=headers).json()
+    assert receipt["flat_fee"] == 2_500 and receipt["fee"] == body["fee"]
+    stored = Settlement.from_json(world.market_store.job_settlement(body["settlement"]["jobs"][0]["job_key"]) or {})
+    assert stored.auth.max_flat_fee == 2_500  # custodial: exactly the contract's flat fee
+    event = world.backend.settled_event(stored.auth.job_key())
+    assert event is not None and (event.flat_fee, event.charged) == (2_500, body["charged"])
+    # No answer: nothing is charged, the flat fee included.
+    body = api(world).post("/v1/answers", json={"prompt": NOBODY, "task_class": "arith"}, headers=headers).json()
+    assert (body["status"], body["charged"], body["fee"], body["flat_fee"]) == ("no_answer", 0, 0, 0)
+    # Non-custodial: the proposal names the flat fee, the budget covers it, the caller checks it before signing.
+    caller = CallerAccount(key("caller who reads the flat fee"), world.backend.domain)
+    world.fund(caller.address, 300_000)
+    proposal = propose(world, caller, AGREE)
+    raw = proposal["authorization"]
+    prices = [int(raw[name]) for name in ("max_price_a", "max_price_b", "max_price_mid", "max_price_trusted")]
+    assert (proposal["flat_fee"], raw["max_flat_fee"]) == (2_500, "2500")
+    assert int(raw["budget"]) == sum(price + price * 200 // 20000 for price in prices) + 2_500
+    auth = JobAuthorization.from_json(raw)
+    asked = {"prompt": AGREE, "task_class": "arith", "token": TOKEN, "budget": 100_000, "max_fee_bps": 200,
+             "latest_expiry": int(world.clock()) + 3_600}  # fmt: skip
+    with pytest.raises(CallerError, match="larger flat fee"):
+        caller.check(auth, max_flat_fee=2_499, **asked)
+    caller.check(auth, max_flat_fee=2_500, **asked)
+    signed = {"authorization": raw, "signature": to_hex(caller.sign(auth))}
+    # The owner raises the flat fee after the caller signed: the job would be rejected, so it is not run.
+    world.backend.set_flat_fee(2_501)
+    refused = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith", "authorization": signed})
+    assert refused.status_code == 400 and refused.json()["error"]["code"] == "flat_fee_above_max"
+    assert refused.json()["error"]["flat_fee"] == 2_501
+    world.backend.set_flat_fee(2_500)
+    body = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith", "authorization": signed}).json()
+    assert body["status"] == "agreed" and body["flat_fee"] == 2_500
+    verify_settlement(auth, world.backend.settled_event(auth.job_key()), answer=body["answer"])  # type: ignore[arg-type]
+
+
+def test_deposit_caps_are_published_and_a_voucher_over_them_gets_a_clear_refusal(world: Market) -> None:
+    held = world.backend.total_credit(TOKEN)
+    assert api(world).get("/v1/info").json()["deposit_caps"] == {
+        "max_credit_per_account": None, "max_total_per_token": None, "total_credit": held, "room": None,
+    }  # fmt: skip
+    world.backend.set_caps(100_000, held + 150_000)
+    info = api(world).get("/v1/info").json()["deposit_caps"]
+    assert (info["max_credit_per_account"], info["max_total_per_token"], info["room"]) == (100_000, held + 150_000, 150_000)
+    unpaid = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"})
+    assert unpaid.status_code == 402 and unpaid.json()["error"]["deposit_caps"]["max_credit_per_account"] == 100_000
+    caller = CallerAccount(key("capped caller"), world.backend.domain)
+    descriptor = world.backend.open_channel(caller.address, TOKEN, 500_000)
+
+    def voucher(amount: int) -> dict[str, str]:
+        return {
+            "payer": to_hex(caller.address), "salt": to_hex(descriptor.salt), "cumulative_amount": str(amount),
+            "signature": to_hex(caller.sign_voucher(descriptor, amount)),
+        }  # fmt: skip
+
+    # What a caller may still bring in is in the proposal, before it signs any voucher.
+    credit = propose(world, caller, AGREE)["credit"]
+    assert (credit["credit"], credit["room"], credit["max_credit_per_account"]) == (0, 100_000, 100_000)
+    refused = api(world).post("/v1/vouchers", json=voucher(300_000))
+    error = refused.json()["error"]
+    assert refused.status_code == 409 and error["code"] == "deposit_cap_exceeded" and error["room"] == 100_000
+    assert "at most 100000 more" in error["message"] and world.backend.credit_of(TOKEN, caller.address) == 0
+    # A voucher sized under the cap is taken; the larger one stays valid for later.
+    assert api(world).post("/v1/vouchers", json=voucher(100_000)).json()["received"] == 100_000
+    assert propose(world, caller, AGREE)["credit"]["room"] == 0
+    # The cap on the token's total binds the same way.
+    world.backend.set_caps(0, held + 120_000)
+    error = api(world).post("/v1/vouchers", json=voucher(300_000)).json()["error"]
+    assert error["code"] == "deposit_cap_exceeded" and error["room"] == 20_000
+    assert api(world).post("/v1/vouchers", json=voucher(120_000)).json()["received"] == 20_000
+    # With the chain backend the same refusal comes from the simulated pull.
+    world.relayer.backend = ChainSettlement(Node(world), world.backend.address)
+    error = api(world).post("/v1/vouchers", json=voucher(300_000)).json()["error"]
+    assert error["code"] == "deposit_cap_exceeded" and error["room"] == 0
 
 
 def test_open_jobs_reserve_the_callers_credit(world: Market) -> None:
     """Budgets of jobs that are not settled yet count against the credit: the contract does not check that."""
     caller = CallerAccount(key("thin caller"), world.backend.domain)
-    world.fund(caller.address, 60_000)
-    first = sign_all(world, caller, propose(world, caller, NOBODY, budget=20_000), NOBODY)
-    budgets = sum(int(item["authorization"]["budget"]) for item in first)
-    body = api(world).post("/v1/answers", json={"prompt": NOBODY, "task_class": "arith", "authorizations": first}).json()
+    budget = int(propose(world, caller, NOBODY, budget=20_000)["authorization"]["budget"])
+    world.fund(caller.address, budget + 100)
+    # Proposed for a funded caller, the pair is asked first: nobody has an answer, so the job is run with
+    # commitments that are never opened (there is no other pair) and ends without an answer.
+    first = sign_one(world, caller, propose(world, caller, NOBODY, budget=20_000), NOBODY)
+    body = api(world).post("/v1/answers", json={"prompt": NOBODY, "task_class": "arith", "authorization": first}).json()
     assert body["status"] == "no_answer" and body["settlement"]["status"] == "queued"
-    assert world.market_store.open_budget(to_hex(caller.address)) == budgets
-    response = api(world).post(
+    assert world.market_store.open_budget(to_hex(caller.address)) == budget
+    second = sign_one(world, caller, propose(world, caller, AGREE, budget=60_000, nonce="21"), AGREE)
+    refused = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith", "authorization": second})
+    assert refused.status_code == 402 and refused.json()["error"]["code"] == "insufficient_credit"
+    assert refused.json()["error"]["required"] == budget + int(second["authorization"]["budget"])
+
+
+def signed_for(world: Market, caller: CallerAccount, prompt: str, budget: int, nonce: str) -> tuple[JobAuthorization, bytes]:
+    proposal = api(world).post(
         "/v1/jobs",
-        json={"prompt": AGREE, "task_class": "arith", "caller": to_hex(caller.address), "budget": 60_000, "nonces": ["21", "22"]},
-    )
-    second = sign_all(world, caller, response.json(), AGREE)
-    refused = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith", "authorizations": second})
-    if budgets + sum(int(item["authorization"]["budget"]) for item in second) > 60_000:
-        assert refused.status_code == 402 and refused.json()["error"]["code"] == "insufficient_credit"
+        json={"prompt": prompt, "task_class": "arith", "caller": to_hex(caller.address), "budget": budget, "nonce": nonce},
+    ).json()
+    auth = JobAuthorization.from_json(proposal["authorization"])
+    return auth, caller.sign(auth)
+
+
+def test_requests_arriving_together_cannot_be_admitted_against_the_same_credit(world: Market) -> None:
+    """The credit check and the count of what it covers are one locked step: a request that has been
+    admitted and whose jobs are not recorded yet already counts."""
+    import threading
+
+    from vw_service.errors import ApiError
+
+    caller = CallerAccount(key("one job of credit"), world.backend.domain)
+    first = signed_for(world, caller, AGREE, 20_000, "31")
+    second = signed_for(world, caller, AGREE, 20_000, "41")
+    world.fund(caller.address, first[0].budget)  # covers one of the two requests
+
+    admitted, go = threading.Event(), threading.Event()
+    inner = world.relayer._run
+
+    def held(*args: Any, **kwargs: Any) -> Any:
+        admitted.set()
+        assert go.wait(10)
+        return inner(*args, **kwargs)
+
+    world.relayer._run = held  # type: ignore[method-assign]
+    results: list[Any] = []
+    thread = threading.Thread(target=lambda: results.append(world.relayer.answer_signed(AGREE, "arith", *first, channel_id=None)))
+    thread.start()
+    try:
+        assert admitted.wait(10)
+        # The first request's providers are working; nothing of it is in the database yet.
+        assert world.market_store.open_budget(to_hex(caller.address)) == 0
+        with pytest.raises(ApiError) as refused:
+            world.relayer.answer_signed(AGREE, "arith", *second, channel_id=None)
+        assert refused.value.code == "insufficient_credit"
+        with pytest.raises(ApiError) as again:  # the same signed job, sent again while it runs
+            world.relayer.answer_signed(AGREE, "arith", *first, channel_id=None)
+        assert again.value.code == "job_known"
+    finally:
+        go.set()
+        thread.join(20)
+    world.relayer._run = inner  # type: ignore[method-assign]
+    assert results and results[0].status == "agreed"
+    assert world.relayer._admitted_budget == {} and world.relayer._admitted_keys == set()
+    # Recorded now, and still refused when replayed: the providers are not put to work twice for one job.
+    with pytest.raises(ApiError) as replayed:
+        world.relayer.answer_signed(AGREE, "arith", *first, channel_id=None)
+    assert replayed.value.code in ("nonce_used", "job_known")  # settled already here; queued jobs give job_known
+    # A request that fails after admission gives its count back.
+    world.fund(caller.address, 10**9)
+    third = signed_for(world, caller, AGREE, 20_000, "51")
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("provider pool died")
+
+    world.relayer._run = broken  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        world.relayer.answer_signed(AGREE, "arith", *third, channel_id=None)
+    world.relayer._run = inner  # type: ignore[method-assign]
+    assert world.relayer._admitted_budget == {} and world.relayer._admitted_keys == set()
+    assert world.relayer.answer_signed(AGREE, "arith", *third, channel_id=None).status == "agreed"
+
+
+def test_two_flushes_that_read_the_same_queue_refund_a_rejected_job_once(world: Market) -> None:
+    """The service's own flush and `admin flush` in another process can both read a job as queued."""
+    key_id, headers = new_key(world)
+    world.relayer.market = replace(world.relayer.market, flush_inline=False)
+    body = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"}, headers=headers).json()
+    assert world.store.balance(key_id) == 1_000_000 - body["charged"]
+    world.backend.set_fee_bps(300)  # the contract will refuse the job
+    stale = world.market_store.due()
+    assert world.relayer.flush()["rejected"] == 1 and world.store.balance(key_id) == 1_000_000
+    world.market_store.due = lambda limit=200: stale  # type: ignore[method-assign]
+    world.relayer.flush()  # the other flush, acting on what it read before
+    assert world.store.balance(key_id) == 1_000_000
+    assert [ref for _, _, ref in world.store.ledger_entries(key_id) if ref.startswith("refund:")] == [f"refund:{body['receipt_id']}"]
+    # The same for a job that expired in the queue.
+    world.backend.set_fee_bps(200)
+    del world.market_store.due  # type: ignore[attr-defined]
+    late = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"}, headers=headers).json()
+    world.clock.advance(30 * 86_400)
+    stale = world.market_store.due()
+    world.relayer.flush()
+    world.market_store.due = lambda limit=200: stale  # type: ignore[method-assign]
+    world.relayer.flush()
+    assert world.store.balance(key_id) == 1_000_000
+    assert len([ref for _, _, ref in world.store.ledger_entries(key_id) if ref == f"refund:{late['receipt_id']}"]) == 1
+
+
+def test_rejecting_a_custodial_job_and_refunding_it_is_one_database_transaction(world: Market) -> None:
+    """A job is never left rejected without its refund: if the refund cannot be written, neither is the mark."""
+    key_id, headers = new_key(world)
+    world.relayer.market = replace(world.relayer.market, flush_inline=False)
+    body = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"}, headers=headers).json()
+    job_key = body["settlement"]["jobs"][0]["job_key"]
+    world.backend.set_fee_bps(300)  # the contract will refuse the job
+    inner = world.store.credit_in
+
+    def dies(con: Any, key: int, amount: int, reference: str) -> None:
+        inner(con, key, amount, reference)  # the credit is written, and then the transaction fails
+        raise OSError("database went away")
+
+    world.store.credit_in = dies  # type: ignore[method-assign]
+    with pytest.raises(OSError):
+        world.relayer.flush()
+    status = world.market_store.proofs(body["receipt_id"])["jobs"][0]["settlement_status"]
+    assert status == "queued" and world.store.balance(key_id) == 1_000_000 - body["charged"]
+    assert not [ref for _, _, ref in world.store.ledger_entries(key_id) if ref.startswith("refund:")]
+    world.store.credit_in = inner  # type: ignore[method-assign]
+    assert world.relayer.flush()["rejected"] == 1
+    proof = world.market_store.proofs(body["receipt_id"])["jobs"][0]
+    assert (proof["settlement_status"], proof["reason"]) == ("rejected", "FEE_ABOVE_MAX")
+    assert world.store.balance(key_id) == 1_000_000
+    assert [ref for _, _, ref in world.store.ledger_entries(key_id) if ref.startswith("refund:")] == [f"refund:{body['receipt_id']}"]
+    # A job of a key that no longer exists is not rejected half-way either: the whole step fails, loudly.
+    assert world.market_store.reject([], "X") == [] and job_key
+
+
+def test_a_queued_settlement_of_the_earlier_contract_version_is_rejected_and_refunded(world: Market) -> None:
+    """Jobs stored before the mid rung carry a 15-field authorization the contract no longer takes."""
+    import json
+
+    key_id, headers = new_key(world)
+    world.relayer.market = replace(world.relayer.market, flush_inline=False)
+    old = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"}, headers=headers).json()
+    new = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"}, headers=headers).json()
+    job_key = old["settlement"]["jobs"][0]["job_key"]
+    stored = world.market_store.job_settlement(job_key) or {}
+    for name in ("price_mid", "mid_hash", "mid_sig"):
+        del stored[name]
+    del stored["auth"]["mid_provider"], stored["auth"]["max_price_mid"]
+    with world.store.database.begin(True) as con:
+        con.execute("UPDATE market_jobs SET settlement = ? WHERE job_key = ?", (json.dumps(stored), job_key))
+    flushed = world.relayer.flush()
+    assert (flushed["settled"], flushed["rejected"]) == (1, 1)  # the unreadable job does not hold up the batch
+    proof = world.market_store.proofs(old["receipt_id"])["jobs"][0]
+    assert (proof["settlement_status"], proof["reason"]) == ("rejected", "OLD_FORMAT")
+    assert world.store.balance(key_id) == 1_000_000 - new["charged"]
+
+
+def test_trials_arriving_together_cannot_all_pass_under_the_daily_trial_budget(tmp_path: Path) -> None:
+    import threading
+
+    from vw_service.market_api import TRIAL_BUCKET
+
+    with running_market(tmp_path, specs(), task_classes=("arith", "trace")) as market:
+        settings = replace(market.settings, trial_daily_spend_cap_nano=1)  # room for one trial run
+        client = TestClient(create_app(settings, market=MarketRuntime(market.relayer, market.caller), store=market.store))
+        running, go = threading.Event(), threading.Event()
+        inner = market.relayer.answer_custodial
+
+        def held(*args: Any, **kwargs: Any) -> Any:
+            running.set()
+            assert go.wait(10)
+            return inner(*args, **kwargs)
+
+        market.relayer.answer_custodial = held  # type: ignore[method-assign]
+        first: list[Any] = []
+        thread = threading.Thread(target=lambda: first.append(client.post("/v1/try", json={"prompt": AGREE, "task_class": "arith"})))
+        thread.start()
+        try:
+            assert running.wait(10) and market.store.spend_today(TRIAL_BUCKET) == 0  # nothing is spent yet
+            second = client.post("/v1/try", json={"prompt": AGREE, "task_class": "arith"})
+            assert second.status_code == 429 and second.json()["error"]["code"] == "trial_budget_exhausted"
+        finally:
+            go.set()
+            thread.join(20)
+        assert first[0].status_code == 200 and market.store.spend_today(TRIAL_BUCKET) > 0
 
 
 # ---- unpaid requests, discovery, statistics ----------------------------------------------------
@@ -479,6 +871,9 @@ def test_stats_are_public_cacheable_and_keep_operator_traffic_apart(world: Marke
     assert paid["wrapped"] + paid["independent"] >= 3 and paid["independent"] <= 1
     assert day["third_party"]["upstream_mpp_payments"]["recorded"]["payments"] >= 4
     assert day["settlement_transactions"] == 0  # nothing was sent to a chain
+    # Which rung decided: two by the pair agreeing, the split one by the trusted provider past the mid rung.
+    assert day["third_party"]["jobs_decided_by"] == {"low_cost": 2, "mid": 0, "trusted": 1, "nobody": 0}
+    assert day["trial"]["jobs_decided_by"]["low_cost"] == 1
     assert client.get("/v1/info").json()["stats"]["windows"]["all"]["trial"]["jobs_settled"] == 1
     # Older than a day: gone from the 24 hour window, still in the others.
     world.clock.advance(2 * 86_400)
@@ -491,7 +886,7 @@ def test_stats_are_public_cacheable_and_keep_operator_traffic_apart(world: Marke
 def test_info_describes_the_market(world: Market) -> None:
     info = api(world).get("/v1/info").json()
     assert info["mode"] == "market" and info["settlement"] == to_hex(world.backend.address)
-    assert info["providers"] == {"approved": 5, "low_cost": 3, "trusted": 2, "wrapped": 4, "independent": 1}
+    assert info["providers"] == {"approved": 5, "low_cost": 3, "mid": 1, "trusted": 1, "wrapped": 4, "independent": 1}
     assert info["selection"] == {"pairing": "agreement", "cross_family": True, "ladder": True}
     assert info["paths"]["custodial_caller"] == to_hex(world.caller.address)
     assert api(world).post("/v1/evaluations", json={"items": []}).status_code == 501
@@ -516,6 +911,7 @@ class Node:
             COMPUTE_CHANNEL_ID,
             DESCRIPTOR_ABI_TYPE,
             GET_VOUCHER_DIGEST,
+            POST_MID_ANSWER,
             POST_TRUSTED_ANSWER,
             POST_TRUSTED_TYPES,
             PULL,
@@ -564,19 +960,27 @@ class Node:
             return "0x"
         views = {
             selector("feeBps()"): lambda: backend.fee_bps(),
+            selector("flatFee()"): lambda: backend.flat_fee(),
+            selector("maxCreditPerAccount()"): lambda: backend.max_credit_per_account(),
+            selector("maxTotalPerToken()"): lambda: backend.max_total_per_token(),
+            selector("totalCredit(address)"): lambda: backend.total_credit(body[12:32]),
             selector("trustedWindow()"): lambda: backend.trusted_window(),
             selector("creditOf(address,address)"): lambda: backend.credit_of(body[12:32], body[44:64]),
             selector("lockedUntil(address,address)"): lambda: backend.locked_until(body[12:32], body[44:64]),
             selector("isNonceUsed(address,uint256)"): lambda: int(backend.is_nonce_used(body[12:32], int.from_bytes(body[32:], "big"))),
             selector("isTrustedProvider(address)"): lambda: int(backend.is_trusted_provider(body[12:32])),
+            selector("isMidProvider(address)"): lambda: int(backend.is_mid_provider(body[12:32])),
         }
         if head in views:
             return to_hex(word(views[head]()))
-        if head == POST_TRUSTED_ANSWER:
+        if head == selector("postedEvidence(bytes32)"):
+            return to_hex(b"".join(backend.posted_evidence(body[:32])))
+        if head in (POST_TRUSTED_ANSWER, POST_MID_ANSWER):
             raw, *rest = decode(POST_TRUSTED_TYPES, body)
             snapshot = backend._snapshot()
             try:
-                backend.post_trusted_answer(settlement_from((raw, *[0] * 14)).auth, *rest)
+                post = backend.post_mid_answer if head == POST_MID_ANSWER else backend.post_trusted_answer
+                post(settlement_from((raw, *[0] * 17)).auth, *rest)
             except SettlementError as error:
                 raise RpcError(f"execution reverted: {error}") from None
             finally:
@@ -600,11 +1004,13 @@ class Node:
 
 
 def settlement_from(raw: Any) -> Settlement:
-    names = ("caller", "nonce", "token", "provider_a", "provider_b", "trusted_provider", "task_class", "spec_hash",
-             "max_price_a", "max_price_b", "max_price_trusted", "max_fee_bps", "budget", "reveal_deadline", "expiry")  # fmt: skip
+    names = ("caller", "nonce", "token", "provider_a", "provider_b", "mid_provider", "trusted_provider", "task_class",
+             "spec_hash", "max_price_a", "max_price_b", "max_price_mid", "max_price_trusted", "max_fee_bps", "max_flat_fee",
+             "budget", "reveal_deadline", "expiry")  # fmt: skip
     values = [bytes.fromhex(v[2:]) if isinstance(v, str) else v for v in raw[0]]
     fields = ("price_a", "answer_hash_a", "salt_a", "commitment_a", "price_b", "answer_hash_b", "salt_b",
-              "commitment_b", "price_trusted", "trusted_hash", "caller_sig", "sig_a", "sig_b", "trusted_sig")  # fmt: skip
+              "commitment_b", "price_mid", "mid_hash", "price_trusted", "trusted_hash", "caller_sig", "sig_a", "sig_b",
+              "mid_sig", "trusted_sig")  # fmt: skip
     return Settlement(JobAuthorization(**dict(zip(names, values, strict=True))), **dict(zip(fields, raw[1:], strict=True)))
 
 
@@ -633,6 +1039,8 @@ def test_with_the_chain_backend_batches_are_simulated_and_left_for_an_operator(w
     world.backend.submit([Settlement.from_json(stored)])
     runtime = MarketRuntime(world.relayer, world.caller, rpc=lambda method, params: [])
     assert confirm_batch(runtime, batch["id"], "0x" + "cd" * 32) == {"confirmed": 0, "not_found": 1}
+    # No event was found, so the batch is not recorded as sent on the operator's word.
+    assert world.market_store.batches(unsent_only=True)[0]["tx_hash"] is None
     # Found on the chain and equal to what was simulated: now it counts as settled.
     confirmed = world.relayer.confirm(batch["id"], "0x" + "cd" * 32, lambda auth: world.backend.settled_event(auth.job_key()))
     assert confirmed == {"confirmed": 1, "not_found": 0}
@@ -692,50 +1100,178 @@ def test_with_the_chain_backend_a_voucher_is_checked_against_the_reserve_and_rid
     assert batch["transaction"]["data"].startswith(to_hex(PULL_AND_SETTLE)) and batch["jobs"] == 1
     assert world.backend.credit_of(TOKEN, caller.address) == 0
 
+    # The operator says the pull was sent. That alone does not take the voucher out of the next batch:
+    # the transaction must exist, have succeeded, and carry the contract's Pulled event for this voucher.
+    from vw_service.market_api import PULLED_TOPIC
+
+    tx = "0x" + "ab" * 32
+
+    def log(address: bytes, payer: bytes, amount: int) -> dict[str, Any]:
+        topics = [to_hex(PULLED_TOPIC), to_hex(bytes(12) + payer), to_hex(bytes(12) + TOKEN)]
+        return {"address": to_hex(address), "topics": topics, "data": to_hex(amount.to_bytes(32, "big") * 2)}
+
+    contract = world.backend.address
+    receipts: list[Any] = [
+        None,  # no such transaction
+        {"status": "0x0", "logs": [log(contract, caller.address, 200_000)]},  # it reverted
+        {"status": "0x1", "logs": []},  # some other transaction
+        {"status": "0x1", "logs": [log(bytes.fromhex("77" * 20), caller.address, 200_000)]},  # another contract's log
+        {"status": "0x1", "logs": [log(contract, key("someone else").address, 200_000)]},  # another payer
+        {"status": "0x1", "logs": [log(contract, caller.address, 100_000)]},  # an older, smaller voucher
+        {"status": "0x1", "logs": [{"address": to_hex(contract), "topics": [], "data": "0x"}]},  # malformed
+    ]
+    for receipt in receipts:
+        runtime = MarketRuntime(world.relayer, world.caller, rpc=lambda method, params, receipt=receipt: receipt)
+        assert confirm_batch(runtime, pull["id"], tx) == {"confirmed": 0, "not_found": 0, "pulled": False}
+        assert pull["id"] in [b["id"] for b in world.market_store.batches(unsent_only=True)]
+        assert len(world.relayer._pending_vouchers()) == 1
+    assert world.relayer.confirm(pull["id"], tx, lambda auth: None)["pulled"] is False  # no way to check: not recorded
+    good = {"status": "0x1", "logs": [log(contract, caller.address, 200_000)]}
+    runtime = MarketRuntime(world.relayer, world.caller, rpc=lambda method, params: good)
+    assert confirm_batch(runtime, pull["id"], tx) == {"confirmed": 0, "not_found": 0, "pulled": True}
+    assert world.relayer._pending_vouchers() == []
+
 
 # ---- trusted answers are settled or put on record before their window ends ------------------
 
 
-def resolved_job(world: Market, headers: dict[str, str]) -> tuple[dict[str, Any], Settlement]:
-    """Runs split requests until one is decided by a trusted-role provider; returns its body and settlement."""
+def resolved_job(world: Market, headers: dict[str, str], prompt: str = SPLIT_MID_WRONG) -> tuple[dict[str, Any], Settlement]:
+    """Runs a split request until one is resolved above the pair; returns its body and settlement.
+    SPLIT_MID_WRONG: the mid answer matches neither, the trusted provider decides, both answers are carried.
+    SPLIT: the mid provider decides and only its answer is carried."""
     for _ in range(8):
-        body = api(world).post("/v1/answers", json={"prompt": SPLIT, "task_class": "arith"}, headers=headers).json()
+        body = api(world).post("/v1/answers", json={"prompt": prompt, "task_class": "arith"}, headers=headers).json()
         if body["status"] == "resolved":
             stored = world.market_store.job_settlement(body["settlement"]["jobs"][-1]["job_key"])
             assert stored is not None
             return body, Settlement.from_json(stored)
-    raise AssertionError("no request was decided by a trusted-role provider")
+    raise AssertionError("no request was resolved above the pair")
 
 
-def test_an_unsettled_trusted_answer_is_put_on_record_before_its_window_ends(world: Market) -> None:
+def test_unsettled_mid_and_trusted_answers_are_put_on_record_before_their_window_ends(world: Market) -> None:
     key_id, headers = new_key(world)
     world.relayer.market = replace(world.relayer.market, flush_inline=False)
     body, settlement = resolved_job(world, headers)
     auth = settlement.auth
+    job_key = auth.job_key()
     window_end = auth.reveal_deadline + world.backend.trusted_window()
-    assert window_end < auth.expiry and settlement.trusted_hash != bytes(32)
+    assert window_end < auth.expiry and settlement.trusted_hash != bytes(32) and settlement.mid_hash != bytes(32)
     # The settlement stays queued (say the operator's batches are not going out). Nothing is posted early.
     world.clock.advance(window_end - 301 - world.clock())
-    assert world.relayer.watch() == [] and world.backend.posted_evidence(auth.job_key())[2] == bytes(32)
+    assert world.relayer.watch() == [] and world.backend.posted_evidence(job_key) == (bytes(32),) * 4
     world.clock.advance(1)  # five minutes before the window ends
-    (posted,) = world.relayer.watch()
-    assert posted == {"job_key": to_hex(auth.job_key()), "deadline": window_end, "batch": None}
-    assert world.backend.posted_evidence(auth.job_key())[2] != bytes(32)
+    posted = world.relayer.watch()
+    assert posted == [
+        {"job_key": to_hex(job_key), "deadline": window_end, "batch": None, "function": function}
+        for function in ("postMidAnswer", "postTrustedAnswer")
+    ]
+    on_record = world.backend.posted_evidence(job_key)
+    assert on_record.mid_answer != bytes(32) and on_record.trusted_answer != bytes(32)
+    assert world.relayer._on_record(settlement) == {"mid": True, "trusted": True}
     assert world.relayer.watch() == []  # once
-    # After the window the posted answer still settles, and the job can no longer be settled as unresolved.
+    # After the window the posted answers still settle, and nobody can settle the job around either of them.
     world.clock.advance(400)
     unresolved = replace(settlement, price_trusted=0, trusted_hash=bytes(32), trusted_sig=b"")
     assert world.backend.submit([unresolved]).rejected[0].reason is Reason.TRUSTED_ANSWER_POSTED
+    without_mid = replace(settlement, price_mid=0, mid_hash=bytes(32), mid_sig=b"")
+    assert world.backend.submit([without_mid]).rejected[0].reason is Reason.MID_ANSWER_POSTED
     before = world.store.balance(key_id)
     flushed = world.relayer.flush()
     assert flushed["rejected"] == 0 and flushed["settled"] >= 1
-    event = world.backend.settled_event(auth.job_key())
+    event = world.backend.settled_event(job_key)
     assert event is not None and event.outcome is Outcome.ESCALATED and event.paid_trusted > 0
     assert world.store.balance(key_id) == before  # charged once, at the request
     assert body["status"] == "resolved"
 
 
-def test_a_trusted_answer_nobody_settled_or_posted_in_time_is_rejected_as_late_and_refunded(world: Market) -> None:
+def test_an_unsettled_mid_answer_that_decided_is_put_on_record_too(world: Market) -> None:
+    _, headers = new_key(world)
+    world.relayer.market = replace(world.relayer.market, flush_inline=False)
+    body, settlement = resolved_job(world, headers, SPLIT)
+    auth = settlement.auth
+    assert body["decided_by"] == "mid" and settlement.trusted_hash == bytes(32)
+    window_end = auth.reveal_deadline + world.backend.trusted_window()
+    world.clock.advance(window_end - 300 - world.clock())
+    (posted,) = world.relayer.watch()
+    assert posted["function"] == "postMidAnswer" and posted["job_key"] == to_hex(auth.job_key())
+    assert world.backend.posted_evidence(auth.job_key()).trusted_answer == bytes(32)
+    world.clock.advance(400)
+    assert world.relayer.flush()["settled"] >= 1
+    event = world.backend.settled_event(auth.job_key())
+    assert event is not None and event.outcome is Outcome.MID_DECIDED and event.paid_mid > 0
+
+
+def test_a_mid_answer_without_a_trusted_one_is_posted_and_the_job_settles_unresolved(world: Market) -> None:
+    """The mid provider matched neither answer and the trusted provider gave none: the job is unresolved,
+    which the contract takes only after the window, and then only with the mid answer that is on record."""
+    key_id, headers = new_key(world)
+    world.providers["top"].access.fail = True
+    body = api(world).post("/v1/answers", json={"prompt": SPLIT_MID_WRONG, "task_class": "arith"}, headers=headers).json()
+    assert (body["status"], body["decided_by"], body["charged"], body["answer"]) == ("no_answer", "nobody", 0, None)
+    assert body["settlement"]["status"] == "queued" and world.store.balance(key_id) == 1_000_000
+    job_key = body["settlement"]["jobs"][0]["job_key"]
+    settlement = Settlement.from_json(world.market_store.job_settlement(job_key) or {})
+    assert settlement.mid_hash == answer_hash("38") and settlement.trusted_hash == bytes(32)
+    window_end = settlement.auth.reveal_deadline + world.backend.trusted_window()
+    world.clock.advance(window_end - 300 - world.clock())
+    flushed = world.relayer.flush()
+    assert flushed["submitted"] == 0 and [p["function"] for p in flushed["posted"]] == ["postMidAnswer"]
+    world.clock.advance(300)
+    assert world.relayer.flush()["settled"] == 1
+    event = world.backend.settled_event(from_hex(job_key, 32))
+    assert event is not None and event.outcome is Outcome.UNRESOLVED and event.charged == 0 and event.flags & 16
+
+
+def test_an_answer_its_provider_posted_but_never_gave_the_relayer_is_read_from_its_event(world: Market) -> None:
+    """The trusted provider gave the relayer no answer, then put one on record itself. The contract refuses
+    the relayer's settlement without it (TrustedAnswerPosted); the relayer takes the answer from the event,
+    checks it against the contract's record and settles with it. The key, told "no answer", pays nothing."""
+    key_id, headers = new_key(world)
+    top = world.providers["top"]
+    top.access.fail = True
+    body = api(world).post("/v1/answers", json={"prompt": SPLIT_MID_WRONG, "task_class": "arith"}, headers=headers).json()
+    assert (body["status"], body["charged"]) == ("no_answer", 0)
+    job_key = body["settlement"]["jobs"][0]["job_key"]
+    before = Settlement.from_json(world.market_store.job_settlement(job_key) or {})
+    auth = before.auth
+    a, b = before.commitments()
+    struct = trusted_hash(auth.job_key(), 4_000, a, b, answer_hash("42"))
+    signature = top.signer.sign_digest(world.backend.domain.digest(struct))
+    world.backend.post_trusted_answer(auth, 4_000, a, b, answer_hash("42"), signature)
+    window_end = auth.reveal_deadline + world.backend.trusted_window()
+    world.clock.advance(window_end - 300 - world.clock())
+    assert [p["function"] for p in world.relayer.flush()["posted"]] == ["postMidAnswer"]  # its own carried answer
+    world.clock.advance(300)
+    first = world.relayer.flush()
+    assert (first["settled"], first["rejected"], first["adopted"]) == (0, 0, 1)
+    rebuilt = Settlement.from_json(world.market_store.job_settlement(job_key) or {})
+    assert (rebuilt.price_trusted, rebuilt.trusted_hash, rebuilt.trusted_sig) == (4_000, answer_hash("42"), signature)
+    assert rebuilt.mid_hash == before.mid_hash
+    assert world.relayer.flush()["settled"] == 1
+    event = world.backend.settled_event(from_hex(job_key, 32))
+    assert event is not None and event.outcome is Outcome.ESCALATED and event.paid_trusted == 3_960 and event.charged == 4_040
+    assert world.store.balance(key_id) == 1_000_000  # the operator bears the 4,040
+    # A log that does not hash to the contract's record is not taken: the job is rejected as before.
+    body = api(world).post("/v1/answers", json={"prompt": SPLIT_MID_WRONG, "task_class": "arith"}, headers=headers).json()
+    other_key = body["settlement"]["jobs"][0]["job_key"]
+    other = Settlement.from_json(world.market_store.job_settlement(other_key) or {})
+    a, b = other.commitments()
+    price = other.auth.max_price_trusted
+    struct = trusted_hash(other.auth.job_key(), price, a, b, answer_hash("42"))
+    world.backend.post_trusted_answer(
+        other.auth, price, a, b, answer_hash("42"), top.signer.sign_digest(world.backend.domain.digest(struct))
+    )
+    kept = world.backend._answers[other.auth.job_key()]
+    kept[max(kept)] = kept[max(kept)]._replace(price=price - 1)
+    window_end = other.auth.reveal_deadline + world.backend.trusted_window()
+    world.clock.advance(window_end - 300 - world.clock())
+    world.relayer.flush()
+    world.clock.advance(300)
+    spoiled = world.relayer.flush()
+    assert (spoiled["adopted"], spoiled["rejected"]) == (0, 1)
+
+
+def test_an_answer_nobody_settled_or_posted_in_time_is_rejected_as_late_and_refunded(world: Market) -> None:
     key_id, headers = new_key(world)
     world.relayer.market = replace(world.relayer.market, flush_inline=False)
     body, settlement = resolved_job(world, headers)
@@ -746,7 +1282,7 @@ def test_a_trusted_answer_nobody_settled_or_posted_in_time_is_rejected_as_late_a
     assert flushed["posted"] == [] and flushed["rejected"] == 1
     assert world.backend.settled_event(auth.job_key()) is None
     proofs = world.market_store.proofs(body["receipt_id"])
-    assert proofs["jobs"][-1]["settlement_status"] == "rejected"
+    assert proofs["jobs"][-1]["settlement_status"] == "rejected" and proofs["jobs"][-1]["reason"] == "MID_ANSWER_LATE"
     assert world.store.balance(key_id) == 1_000_000 - held + body["charged"]  # that job's charge came back
 
 
@@ -762,9 +1298,11 @@ def test_jobs_with_a_trusted_answer_are_submitted_first(world: Market) -> None:
     assert world.backend.settled_event(settlement.auth.job_key()) is not None
 
 
-def test_with_the_chain_backend_an_unsent_trusted_answer_becomes_an_unsigned_post_for_the_operator(world: Market) -> None:
+def test_with_the_chain_backend_unsent_answers_become_unsigned_posts_for_the_operator(
+    world: Market, caplog: pytest.LogCaptureFixture
+) -> None:
     from eth_abi import decode
-    from vw_client.settlement_backend import POST_TRUSTED_ANSWER, POST_TRUSTED_TYPES
+    from vw_client.settlement_backend import POST_MID_ANSWER, POST_TRUSTED_ANSWER, POST_TRUSTED_TYPES
 
     _, headers = new_key(world)
     node = Node(world)
@@ -775,17 +1313,46 @@ def test_with_the_chain_backend_an_unsent_trusted_answer_becomes_an_unsigned_pos
     window_end = auth.reveal_deadline + world.backend.trusted_window()
     world.clock.advance(window_end - 300 - world.clock())
     flushed = world.relayer.flush()
-    (posted,) = flushed["posted"]
-    assert posted["job_key"] == to_hex(auth.job_key()) and posted["deadline"] == window_end
-    batch = next(b for b in world.market_store.batches(unsent_only=True) if b["id"] == posted["batch"])
-    transaction = batch["transaction"]
-    assert transaction["purpose"] == "post_trusted_answer" and transaction["chainId"] == 42431
-    assert transaction["to"] == to_hex(world.backend.address) and "from" not in transaction and "nonce" not in transaction
-    data = from_hex(transaction["data"])
-    assert data[:4] == POST_TRUSTED_ANSWER
-    # Nothing reached the mirror behind the node; applying the stored call does what the contract would.
-    assert world.backend.posted_evidence(auth.job_key())[2] == bytes(32)
-    raw, *rest = decode(POST_TRUSTED_TYPES, data[4:])
-    world.backend.post_trusted_answer(settlement_from((raw, *[0] * 14)).auth, *rest)
-    assert world.backend.posted_evidence(auth.job_key())[2] != bytes(32)
-    assert world.relayer.flush()["posted"] == []
+    assert [p["function"] for p in flushed["posted"]] == ["postMidAnswer", "postTrustedAnswer"]
+    assert all(p["job_key"] == to_hex(auth.job_key()) and p["deadline"] == window_end for p in flushed["posted"])
+    unsent = {b["id"]: b for b in world.market_store.batches(unsent_only=True)}
+    batches = {p["function"]: unsent[p["batch"]] for p in flushed["posted"]}
+    heads = {"postMidAnswer": POST_MID_ANSWER, "postTrustedAnswer": POST_TRUSTED_ANSWER}
+    for function, batch in batches.items():
+        transaction = batch["transaction"]
+        assert transaction["purpose"] == ("post_mid_answer" if function == "postMidAnswer" else "post_trusted_answer")
+        assert transaction["chainId"] == 42431 and transaction["to"] == to_hex(world.backend.address)
+        assert "from" not in transaction and "nonce" not in transaction
+        assert from_hex(transaction["data"])[:4] == heads[function]
+    # Nothing reached the mirror behind the node. A transaction that was only built is not a posted
+    # answer: the job stays at risk, no further batch is made, and every pass says so again.
+    assert world.backend.posted_evidence(auth.job_key()) == (bytes(32),) * 4
+    runtime = MarketRuntime(world.relayer, world.caller, rpc=lambda method, params: [])
+    for _ in range(2):
+        caplog.clear()
+        assert world.relayer.flush()["posted"] == []
+        assert any("STILL NOT ON RECORD" in record.message and record.levelname == "CRITICAL" for record in caplog.records)
+    assert [job.job_key for job in world.market_store.at_risk(window_end, built=True)] == [to_hex(auth.job_key())]
+    purposes = [(b["transaction"] or {}).get("purpose") for b in world.market_store.batches()]
+    assert purposes.count("post_mid_answer") == purposes.count("post_trusted_answer") == 1
+    # Nor is one sent because the operator says so: the chain does not show the answer.
+    for batch in batches.values():
+        assert confirm_batch(runtime, batch["id"], "0x" + "ee" * 32) == {"confirmed": 0, "not_found": 0, "posted": False}
+        assert batch["id"] in [b["id"] for b in world.market_store.batches(unsent_only=True)]
+    # Applying a stored call does what the contract would; the chain then shows that answer, and only that one.
+    def apply(function: str) -> None:
+        raw, *rest = decode(POST_TRUSTED_TYPES, from_hex(batches[function]["transaction"]["data"])[4:])
+        post = world.backend.post_mid_answer if function == "postMidAnswer" else world.backend.post_trusted_answer
+        post(settlement_from((raw, *[0] * 17)).auth, *rest)
+
+    apply("postMidAnswer")
+    confirmed = {"confirmed": 0, "not_found": 0, "posted": True}
+    assert confirm_batch(runtime, batches["postMidAnswer"]["id"], "0x" + "ee" * 32) == confirmed
+    assert confirm_batch(runtime, batches["postTrustedAnswer"]["id"], "0x" + "ef" * 32) == confirmed | {"posted": False}
+    assert len(world.market_store.at_risk(window_end, built=True)) == 1  # the trusted answer is still not on record
+    apply("postTrustedAnswer")
+    assert confirm_batch(runtime, batches["postTrustedAnswer"]["id"], "0x" + "ef" * 32) == confirmed
+    assert not {b["id"] for b in batches.values()} & {b["id"] for b in world.market_store.batches(unsent_only=True)}
+    caplog.clear()
+    assert world.relayer.flush()["posted"] == [] and not [r for r in caplog.records if r.levelname == "CRITICAL"]
+    assert world.market_store.at_risk(window_end, built=True) == []

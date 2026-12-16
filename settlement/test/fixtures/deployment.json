@@ -3,8 +3,9 @@
   "chainId": 42431,
   "deployer": "0xD7598fc47caD3D494Ca8c490dC48bD1925A91BDB",
   "feeBps": 200,
-  "implementation": "0x25a138081716A4Fda683422aeb05674b65880326",
+  "implementation": "0xEC05BbC1b756977C25AD3f8974293ff237b65b7f",
   "owner": "0xD7598fc47caD3D494Ca8c490dC48bD1925A91BDB",
+  "previousImplementation": "0xC1eEc25315D43D4Fb992CC45FAFFba5Dc4404089",
   "settlement": "0x109dfe04AADf891C3F3445C5395B5577c0b58aAd",
   "tokens": [
     "0x20c0000000000000000000006a37DA5C996874BE",

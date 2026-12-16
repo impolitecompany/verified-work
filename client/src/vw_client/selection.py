@@ -112,8 +112,12 @@ def select_pair_by_agreement(
     exclude: Collection[Address] = (),
     policy: PairingPolicy = PairingPolicy(),
     families: Mapping[Address, str] | None = None,
+    require: Collection[Address] = (),
 ) -> tuple[ProviderRecord, ProviderRecord]:
     """The pair for one job. Raises NotEnoughProviders if no pair of eligible providers fits the cost cap.
+
+    `require`: only pairs that contain every one of these providers are candidates (a provider already
+    known to hold an answer for the request, when its partner is being replaced).
 
     `trusted_cost` is the caller's all-in cost of the trusted provider: what a disagreement costs.
 
@@ -137,6 +141,7 @@ def select_pair_by_agreement(
         for pair in combinations(pool, 2)
         if (max_total_cost is None or cost[pair[0].address] + cost[pair[1].address] <= max_total_cost)
         and (families is None or different_families(families, pair[0].address, pair[1].address))
+        and all(address in (pair[0].address, pair[1].address) for address in require)
     ]
     if not pairs:
         raise NotEnoughProviders(f"no usable pair among {len(pool)} eligible providers")

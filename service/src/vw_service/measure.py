@@ -138,16 +138,18 @@ def run(args: argparse.Namespace, env: Mapping[str, str]) -> dict[str, Any]:
                                "session_deposit_cap": args.session_deposit_cap_usd},
                 }  # fmt: skip
             access, start_nano, _ = build_access(access_config, env, ledger)
-            trusted = model in (MIDDLE_MODEL, TRUSTED_MODEL)
+            role = "mid" if model == MIDDLE_MODEL else "trusted" if model == TRUSTED_MODEL else "low_cost"
             node = ProviderNode(
                 signer=Signer(os.urandom(32)), domain=backend.domain, token=token, task_classes=classes,
-                roles=("trusted",) if trusted else ("low_cost",), family=FAMILIES[model], access=access,
+                roles=(role,), family=FAMILIES[model], access=access,
                 bid=StandingBid(FEE_BPS, start_nano), clock=clock, outcome_source=backend.settled_event,
                 funds_check=JobCheck(backend), limits=Limits(max_open_exposure=10**9, max_open_jobs=10**6),
             )  # fmt: skip
             server, thread, endpoint = serve_in_thread(create_provider_app(node))
             servers.append((server, thread))
-            if trusted:
+            if role == "mid":
+                backend.set_mid_provider(node.address)
+            elif role == "trusted":
                 backend.set_trusted_provider(node.address)
             relayer.register(node.registration(endpoint), kind="wrapped")
             nodes[model], accesses[model] = node, access
@@ -192,6 +194,7 @@ def run(args: argparse.Namespace, env: Mapping[str, str]) -> dict[str, Any]:
             "settlement": "in-memory mirror of the contract; no settlement transaction exists",
             "jobs": jobs,
             "status": {s: sum(r.status == s for _, r in results) for s in ("agreed", "resolved", "no_answer")},
+            "decided_by": {d: sum(r.decided_by == d for _, r in results) for d in ("low_cost", "mid", "trusted", "nobody")},
             "accuracy": correct / jobs if jobs else None,
             "upstream_cost_per_job_usd": sum(node.spent_nano for node in nodes.values()) / 1e9 / max(jobs, 1),
             "caller_charged_per_job_usd": charged / 1e6 / max(jobs, 1),

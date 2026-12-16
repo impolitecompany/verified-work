@@ -13,7 +13,10 @@ import {WorkSettlement} from "../src/WorkSettlement.sol";
  *
  *      Chains: 31337 (local anvil; no token is allowlisted, there is none) and 42431 (Tempo testnet;
  *      OUSD and USDC.e, each only after checking that the address has code). Every other chain is
- *      refused. No trusted provider is allowlisted: the owner does that with `setTrustedProvider`.
+ *      refused. No mid or trusted provider is allowlisted: the owner does that with `setMidProvider`
+ *      and `setTrustedProvider`. The flat fee is zero and the deposit caps are off after deployment
+ *      (`setFlatFee`, `setCaps`). Where caps are wanted from the first deposit on, set them before a
+ *      token is allowlisted: no token can come in before that.
  *
  *      The script takes no secrets, reads no environment variables and no files. The signer comes from
  *      forge at run time (`--account <keystore name>`); without `--broadcast` nothing is sent.

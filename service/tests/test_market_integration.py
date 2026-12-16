@@ -36,7 +36,7 @@ def specs_from_recorded(data: Any, low_cost: tuple[str, ...] = LOW_COST) -> list
             for task in data.tasks
         }
         mean_cost = sum(cost for _, cost in answers.values()) // len(answers)
-        roles = ("trusted",) if model in (MIDDLE_MODEL, TRUSTED_MODEL) else ("low_cost",)
+        roles = {MIDDLE_MODEL: ("mid",), TRUSTED_MODEL: ("trusted",)}.get(model, ("low_cost",))
         specs.append(ProviderSpec(model, FAMILIES[model], roles, answers, mean_cost, service=f"recorded:{model}"))
     return specs
 
@@ -98,8 +98,8 @@ def summarise(world: Market, data: Any, results: list[tuple[int, Any]], key_id: 
         "jobs": jobs,
         "status": {s: sum(r.status == s for _, r in results) for s in ("agreed", "resolved", "no_answer")},
         "ladder": {
-            "middle_decided": sum(len(r.attempts) == 1 and r.status == "resolved" and r.attempts[0].role == "middle" for _, r in results),
-            "went_to_trusted": sum(len(r.attempts) == 2 for _, r in results),
+            "middle_decided": sum(r.decided_by == "mid" for _, r in results),
+            "went_to_trusted": sum(r.decided_by == "trusted" for _, r in results),
         },
         "accuracy": correct / jobs,
         "model_cost_per_job_usd": sum(p["upstream_cost_usd"] for p in providers.values()) / jobs,
@@ -137,10 +137,10 @@ def test_180_recorded_tasks_through_the_signed_protocol(tmp_path: Path) -> None:
     assert stats["jobs_settled"] == 180
     assert stats["jobs_agreed"] == report["status"]["agreed"]
     assert stats["distinct_callers"] == 1 and stats["distinct_providers_paid"] == {"wrapped": 5, "independent": 0}
-    # Every upstream purchase a provider reported is counted once (a provider that could not answer at
-    # all sends no reply, so a few purchases go unreported).
+    # Every upstream purchase a provider reported is counted once. A provider whose purchase gave no usable
+    # answer says so before the job is written and takes no part in it, so those purchases go unreported.
     calls = sum(p["upstream_calls"] for p in report["providers"].values())
-    assert calls - 5 <= stats["upstream_mpp_payments_total"]["payments"] <= calls
+    assert calls - 40 <= stats["upstream_mpp_payments_total"]["payments"] <= calls
 
     # The ladder was used, and the result is at least as good as the trusted model alone (97.2% on these tasks).
     assert report["ladder"]["middle_decided"] > 0 and report["ladder"]["went_to_trusted"] > 0

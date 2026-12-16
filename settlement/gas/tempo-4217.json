@@ -2,28 +2,32 @@
  "network": "mainnet",
  "chainId": 4217,
  "rpc": "https://rpc.tempo.xyz",
- "block": 54030639,
- "timestamp": 1797372610,
+ "block": 54050314,
+ "timestamp": 1797383157,
  "baseFeePerGas": 600000000,
  "client": "tempo/v1.19.4-4483e2a/x86_64-unknown-linux-gnu",
  "implementation": "0xA9f671282405f0eA23de735431FFe37f7018a6A0",
  "proxy": "0x04402ac412a21D2857c3416F87E778f61eAd2bD2",
- "runtimeBytes": 19585,
- "batchMarginalPerJob_agreed": 35846.9,
+ "runtimeBytes": 22445,
+ "batchMarginalPerJob_agreed": 38458.95,
  "credits": {
-  "caller": 12447888,
-  "providerA": 968200,
-  "providerB": 1025648,
+  "caller": 9542256,
+  "providerA": 1978000,
+  "providerB": 1929076,
+  "mid": 475200,
   "trusted": 99000,
-  "treasury": 70264
+  "treasury": 299468
  },
- "settlementTokenBalance": 14611000,
+ "settlementTokenBalance": 14323000,
  "parity": {
   "channelId_local_equals_node": true,
   "voucherDigest_local_equals_node": true,
   "expiringNonceHash": "0x1651884db28cafae8d61ef73bd0124ae644234c19506cab765cec3eb056cb0da",
   "expiringNonceHash_same_in_second_simulation": true,
   "sum_of_credits_equals_token_balance": true,
+  "totalCredit_equals_token_balance": true,
+  "capped_pull_in_batch_rejected_and_jobs_settled_as_expected": true,
+  "flat_fee_in_event_as_expected": true,
   "caller_fee_units_deducted_in_simulation": 357,
   "caller_token_balance_as_expected": true,
   "verifier_valid_secp256k1": 1,
@@ -46,18 +50,18 @@
   },
   {
    "label": "deploy implementation",
-   "gasUsed": 20932224,
+   "gasUsed": 23839371,
    "status": 1,
    "calldata": {
-    "bytes": 19816,
-    "zero": 178,
-    "nonzero": 19638,
-    "gas_16_4": 314920
+    "bytes": 22676,
+    "zero": 141,
+    "nonzero": 22535,
+    "gas_16_4": 361124
    }
   },
   {
    "label": "deploy ERC1967Proxy + initialize",
-   "gasUsed": 1635476,
+   "gasUsed": 1636006,
    "status": 1,
    "calldata": {
     "bytes": 876,
@@ -68,7 +72,7 @@
   },
   {
    "label": "owner: setTokenAllowed",
-   "gasUsed": 284716,
+   "gasUsed": 284755,
    "status": 1,
    "calldata": {
     "bytes": 68,
@@ -79,7 +83,18 @@
   },
   {
    "label": "owner: setTrustedProvider",
-   "gasUsed": 285765,
+   "gasUsed": 285865,
+   "status": 1,
+   "calldata": {
+    "bytes": 68,
+    "zero": 43,
+    "nonzero": 25,
+    "gas_16_4": 572
+   }
+  },
+  {
+   "label": "owner: setMidProvider",
+   "gasUsed": 285777,
    "status": 1,
    "calldata": {
     "bytes": 68,
@@ -134,6 +149,17 @@
   },
   {
    "label": "setup: first transaction ever of a new account (trusted): empty call to itself",
+   "gasUsed": 271000,
+   "status": 1,
+   "calldata": {
+    "bytes": 0,
+    "zero": 0,
+    "nonzero": 0,
+    "gas_16_4": 0
+   }
+  },
+  {
+   "label": "setup: first transaction ever of a new account (mid): empty call to itself",
    "gasUsed": 271000,
    "status": 1,
    "calldata": {
@@ -206,7 +232,7 @@
   },
   {
    "label": "pull, first (creates the caller's credit slot; contract payee calls reserve.settle)",
-   "gasUsed": 341348,
+   "gasUsed": 596632,
    "status": 1,
    "calldata": {
     "bytes": 420,
@@ -217,7 +243,7 @@
   },
   {
    "label": "pull, later (credit slot exists)",
-   "gasUsed": 87736,
+   "gasUsed": 95720,
    "status": 1,
    "calldata": {
     "bytes": 420,
@@ -228,7 +254,7 @@
   },
   {
    "label": "probe: same voucher again (must fail: AmountNotIncreasing)",
-   "gasUsed": 47579,
+   "gasUsed": 47867,
    "status": 0,
    "calldata": {
     "bytes": 420,
@@ -245,7 +271,7 @@
   },
   {
    "label": "probe: voucher above the deposit (must fail: AmountExceedsDeposit)",
-   "gasUsed": 47603,
+   "gasUsed": 47891,
    "status": 0,
    "calldata": {
     "bytes": 420,
@@ -262,7 +288,7 @@
   },
   {
    "label": "probe: voucher signed by another key (must fail: InvalidSignature)",
-   "gasUsed": 50687,
+   "gasUsed": 50975,
    "status": 0,
    "calldata": {
     "bytes": 420,
@@ -279,206 +305,500 @@
   },
   {
    "label": "view: authorizationDigest(job 0)",
-   "gasUsed": 30984,
+   "gasUsed": 32233,
    "status": 1,
    "calldata": {
-    "bytes": 484,
-    "zero": 335,
-    "nonzero": 149,
-    "gas_16_4": 3724
+    "bytes": 580,
+    "zero": 429,
+    "nonzero": 151,
+    "gas_16_4": 4132
    },
-   "returnData": "0x437081531e72dad2a798dfeb66f06a8670670b9f7e41952dfd5a5d5ae90cefdb"
+   "returnData": "0x88f25887ab0a2fecf228ea4391930192b2d03b02afa88aa811abe3e01ad2c051"
   },
   {
    "label": "settle, agreed, FIRST job of fresh parties (new slots: A, B, treasury credit, nonce word)",
-   "gasUsed": 1080771,
+   "gasUsed": 1082983,
    "status": 1,
    "calldata": {
-    "bytes": 1380,
-    "zero": 893,
-    "nonzero": 487,
-    "gas_16_4": 11364
+    "bytes": 1604,
+    "zero": 1115,
+    "nonzero": 489,
+    "gas_16_4": 12284
    }
   },
   {
    "label": "settle, agreed, steady state",
-   "gasUsed": 89561,
+   "gasUsed": 91797,
    "status": 1,
    "calldata": {
-    "bytes": 1380,
-    "zero": 892,
-    "nonzero": 488,
-    "gas_16_4": 11376
+    "bytes": 1604,
+    "zero": 1112,
+    "nonzero": 492,
+    "gas_16_4": 12320
    }
   },
   {
    "label": "settle, agreed, steady state, EIP-2098 compact signatures",
-   "gasUsed": 89401,
+   "gasUsed": 91704,
    "status": 1,
    "calldata": {
-    "bytes": 1284,
-    "zero": 800,
-    "nonzero": 484,
-    "gas_16_4": 10944
+    "bytes": 1508,
+    "zero": 1018,
+    "nonzero": 490,
+    "gas_16_4": 11912
    }
   },
   {
    "label": "settle, escalated, both revealed, trusted matches A, FIRST for the trusted provider (new slot)",
-   "gasUsed": 347414,
+   "gasUsed": 352455,
    "status": 1,
    "calldata": {
-    "bytes": 1476,
-    "zero": 887,
-    "nonzero": 589,
-    "gas_16_4": 12972
+    "bytes": 1700,
+    "zero": 1107,
+    "nonzero": 593,
+    "gas_16_4": 13916
    }
   },
   {
    "label": "settle, escalated, both revealed, trusted matches A, steady state",
-   "gasUsed": 98158,
+   "gasUsed": 103155,
    "status": 1,
    "calldata": {
-    "bytes": 1476,
-    "zero": 887,
-    "nonzero": 589,
-    "gas_16_4": 12972
+    "bytes": 1700,
+    "zero": 1107,
+    "nonzero": 593,
+    "gas_16_4": 13916
    }
   },
   {
    "label": "settle, escalated, both revealed, trusted matches neither, steady state",
-   "gasUsed": 92678,
+   "gasUsed": 97688,
    "status": 1,
    "calldata": {
-    "bytes": 1476,
-    "zero": 886,
-    "nonzero": 590,
-    "gas_16_4": 12984
+    "bytes": 1700,
+    "zero": 1109,
+    "nonzero": 591,
+    "gas_16_4": 13892
    }
   },
   {
    "label": "settle, escalated, B did not reveal (commit signature), trusted matches A",
-   "gasUsed": 99644,
+   "gasUsed": 104517,
    "status": 1,
    "calldata": {
-    "bytes": 1476,
-    "zero": 919,
-    "nonzero": 557,
-    "gas_16_4": 12588
+    "bytes": 1700,
+    "zero": 1139,
+    "nonzero": 561,
+    "gas_16_4": 13532
    }
   },
   {
    "label": "settle, unresolved (no trusted answer after the window), nobody paid",
-   "gasUsed": 70152,
+   "gasUsed": 72641,
    "status": 1,
    "calldata": {
-    "bytes": 1380,
-    "zero": 893,
-    "nonzero": 487,
-    "gas_16_4": 11364
+    "bytes": 1604,
+    "zero": 1113,
+    "nonzero": 491,
+    "gas_16_4": 12308
+   }
+  },
+  {
+   "label": "settle, agreed, steady state, job that names a mid provider (not asked)",
+   "gasUsed": 92285,
+   "status": 1,
+   "calldata": {
+    "bytes": 1604,
+    "zero": 1089,
+    "nonzero": 515,
+    "gas_16_4": 12596
+   }
+  },
+  {
+   "label": "settle, mid-decided (mid matches A), FIRST for the mid provider (new slot)",
+   "gasUsed": 355398,
+   "status": 1,
+   "calldata": {
+    "bytes": 1700,
+    "zero": 1086,
+    "nonzero": 614,
+    "gas_16_4": 14168
+   }
+  },
+  {
+   "label": "settle, mid-decided (mid matches A), steady state",
+   "gasUsed": 106030,
+   "status": 1,
+   "calldata": {
+    "bytes": 1700,
+    "zero": 1088,
+    "nonzero": 612,
+    "gas_16_4": 14144
+   }
+  },
+  {
+   "label": "settle, mid-decided, B did not reveal (commit signature), mid matches A",
+   "gasUsed": 107406,
+   "status": 1,
+   "calldata": {
+    "bytes": 1700,
+    "zero": 1117,
+    "nonzero": 583,
+    "gas_16_4": 13796
+   }
+  },
+  {
+   "label": "settle, full escalation: mid matches neither, trusted matches A, steady state",
+   "gasUsed": 114358,
+   "status": 1,
+   "calldata": {
+    "bytes": 1796,
+    "zero": 1080,
+    "nonzero": 716,
+    "gas_16_4": 15776
+   }
+  },
+  {
+   "label": "settle, full escalation: mid, trusted and A all equal (three payees), steady state",
+   "gasUsed": 119808,
+   "status": 1,
+   "calldata": {
+    "bytes": 1796,
+    "zero": 1083,
+    "nonzero": 713,
+    "gas_16_4": 15740
+   }
+  },
+  {
+   "label": "settle, escalated on a mid job without a mid answer, trusted matches A",
+   "gasUsed": 105873,
+   "status": 1,
+   "calldata": {
+    "bytes": 1700,
+    "zero": 1086,
+    "nonzero": 614,
+    "gas_16_4": 14168
    }
   },
   {
    "label": "postTrustedAnswer by a third party (new evidence slot)",
-   "gasUsed": 303963,
+   "gasUsed": 304277,
    "status": 1,
    "calldata": {
-    "bytes": 772,
-    "zero": 454,
-    "nonzero": 318,
-    "gas_16_4": 6904
+    "bytes": 868,
+    "zero": 548,
+    "nonzero": 320,
+    "gas_16_4": 7312
+   }
+  },
+  {
+   "label": "postMidAnswer by a third party (new evidence slot)",
+   "gasUsed": 304918,
+   "status": 1,
+   "calldata": {
+    "bytes": 868,
+    "zero": 528,
+    "nonzero": 340,
+    "gas_16_4": 7552
    }
   },
   {
    "label": "postReveal by provider B (new evidence slot)",
-   "gasUsed": 312003,
+   "gasUsed": 312930,
    "status": 1,
    "calldata": {
-    "bytes": 1124,
-    "zero": 670,
-    "nonzero": 454,
-    "gas_16_4": 9944
+    "bytes": 1220,
+    "zero": 764,
+    "nonzero": 456,
+    "gas_16_4": 10352
    }
   },
   {
    "label": "settleBatch, 1 agreed job",
-   "gasUsed": 90635,
+   "gasUsed": 92896,
    "status": 1,
    "calldata": {
-    "bytes": 1476,
-    "zero": 984,
-    "nonzero": 492,
-    "gas_16_4": 11808
+    "bytes": 1700,
+    "zero": 1205,
+    "nonzero": 495,
+    "gas_16_4": 12740
    }
   },
   {
    "label": "settleBatch, 10 agreed jobs",
-   "gasUsed": 411739,
+   "gasUsed": 436825,
    "status": 1,
    "calldata": {
-    "bytes": 13860,
-    "zero": 8992,
-    "nonzero": 4868,
-    "gas_16_4": 113856
+    "bytes": 16100,
+    "zero": 11210,
+    "nonzero": 4890,
+    "gas_16_4": 123080
    }
   },
   {
    "label": "settleBatch, 50 agreed jobs",
-   "gasUsed": 1845615,
+   "gasUsed": 1975183,
    "status": 1,
    "calldata": {
-    "bytes": 68900,
-    "zero": 44616,
-    "nonzero": 24284,
-    "gas_16_4": 567008
+    "bytes": 80100,
+    "zero": 55648,
+    "nonzero": 24452,
+    "gas_16_4": 613824
    }
   },
   {
    "label": "settleBatch, 10 escalated jobs (trusted matches A)",
-   "gasUsed": 478997,
+   "gasUsed": 531966,
    "status": 1,
    "calldata": {
-    "bytes": 14820,
-    "zero": 8956,
-    "nonzero": 5864,
-    "gas_16_4": 129648
+    "bytes": 17060,
+    "zero": 11169,
+    "nonzero": 5891,
+    "gas_16_4": 138932
+   }
+  },
+  {
+   "label": "settleBatch, 10 mid-decided jobs (mid matches A)",
+   "gasUsed": 561206,
+   "status": 1,
+   "calldata": {
+    "bytes": 17060,
+    "zero": 10951,
+    "nonzero": 6109,
+    "gas_16_4": 141548
+   }
+  },
+  {
+   "label": "settleBatch, 10 full escalations (mid matches neither, trusted matches A)",
+   "gasUsed": 626008,
+   "status": 1,
+   "calldata": {
+    "bytes": 18020,
+    "zero": 10891,
+    "nonzero": 7129,
+    "gas_16_4": 157628
    }
   },
   {
    "label": "settleBatch non-strict, 10 jobs of which 1 has a bad signature",
-   "gasUsed": 414023,
+   "gasUsed": 438232,
    "status": 1,
    "calldata": {
-    "bytes": 13860,
-    "zero": 8998,
-    "nonzero": 4862,
-    "gas_16_4": 113784
+    "bytes": 16100,
+    "zero": 11210,
+    "nonzero": 4890,
+    "gas_16_4": 123080
    }
   },
   {
    "label": "settle, agreed, steady parties, first nonce of a NEW bitmap word (every 256 jobs)",
-   "gasUsed": 338907,
+   "gasUsed": 341085,
    "status": 1,
    "calldata": {
-    "bytes": 1380,
-    "zero": 890,
-    "nonzero": 490,
-    "gas_16_4": 11400
+    "bytes": 1604,
+    "zero": 1113,
+    "nonzero": 491,
+    "gas_16_4": 12308
    }
   },
   {
    "label": "pullAndSettleBatch, 1 voucher + 10 agreed jobs",
-   "gasUsed": 466312,
+   "gasUsed": 498538,
    "status": 1,
    "calldata": {
-    "bytes": 14372,
-    "zero": 9321,
-    "nonzero": 5051,
-    "gas_16_4": 118100
+    "bytes": 16612,
+    "zero": 11528,
+    "nonzero": 5084,
+    "gas_16_4": 127456
+   }
+  },
+  {
+   "label": "owner: setCaps(1, 0) (first: new slot)",
+   "gasUsed": 284579,
+   "status": 1,
+   "calldata": {
+    "bytes": 68,
+    "zero": 63,
+    "nonzero": 5,
+    "gas_16_4": 332
+   }
+  },
+  {
+   "label": "probe: pull above the account cap (must fail: AccountCapExceeded)",
+   "gasUsed": 87240,
+   "status": 0,
+   "calldata": {
+    "bytes": 420,
+    "zero": 231,
+    "nonzero": 189,
+    "gas_16_4": 3948
+   },
+   "returnData": "0x",
+   "error": {
+    "code": 3,
+    "message": "execution reverted",
+    "data": "0xd08dc6660000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000072ffec"
+   }
+  },
+  {
+   "label": "probe: strict pullAndSettleBatch with that voucher (must fail: AccountCapExceeded)",
+   "gasUsed": 100666,
+   "status": 0,
+   "calldata": {
+    "bytes": 2212,
+    "zero": 1527,
+    "nonzero": 685,
+    "gas_16_4": 17068
+   },
+   "returnData": "0x",
+   "error": {
+    "code": 3,
+    "message": "execution reverted",
+    "data": "0xd08dc6660000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000072ffec"
+   }
+  },
+  {
+   "label": "pullAndSettleBatch non-strict, 1 voucher refused by the account cap + 10 agreed jobs (jobs settle)",
+   "gasUsed": 500356,
+   "status": 1,
+   "calldata": {
+    "bytes": 16612,
+    "zero": 11528,
+    "nonzero": 5084,
+    "gas_16_4": 127456
+   }
+  },
+  {
+   "label": "settle, agreed, steady state, caps set far below the credits (settlement does not read them)",
+   "gasUsed": 91853,
+   "status": 1,
+   "calldata": {
+    "bytes": 1604,
+    "zero": 1111,
+    "nonzero": 493,
+    "gas_16_4": 12332
+   }
+  },
+  {
+   "label": "withdraw, provider B, part of its credit, caps set far below it",
+   "gasUsed": 68136,
+   "status": 1,
+   "calldata": {
+    "bytes": 100,
+    "zero": 64,
+    "nonzero": 36,
+    "gas_16_4": 832
+   }
+  },
+  {
+   "label": "setup: approve for the capped deposits",
+   "gasUsed": 32918,
+   "status": 1,
+   "calldata": {
+    "bytes": 68,
+    "zero": 43,
+    "nonzero": 25,
+    "gas_16_4": 572
+   }
+  },
+  {
+   "label": "probe: deposit above the account cap (must fail: AccountCapExceeded)",
+   "gasUsed": 72434,
+   "status": 0,
+   "calldata": {
+    "bytes": 68,
+    "zero": 53,
+    "nonzero": 15,
+    "gas_16_4": 452
+   },
+   "returnData": "0x",
+   "error": {
+    "code": 3,
+    "message": "execution reverted",
+    "data": "0xd08dc666000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000005ff3f5"
+   }
+  },
+  {
+   "label": "owner: setCaps(0, 1) ",
+   "gasUsed": 35279,
+   "status": 1,
+   "calldata": {
+    "bytes": 68,
+    "zero": 63,
+    "nonzero": 5,
+    "gas_16_4": 332
+   }
+  },
+  {
+   "label": "probe: deposit above the total cap (must fail: TotalCapExceeded)",
+   "gasUsed": 72497,
+   "status": 0,
+   "calldata": {
+    "bytes": 68,
+    "zero": 53,
+    "nonzero": 15,
+    "gas_16_4": 452
+   },
+   "returnData": "0x",
+   "error": {
+    "code": 3,
+    "message": "execution reverted",
+    "data": "0x0248591500000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000b71719"
+   }
+  },
+  {
+   "label": "probe: pull above the total cap (must fail: TotalCapExceeded)",
+   "gasUsed": 87303,
+   "status": 0,
+   "calldata": {
+    "bytes": 420,
+    "zero": 231,
+    "nonzero": 189,
+    "gas_16_4": 3948
+   },
+   "returnData": "0x",
+   "error": {
+    "code": 3,
+    "message": "execution reverted",
+    "data": "0x0248591500000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000c65958"
+   }
+  },
+  {
+   "label": "owner: setCaps(1000000000000, 1000000000000) (both set, neither binding)",
+   "gasUsed": 35363,
+   "status": 1,
+   "calldata": {
+    "bytes": 68,
+    "zero": 56,
+    "nonzero": 12,
+    "gas_16_4": 416
+   }
+  },
+  {
+   "label": "pull, later, both caps set and not binding (the refused voucher, now accepted)",
+   "gasUsed": 95778,
+   "status": 1,
+   "calldata": {
+    "bytes": 420,
+    "zero": 231,
+    "nonzero": 189,
+    "gas_16_4": 3948
+   }
+  },
+  {
+   "label": "owner: setCaps(0, 0) (off again)",
+   "gasUsed": 40167,
+   "status": 1,
+   "calldata": {
+    "bytes": 68,
+    "zero": 64,
+    "nonzero": 4,
+    "gas_16_4": 320
    }
   },
   {
    "label": "withdraw, provider A, part of its credit, to itself (no OUSD balance yet: new token slot)",
-   "gasUsed": 67201,
+   "gasUsed": 72436,
    "status": 1,
    "calldata": {
     "bytes": 100,
@@ -489,7 +809,7 @@
   },
   {
    "label": "withdraw, provider A, part of its credit, to itself (existing OUSD holder)",
-   "gasUsed": 62901,
+   "gasUsed": 68136,
    "status": 1,
    "calldata": {
     "bytes": 100,
@@ -500,7 +820,7 @@
   },
   {
    "label": "withdraw, provider B, part of its credit, to an existing OUSD holder",
-   "gasUsed": 62901,
+   "gasUsed": 68136,
    "status": 1,
    "calldata": {
     "bytes": 100,
@@ -511,7 +831,7 @@
   },
   {
    "label": "view: trusted credit before its full withdrawal",
-   "gasUsed": 29158,
+   "gasUsed": 29175,
    "status": 1,
    "calldata": {
     "bytes": 68,
@@ -519,11 +839,11 @@
     "nonzero": 34,
     "gas_16_4": 680
    },
-   "returnData": "0x0000000000000000000000000000000000000000000000000000000000152610"
+   "returnData": "0x000000000000000000000000000000000000000000000000000000000028c968"
   },
   {
    "label": "withdraw, trusted provider, ALL of its credit (clears the slot), to an existing holder",
-   "gasUsed": 67813,
+   "gasUsed": 73048,
    "status": 1,
    "calldata": {
     "bytes": 100,
@@ -534,13 +854,13 @@
   },
   {
    "label": "closeChannel by the caller (capture = settled; reserve refunds the rest)",
-   "gasUsed": 79375,
+   "gasUsed": 79440,
    "status": 1,
    "calldata": {
     "bytes": 356,
-    "zero": 232,
-    "nonzero": 124,
-    "gas_16_4": 2912
+    "zero": 230,
+    "nonzero": 126,
+    "gas_16_4": 2936
    }
   },
   {
@@ -584,7 +904,7 @@
   },
   {
    "label": "pull during the close grace period (899 s after requestClose)",
-   "gasUsed": 87748,
+   "gasUsed": 95732,
    "status": 1,
    "calldata": {
     "bytes": 420,
@@ -606,7 +926,7 @@
   },
   {
    "label": "deposit: approve (token precompile)",
-   "gasUsed": 32942,
+   "gasUsed": 28642,
    "status": 1,
    "calldata": {
     "bytes": 68,
@@ -617,7 +937,7 @@
   },
   {
    "label": "deposit(token, amount)",
-   "gasUsed": 77607,
+   "gasUsed": 85357,
    "status": 1,
    "calldata": {
     "bytes": 68,
@@ -628,7 +948,7 @@
   },
   {
    "label": "lock(token, until) by the caller",
-   "gasUsed": 33816,
+   "gasUsed": 33921,
    "status": 1,
    "calldata": {
     "bytes": 68,
@@ -639,7 +959,7 @@
   },
   {
    "label": "probe: caller withdraw while locked (must fail: CreditIsLocked)",
-   "gasUsed": 30119,
+   "gasUsed": 30202,
    "status": 0,
    "calldata": {
     "bytes": 100,
@@ -651,52 +971,157 @@
    "error": {
     "code": 3,
     "message": "execution reverted",
-    "data": "0x1eda6e7a000000000000000000000000000000000000000000000000000000006b230c42"
+    "data": "0x1eda6e7a000000000000000000000000000000000000000000000000000000006b233575"
+   }
+  },
+  {
+   "label": "settle, agreed, steady state, flat fee zero (reference for the next row)",
+   "gasUsed": 91809,
+   "status": 1,
+   "calldata": {
+    "bytes": 1604,
+    "zero": 1111,
+    "nonzero": 493,
+    "gas_16_4": 12332
+   }
+  },
+  {
+   "label": "owner: setFlatFee(2500)",
+   "gasUsed": 35026,
+   "status": 1,
+   "calldata": {
+    "bytes": 36,
+    "zero": 30,
+    "nonzero": 6,
+    "gas_16_4": 216
+   }
+  },
+  {
+   "label": "settle, agreed, steady state, flat fee 2500",
+   "gasUsed": 91819,
+   "status": 1,
+   "calldata": {
+    "bytes": 1604,
+    "zero": 1112,
+    "nonzero": 492,
+    "gas_16_4": 12320
+   }
+  },
+  {
+   "label": "settle, mid-decided (mid matches A), steady state, flat fee 2500",
+   "gasUsed": 106098,
+   "status": 1,
+   "calldata": {
+    "bytes": 1700,
+    "zero": 1086,
+    "nonzero": 614,
+    "gas_16_4": 14168
+   }
+  },
+  {
+   "label": "settle, unresolved, flat fee 2500 set (charges nothing)",
+   "gasUsed": 72597,
+   "status": 1,
+   "calldata": {
+    "bytes": 1604,
+    "zero": 1113,
+    "nonzero": 491,
+    "gas_16_4": 12308
+   }
+  },
+  {
+   "label": "settleBatch, 10 agreed jobs, flat fee 2500",
+   "gasUsed": 436805,
+   "status": 1,
+   "calldata": {
+    "bytes": 16100,
+    "zero": 11208,
+    "nonzero": 4892,
+    "gas_16_4": 123104
+   }
+  },
+  {
+   "label": "settleBatch, 50 agreed jobs, flat fee 2500",
+   "gasUsed": 1975291,
+   "status": 1,
+   "calldata": {
+    "bytes": 80100,
+    "zero": 55661,
+    "nonzero": 24439,
+    "gas_16_4": 613668
+   }
+  },
+  {
+   "label": "probe: job whose caller signed maxFlatFee 0 (must fail: FlatFeeAboveMax)",
+   "gasUsed": 51770,
+   "status": 0,
+   "calldata": {
+    "bytes": 1604,
+    "zero": 1113,
+    "nonzero": 491,
+    "gas_16_4": 12308
+   },
+   "returnData": "0x",
+   "error": {
+    "code": 3,
+    "message": "execution reverted",
+    "data": "0x7f1967ffd9f51e92fed56652cb565b529e3808780565396e177208352c5a2f248a9711d8000000000000000000000000000000000000000000000000000000000000001a"
+   }
+  },
+  {
+   "label": "owner: setFlatFee(0) (off again)",
+   "gasUsed": 35002,
+   "status": 1,
+   "calldata": {
+    "bytes": 36,
+    "zero": 32,
+    "nonzero": 4,
+    "gas_16_4": 192
    }
   },
   {
    "label": "probe: unresolved although a trusted answer was posted (must fail: TrustedAnswerPosted)",
-   "gasUsed": 62791,
+   "gasUsed": 64243,
    "status": 0,
    "calldata": {
-    "bytes": 1380,
-    "zero": 891,
-    "nonzero": 489,
-    "gas_16_4": 11388
+    "bytes": 1604,
+    "zero": 1113,
+    "nonzero": 491,
+    "gas_16_4": 12308
    },
    "returnData": "0x",
    "error": {
     "code": 3,
     "message": "execution reverted",
-    "data": "0x7f1967ffb35090535b3989b76dab487b5a4ceaccfbadb766abbf7cf5acc4bc44a9e7ac1d0000000000000000000000000000000000000000000000000000000000000013"
+    "data": "0x7f1967fff016674c15b1c42f31dd115e25f8f247d6b73cf71e7b2df803baba988d78927a0000000000000000000000000000000000000000000000000000000000000013"
    }
   },
   {
    "label": "probe: trusted answer first shown after its window (must fail: TrustedAnswerLate)",
-   "gasUsed": 68437,
+   "gasUsed": 73296,
    "status": 0,
    "calldata": {
-    "bytes": 1476,
-    "zero": 887,
-    "nonzero": 589,
-    "gas_16_4": 12972
+    "bytes": 1700,
+    "zero": 1109,
+    "nonzero": 591,
+    "gas_16_4": 13892
    },
    "returnData": "0x",
    "error": {
     "code": 3,
     "message": "execution reverted",
-    "data": "0x7f1967ffd6a1b2f29851df19a1c7aead35f8a5b474657cb7423d9c36545b8326db43872c0000000000000000000000000000000000000000000000000000000000000012"
+    "data": "0x7f1967ffaa37ccfb283eb939a07f60ef9dc7cfc269d1a99ea9f9de01bec74736a9bd1b530000000000000000000000000000000000000000000000000000000000000012"
    }
   },
   {
    "label": "probe: postTrustedAnswer after the window (must fail: TrustedWindowPassed)",
-   "gasUsed": 38230,
+   "gasUsed": 39319,
    "status": 0,
    "calldata": {
-    "bytes": 772,
-    "zero": 455,
-    "nonzero": 317,
-    "gas_16_4": 6892
+    "bytes": 868,
+    "zero": 549,
+    "nonzero": 319,
+    "gas_16_4": 7300
    },
    "returnData": "0x",
    "error": {
@@ -707,46 +1132,119 @@
   },
   {
    "label": "probe: unresolved claiming a posted reveal is missing (must fail: EvidenceContradicts)",
-   "gasUsed": 61880,
+   "gasUsed": 63330,
    "status": 0,
    "calldata": {
-    "bytes": 1380,
-    "zero": 923,
-    "nonzero": 457,
-    "gas_16_4": 11004
+    "bytes": 1604,
+    "zero": 1144,
+    "nonzero": 460,
+    "gas_16_4": 11936
    },
    "returnData": "0x",
    "error": {
     "code": 3,
     "message": "execution reverted",
-    "data": "0x7f1967ff346592d71a4488bec712cb3dadd6851d355f1d72ae42457dcc9eb66368d066860000000000000000000000000000000000000000000000000000000000000011"
+    "data": "0x7f1967ff8ddcafea4bdbe813e9696230c00e73fd56d626071bff6cff9894fdf508ec4ec00000000000000000000000000000000000000000000000000000000000000011"
+   }
+  },
+  {
+   "label": "probe: unresolved although a mid answer was posted (must fail: MidAnswerPosted)",
+   "gasUsed": 64768,
+   "status": 0,
+   "calldata": {
+    "bytes": 1604,
+    "zero": 1091,
+    "nonzero": 513,
+    "gas_16_4": 12572
+   },
+   "returnData": "0x",
+   "error": {
+    "code": 3,
+    "message": "execution reverted",
+    "data": "0x7f1967ff383c6a8bd341a913d2987abab6f8720bb413c586f6395e94386a11203540f07d0000000000000000000000000000000000000000000000000000000000000019"
+   }
+  },
+  {
+   "label": "probe: mid answer first shown after the window (must fail: MidAnswerLate)",
+   "gasUsed": 73985,
+   "status": 0,
+   "calldata": {
+    "bytes": 1700,
+    "zero": 1087,
+    "nonzero": 613,
+    "gas_16_4": 14156
+   },
+   "returnData": "0x",
+   "error": {
+    "code": 3,
+    "message": "execution reverted",
+    "data": "0x7f1967ff631bbad2f540ae1f7488b38f2e12d29f103b997f734df0064b2e65835b8f063e0000000000000000000000000000000000000000000000000000000000000018"
+   }
+  },
+  {
+   "label": "probe: postMidAnswer after the window (must fail: TrustedWindowPassed)",
+   "gasUsed": 40024,
+   "status": 0,
+   "calldata": {
+    "bytes": 868,
+    "zero": 527,
+    "nonzero": 341,
+    "gas_16_4": 7564
+   },
+   "returnData": "0x",
+   "error": {
+    "code": 3,
+    "message": "execution reverted",
+    "data": "0x52af78ac"
+   }
+  },
+  {
+   "label": "settle, mid-decided, after the window, with the posted mid answer",
+   "gasUsed": 106095,
+   "status": 1,
+   "calldata": {
+    "bytes": 1700,
+    "zero": 1086,
+    "nonzero": 614,
+    "gas_16_4": 14168
+   }
+  },
+  {
+   "label": "settle, unresolved, after the window, job with a mid provider (two evidence slots read)",
+   "gasUsed": 75315,
+   "status": 1,
+   "calldata": {
+    "bytes": 1604,
+    "zero": 1092,
+    "nonzero": 512,
+    "gas_16_4": 12560
    }
   },
   {
    "label": "settle, escalated, after the window, with the posted trusted answer",
-   "gasUsed": 104820,
+   "gasUsed": 107462,
    "status": 1,
    "calldata": {
-    "bytes": 1476,
-    "zero": 886,
-    "nonzero": 590,
-    "gas_16_4": 12984
+    "bytes": 1700,
+    "zero": 1108,
+    "nonzero": 592,
+    "gas_16_4": 13904
    }
   },
   {
    "label": "settle, unresolved, after the window (one evidence slot read)",
-   "gasUsed": 70142,
+   "gasUsed": 72641,
    "status": 1,
    "calldata": {
-    "bytes": 1380,
-    "zero": 892,
-    "nonzero": 488,
-    "gas_16_4": 11376
+    "bytes": 1604,
+    "zero": 1113,
+    "nonzero": 491,
+    "gas_16_4": 12308
    }
   },
   {
    "label": "view: creditOf(caller)",
-   "gasUsed": 29158,
+   "gasUsed": 29175,
    "status": 1,
    "calldata": {
     "bytes": 68,
@@ -754,11 +1252,11 @@
     "nonzero": 34,
     "gas_16_4": 680
    },
-   "returnData": "0x0000000000000000000000000000000000000000000000000000000000bdf090"
+   "returnData": "0x0000000000000000000000000000000000000000000000000000000000919a70"
   },
   {
    "label": "view: creditOf(providerA)",
-   "gasUsed": 29158,
+   "gasUsed": 29175,
    "status": 1,
    "calldata": {
     "bytes": 68,
@@ -766,11 +1264,11 @@
     "nonzero": 34,
     "gas_16_4": 680
    },
-   "returnData": "0x00000000000000000000000000000000000000000000000000000000000ec608"
+   "returnData": "0x00000000000000000000000000000000000000000000000000000000001e2e90"
   },
   {
    "label": "view: creditOf(providerB)",
-   "gasUsed": 29158,
+   "gasUsed": 29175,
    "status": 1,
    "calldata": {
     "bytes": 68,
@@ -778,11 +1276,23 @@
     "nonzero": 34,
     "gas_16_4": 680
    },
-   "returnData": "0x00000000000000000000000000000000000000000000000000000000000fa670"
+   "returnData": "0x00000000000000000000000000000000000000000000000000000000001d6f74"
+  },
+  {
+   "label": "view: creditOf(mid)",
+   "gasUsed": 29175,
+   "status": 1,
+   "calldata": {
+    "bytes": 68,
+    "zero": 34,
+    "nonzero": 34,
+    "gas_16_4": 680
+   },
+   "returnData": "0x0000000000000000000000000000000000000000000000000000000000074040"
   },
   {
    "label": "view: creditOf(trusted)",
-   "gasUsed": 29158,
+   "gasUsed": 29175,
    "status": 1,
    "calldata": {
     "bytes": 68,
@@ -794,7 +1304,7 @@
   },
   {
    "label": "view: creditOf(treasury)",
-   "gasUsed": 29158,
+   "gasUsed": 29175,
    "status": 1,
    "calldata": {
     "bytes": 68,
@@ -802,7 +1312,19 @@
     "nonzero": 34,
     "gas_16_4": 680
    },
-   "returnData": "0x0000000000000000000000000000000000000000000000000000000000011278"
+   "returnData": "0x00000000000000000000000000000000000000000000000000000000000491cc"
+  },
+  {
+   "label": "view: totalCredit(OUSD)",
+   "gasUsed": 29970,
+   "status": 1,
+   "calldata": {
+    "bytes": 36,
+    "zero": 22,
+    "nonzero": 14,
+    "gas_16_4": 312
+   },
+   "returnData": "0x0000000000000000000000000000000000000000000000000000000000da8d38"
   },
   {
    "label": "view: OUSD.balanceOf(settlement)",
@@ -814,7 +1336,7 @@
     "nonzero": 24,
     "gas_16_4": 432
    },
-   "returnData": "0x0000000000000000000000000000000000000000000000000000000000def238"
+   "returnData": "0x0000000000000000000000000000000000000000000000000000000000da8d38"
   },
   {
    "label": "view: OUSD.balanceOf(caller)",
@@ -826,7 +1348,7 @@
     "nonzero": 24,
     "gas_16_4": 432
    },
-   "returnData": "0x00000000000000000000000000000000000000000000000000000000029f619b"
+   "returnData": "0x0000000000000000000000000000000000000000000000000000000002901f5b"
   }
  ]
 }

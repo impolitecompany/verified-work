@@ -12,14 +12,17 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .db import Database
+from .db import Connection, Database
 from .token_vault import TokenCipher, TokenKeyError, is_sealed
 
 ORIGINS = ("third_party", "trial", "operator")
+POSTED_BUILT, POSTED_DONE = 2, 1
 PROVIDER_STATUSES = ("pending", "approved", "suspended")
 # queued: a settlement is waiting to be submitted. simulated: it passed simulation and is in an unsigned
 # batch an operator has yet to send. settled: the contract (or the in-memory mirror) settled it.
-JOB_STATUSES = ("queued", "simulated", "settled", "rejected", "abandoned", "superseded")
+# ("superseded" is in rows written before the contract had a mid rung, when a request could take two jobs.)
+JOB_STATUSES = ("queued", "simulated", "settled", "rejected", "abandoned")
+DECIDERS = ("low_cost", "mid", "trusted", "nobody")
 WINDOWS = (("24h", 86_400), ("7d", 7 * 86_400), ("all", None))
 
 SCHEMA = """
@@ -48,12 +51,15 @@ CREATE TABLE IF NOT EXISTS market_jobs (
     task_class TEXT NOT NULL,
     provider_a TEXT NOT NULL,
     provider_b TEXT NOT NULL,
+    mid TEXT NOT NULL DEFAULT '',
     trusted TEXT NOT NULL,
     status TEXT NOT NULL,
     outcome TEXT,
+    decided_by TEXT,
     agreed BIGINT NOT NULL DEFAULT 0,
     paid_a BIGINT NOT NULL DEFAULT 0,
     paid_b BIGINT NOT NULL DEFAULT 0,
+    paid_mid BIGINT NOT NULL DEFAULT 0,
     paid_trusted BIGINT NOT NULL DEFAULT 0,
     fee BIGINT NOT NULL DEFAULT 0,
     charged BIGINT NOT NULL DEFAULT 0,
@@ -62,6 +68,7 @@ CREATE TABLE IF NOT EXISTS market_jobs (
     not_before BIGINT NOT NULL DEFAULT 0,
     settle_by BIGINT NOT NULL DEFAULT 0,
     posted BIGINT NOT NULL DEFAULT 0,
+    absorbed BIGINT NOT NULL DEFAULT 0,
     settlement TEXT,
     batch_id BIGINT,
     channel_id TEXT,
@@ -84,6 +91,10 @@ CREATE TABLE IF NOT EXISTS market_upstream (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS market_upstream_job ON market_upstream(job_key);
+CREATE TABLE IF NOT EXISTS market_nonces (
+    caller TEXT PRIMARY KEY,
+    next_nonce BIGINT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS market_batches (
     id {serial},
     created_at BIGINT NOT NULL,
@@ -119,6 +130,7 @@ class QueuedJob:
     budget: int
     expiry: int
     settlement: dict[str, Any]
+    absorbed: int = 0  # the part of `charged` that the key was never debited (see `MarketStore.adopt`)
 
 
 # Columns added after the tables first shipped. `CREATE TABLE IF NOT EXISTS` leaves an existing table
@@ -131,7 +143,26 @@ MIGRATIONS = (
     ("market_jobs", "settle_by", "BIGINT NOT NULL DEFAULT 0"),
     # 1 once the trusted answer was put on record (memory backend) or its transaction handed to the operator.
     ("market_jobs", "posted", "BIGINT NOT NULL DEFAULT 0"),
+    # The mid rung (contract domain version 2): the job's mid provider ('' when it has none), what it is
+    # paid, and which rung decided the job (one of DECIDERS; NULL for jobs written before).
+    ("market_jobs", "mid", "TEXT NOT NULL DEFAULT ''"),
+    ("market_jobs", "paid_mid", "BIGINT NOT NULL DEFAULT 0"),
+    ("market_jobs", "decided_by", "TEXT"),
+    # What a job charges on-chain beyond what its API key was debited: the operator bears it. Set when a
+    # settlement was rebuilt with an answer its provider posted on-chain (`MarketStore.adopt`).
+    ("market_jobs", "absorbed", "BIGINT NOT NULL DEFAULT 0"),
 )
+
+
+class RegistrationChanged(ValueError):
+    """The stored registration is not the one an approval named."""
+
+    def __init__(self, address: str, expected: int, stored: int) -> None:
+        super().__init__(
+            f"provider {address} registered again: the stored registration has issued_at {stored}, not {expected}. "
+            "Nothing was changed; look at the provider again (list-providers) and approve what is stored now"
+        )
+        self.expected, self.stored = expected, stored
 
 
 class MarketStore:
@@ -230,18 +261,40 @@ class MarketStore:
             )
             return True
 
-    def set_provider(self, address: str, *, status: str | None = None, kind: str | None = None) -> bool:
+    def set_provider(
+        self, address: str, *, status: str | None = None, kind: str | None = None, issued_at: int | None = None
+    ) -> bool:
+        """Changes a provider's status or kind. Approving is bound to the registration that was looked
+        at: `issued_at` must be given and must be the stored registration's, checked in the same
+        statement that sets the status, so a provider that registers again while the operator decides is
+        not approved for an endpoint, roles, task classes or family nobody saw. Raises
+        `RegistrationChanged` when it is not; nothing is changed then. Returns whether the provider exists."""
         if status is not None and status not in PROVIDER_STATUSES:
             raise ValueError(f"status must be one of {PROVIDER_STATUSES}")
         if kind is not None and kind not in ("wrapped", "independent"):
             raise ValueError("kind must be 'wrapped' or 'independent'")
+        if status == "approved" and issued_at is None:
+            raise ValueError("approving needs issued_at, the one of the registration that was reviewed (list-providers shows it)")
         with self._db.begin(True) as con:
-            changed = 0
-            if status is not None:
-                changed += con.execute("UPDATE market_providers SET status = ? WHERE address = ?", (status, address)).rowcount
+            row = con.execute("SELECT issued_at FROM market_providers WHERE address = ?", (address,)).fetchone()
+            if row is None:
+                return False
+            if issued_at is not None:
+                # Whatever else was asked for is bound to the same registration, and applied only with it.
+                if status is None:
+                    matched = int(row[0]) == issued_at
+                else:
+                    matched = con.execute(
+                        "UPDATE market_providers SET status = ? WHERE address = ? AND issued_at = ?",
+                        (status, address, issued_at),
+                    ).rowcount == 1  # fmt: skip
+                if not matched:
+                    raise RegistrationChanged(address, issued_at, int(row[0]))
+            elif status is not None:
+                con.execute("UPDATE market_providers SET status = ? WHERE address = ?", (status, address))
             if kind is not None:
-                changed += con.execute("UPDATE market_providers SET kind = ? WHERE address = ?", (kind, address)).rowcount
-        return changed > 0
+                con.execute("UPDATE market_providers SET kind = ? WHERE address = ?", (kind, address))
+        return True
 
     def providers(self, status: str | None = None, with_tokens: bool = True) -> list[ProviderRow]:
         """`with_tokens=False` leaves every access token empty, for listings that must not need the key."""
@@ -268,10 +321,14 @@ class MarketStore:
     def add_job(
         self, *, job_key: str, receipt_id: str, origin: str, custody: str, key_id: int | None, caller: str,
         task_class: str, provider_a: str, provider_b: str, trusted: str, status: str, budget: int, expiry: int,
-        outcome: str | None = None, agreed: bool = False, paid: tuple[int, int, int] = (0, 0, 0), fee: int = 0,
+        mid: str = "", outcome: str | None = None, decided_by: str | None = None, agreed: bool = False,
+        paid: tuple[int, int, int, int] = (0, 0, 0, 0), fee: int = 0,
         not_before: int = 0, settlement: dict[str, Any] | None = None, channel_id: str | None = None,
         reason: str | None = None, position: int = 0, settle_by: int = 0,
     ) -> None:  # fmt: skip
+        """`paid` is what providers A, B, mid and trusted are paid; `mid` is '' for a job without a mid rung."""
+        if decided_by is not None and decided_by not in DECIDERS:
+            raise ValueError(f"decided_by must be one of {DECIDERS}")
         if origin not in ORIGINS:
             raise ValueError(f"origin must be one of {ORIGINS}")
         if status not in JOB_STATUSES:
@@ -279,12 +336,13 @@ class MarketStore:
         with self._db.begin(True) as con:
             con.execute(
                 "INSERT INTO market_jobs (job_key, receipt_id, position, created_at, origin, custody, key_id, caller, task_class,"
-                " provider_a, provider_b, trusted, status, outcome, agreed, paid_a, paid_b, paid_trusted, fee, charged,"
-                " budget, expiry, not_before, settle_by, settlement, channel_id, reason)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " provider_a, provider_b, mid, trusted, status, outcome, decided_by, agreed, paid_a, paid_b, paid_mid,"
+                " paid_trusted, fee, charged, budget, expiry, not_before, settle_by, settlement, channel_id, reason)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     job_key, receipt_id, position, self.now(), origin, custody, key_id, caller, task_class, provider_a,
-                    provider_b, trusted, status, outcome, int(agreed), *paid, fee, sum(paid) + fee, budget, expiry,
+                    provider_b, mid, trusted, status, outcome, decided_by, int(agreed), *paid, fee, sum(paid) + fee,
+                    budget, expiry,
                     not_before, settle_by, None if settlement is None else json.dumps(settlement), channel_id, reason,
                 ),
             )  # fmt: skip
@@ -301,33 +359,53 @@ class MarketStore:
             )
 
     def due(self, limit: int = 200) -> list[QueuedJob]:
-        """Queued settlements whose time has come. Jobs that carry a trusted answer come first, the one
-        whose trusted window ends soonest at the head: after that window the answer no longer settles.
+        """Queued settlements whose time has come. Jobs that carry a mid or trusted answer come first, the
+        one whose answer window ends soonest at the head: after that window the answer no longer settles.
         The rest follow, oldest first."""
         with self._db.begin(False) as con:
             rows = con.execute(
-                "SELECT job_key, receipt_id, key_id, caller, charged, budget, expiry, settlement FROM market_jobs"
+                "SELECT job_key, receipt_id, key_id, caller, charged, budget, expiry, settlement, absorbed FROM market_jobs"
                 " WHERE status = 'queued' AND not_before <= ?"
                 " ORDER BY CASE WHEN settle_by > 0 THEN 0 ELSE 1 END, settle_by, created_at, job_key LIMIT ?",
                 (self.now(), limit),
             ).fetchall()
         return [
-            QueuedJob(str(r[0]), str(r[1]), None if r[2] is None else int(r[2]), str(r[3]), int(r[4]), int(r[5]), int(r[6]), json.loads(r[7]))
+            QueuedJob(str(r[0]), str(r[1]), None if r[2] is None else int(r[2]), str(r[3]), int(r[4]), int(r[5]), int(r[6]), json.loads(r[7]), int(r[8]))
             for r in rows
         ]  # fmt: skip
 
-    def at_risk(self, before: int) -> list[QueuedJob]:
-        """Jobs with a trusted answer that are not settled, whose trusted window ends before `before`,
-        and whose answer has not been put on record: queued ones and ones waiting for an operator."""
+    def adopt(
+        self, job_key: str, *, settlement: dict[str, Any], outcome: str, decided_by: str, agreed: bool,
+        paid: tuple[int, int, int, int], fee: int, not_before: int, absorbed: int,
+    ) -> bool:  # fmt: skip
+        """Replaces a queued job's settlement by one that carries an answer its provider posted on-chain,
+        with what that settlement pays. `absorbed` is what it charges beyond what the job's key was
+        debited. Only a queued job is changed; returns whether one was."""
+        with self._db.begin(True) as con:
+            cursor = con.execute(
+                "UPDATE market_jobs SET settlement = ?, outcome = ?, decided_by = ?, agreed = ?, paid_a = ?, paid_b = ?,"
+                " paid_mid = ?, paid_trusted = ?, fee = ?, charged = ?, not_before = ?, absorbed = ?, reason = ?"
+                " WHERE job_key = ? AND status = 'queued'",
+                (
+                    json.dumps(settlement), outcome, decided_by, int(agreed), *paid, fee, sum(paid) + fee, not_before,
+                    absorbed, "ADOPTED_POSTED_ANSWER", job_key,
+                ),
+            )  # fmt: skip
+            return bool(cursor.rowcount)
+
+    def at_risk(self, before: int, built: bool = False) -> list[QueuedJob]:
+        """Jobs with a mid or trusted answer that are not settled, whose answer window ends before `before`,
+        and whose answers have not been put on record: queued ones and ones waiting for an operator.
+        `built=True`: those for which the transaction was built and is not known to be on record."""
         with self._db.begin(False) as con:
             rows = con.execute(
-                "SELECT job_key, receipt_id, key_id, caller, charged, budget, expiry, settlement FROM market_jobs"
-                " WHERE status IN ('queued', 'simulated') AND settle_by > 0 AND settle_by <= ? AND posted = 0"
+                "SELECT job_key, receipt_id, key_id, caller, charged, budget, expiry, settlement, absorbed FROM market_jobs"
+                " WHERE status IN ('queued', 'simulated') AND settle_by > 0 AND settle_by <= ? AND posted = ?"
                 " ORDER BY settle_by, job_key",
-                (before,),
+                (before, POSTED_BUILT if built else 0),
             ).fetchall()
         return [
-            QueuedJob(str(r[0]), str(r[1]), None if r[2] is None else int(r[2]), str(r[3]), int(r[4]), int(r[5]), int(r[6]), json.loads(r[7]))
+            QueuedJob(str(r[0]), str(r[1]), None if r[2] is None else int(r[2]), str(r[3]), int(r[4]), int(r[5]), int(r[6]), json.loads(r[7]), int(r[8]))
             for r in rows
         ]  # fmt: skip
 
@@ -339,21 +417,76 @@ class MarketStore:
             ).fetchall()
         return [(str(r[0]), int(r[1]), int(r[2])) for r in rows]
 
-    def mark_posted(self, job_key: str) -> None:
+    def mark_posted(self, job_key: str, state: int = POSTED_DONE) -> None:
+        """`POSTED_BUILT`: the transactions that put the job's answers on record exist, unsent.
+        `POSTED_DONE`: nothing more to do for it (on record, settled, or too late)."""
         with self._db.begin(True) as con:
-            con.execute("UPDATE market_jobs SET posted = 1 WHERE job_key = ?", (job_key,))
+            con.execute("UPDATE market_jobs SET posted = ? WHERE job_key = ?", (state, job_key))
 
-    def mark(self, job_keys: Sequence[str], status: str, *, batch_id: int | None = None, reason: str | None = None) -> None:
-        if status not in JOB_STATUSES:
-            raise ValueError(f"status must be one of {JOB_STATUSES}")
+    def has_job(self, job_key: str) -> bool:
+        with self._db.begin(False) as con:
+            return con.execute("SELECT 1 FROM market_jobs WHERE job_key = ?", (job_key,)).fetchone() is not None
+
+    def mark(
+        self, job_keys: Sequence[str], status: str, *, only_from: Sequence[str], batch_id: int | None = None,
+        reason: str | None = None,
+    ) -> list[str]:  # fmt: skip
+        """Moves jobs to `status`, each only if it is still in one of `only_from`, and returns the keys
+        that moved. Whoever acts on a transition (a refund, telling providers) acts on that list only, so
+        two flushes that read the same queue (the service and `admin flush`, say) cannot both refund a job."""
+        if status not in JOB_STATUSES or any(state not in JOB_STATUSES for state in only_from) or not only_from:
+            raise ValueError(f"statuses must be among {JOB_STATUSES}")
         settled_at = self.now() if status == "settled" else None
+        marks = ", ".join("?" for _ in only_from)
+        moved = []
         with self._db.begin(True) as con:
             for job_key in job_keys:
-                con.execute(
+                cursor = con.execute(
                     "UPDATE market_jobs SET status = ?, batch_id = COALESCE(?, batch_id), reason = COALESCE(?, reason),"
-                    " settled_at = COALESCE(?, settled_at) WHERE job_key = ?",
-                    (status, batch_id, reason, settled_at, job_key),
+                    f" settled_at = COALESCE(?, settled_at) WHERE job_key = ? AND status IN ({marks})",
+                    (status, batch_id, reason, settled_at, job_key, *only_from),
                 )
+                if cursor.rowcount == 1:
+                    moved.append(job_key)
+        return moved
+
+    def reject(
+        self, jobs: Sequence[QueuedJob], reason: str, *, only_from: Sequence[str] = ("queued",),
+        refund: Callable[[Connection, QueuedJob], None] | None = None,
+    ) -> list[str]:  # fmt: skip
+        """Marks jobs rejected and gives back what a custodial job was debited, in ONE transaction: a job
+        is never rejected without its refund, nor refunded without being rejected, whatever fails in
+        between. Each job moves only from `only_from`; `refund(connection, job)` runs, inside the same
+        transaction, for exactly the jobs that moved. Returns their keys."""
+        if any(state not in JOB_STATUSES for state in only_from) or not only_from:
+            raise ValueError(f"statuses must be among {JOB_STATUSES}")
+        marks = ", ".join("?" for _ in only_from)
+        moved = []
+        with self._db.begin(True) as con:
+            for job in jobs:
+                cursor = con.execute(
+                    f"UPDATE market_jobs SET status = 'rejected', reason = ? WHERE job_key = ? AND status IN ({marks})",
+                    (reason, job.job_key, *only_from),
+                )
+                if cursor.rowcount != 1:
+                    continue
+                moved.append(job.job_key)
+                if refund is not None:
+                    refund(con, job)
+        return moved
+
+    def next_nonce(self, caller: str, start: int) -> int:
+        """The caller's next job nonce: consecutive numbers, counted here, the first one `start`.
+
+        Consecutive on purpose. The contract keeps used nonces in a bitmap, one storage word per 256
+        nonces (`nonce >> 8`): a random nonce writes a new word for every job, which on Tempo costs about
+        250,000 gas, while consecutive ones write a new word once in 256 jobs. A nonce handed out and then
+        not used (the job was abandoned) is simply skipped."""
+        with self._db.begin(True) as con:
+            if con.execute("UPDATE market_nonces SET next_nonce = next_nonce + 1 WHERE caller = ?", (caller,)).rowcount == 0:
+                con.execute("INSERT INTO market_nonces (caller, next_nonce) VALUES (?, ?)", (caller, start + 1))
+                return start
+            return int(con.execute("SELECT next_nonce FROM market_nonces WHERE caller = ?", (caller,)).fetchone()[0]) - 1
 
     def add_batch(self, jobs: int, transaction: dict[str, Any] | None, final: bool) -> int:
         with self._db.begin(True) as con:
@@ -377,8 +510,17 @@ class MarketStore:
         ]  # fmt: skip
         return [b for b in out if not unsent_only or (b["tx_hash"] is None and not b["final"])]
 
+    def batch_jobs(self, batch_id: int) -> list[str]:
+        """The batch's jobs that still wait for their transaction."""
+        with self._db.begin(False) as con:
+            rows = con.execute(
+                "SELECT job_key FROM market_jobs WHERE batch_id = ? AND status = 'simulated'", (batch_id,)
+            ).fetchall()
+        return [str(r[0]) for r in rows]
+
     def set_batch_hash(self, batch_id: int, tx_hash: str) -> list[str]:
-        """Records the hash of the transaction an operator sent for a batch. Returns its simulated jobs."""
+        """Records the hash of the transaction an operator sent for a batch, which takes the batch out of
+        the unsent ones: call it once the chain shows what the batch was for. Returns its simulated jobs."""
         with self._db.begin(True) as con:
             if con.execute("UPDATE market_batches SET tx_hash = ? WHERE id = ?", (tx_hash, batch_id)).rowcount == 0:
                 return []
@@ -397,7 +539,7 @@ class MarketStore:
         with self._db.begin(False) as con:
             row = con.execute(
                 "SELECT COALESCE(SUM(budget), 0) FROM market_jobs WHERE caller = ? AND expiry > ?"
-                " AND status IN ('queued', 'simulated', 'superseded')",
+                " AND status IN ('queued', 'simulated')",
                 (caller, self.now()),
             ).fetchone()
         return int(row[0])
@@ -446,7 +588,8 @@ class MarketStore:
                 since = 0 if seconds is None else now - seconds
                 jobs = con.execute(
                     "SELECT origin, provider_a, provider_b, trusted, paid_a, paid_b, paid_trusted, agreed, charged,"
-                    " caller, batch_id FROM market_jobs WHERE status = 'settled' AND settled_at >= ?",
+                    " caller, batch_id, mid, paid_mid, decided_by FROM market_jobs"
+                    " WHERE status = 'settled' AND settled_at >= ?",
                     (since,),
                 ).fetchall()
                 payment_rows = con.execute(
@@ -455,7 +598,7 @@ class MarketStore:
                     " WHERE u.created_at >= ? AND u.confirmed = 1 AND p.kind = 'wrapped' ORDER BY u.id",
                     (since,),
                 ).fetchall()
-                # One answer can serve two jobs of a request (the ladder): count each payment once.
+                # Count each payment once, however many rows report it.
                 seen: set[tuple[str, str]] = set()
                 payments: dict[tuple[str, str], list[int]] = {}
                 for origin_, service, provider, reference, amount in payment_rows:
@@ -473,7 +616,7 @@ class MarketStore:
                     rows = [r for r in jobs if r[0] == origin]
                     paid: dict[str, set[str]] = {"wrapped": set(), "independent": set()}
                     for r in rows:
-                        for address, amount in ((r[1], r[4]), (r[2], r[5]), (r[3], r[6])):
+                        for address, amount in ((r[1], r[4]), (r[2], r[5]), (r[3], r[6]), (r[11], r[12])):
                             if int(amount) > 0:
                                 paid[kinds.get(str(address), "independent")].add(str(address))
                     upstream = {
@@ -485,6 +628,12 @@ class MarketStore:
                         "jobs_settled": len(rows),
                         "jobs_agreed": sum(int(r[7]) for r in rows),
                         "share_agreed": (sum(int(r[7]) for r in rows) / len(rows)) if rows else None,
+                        # Which rung decided: the low-cost pair by agreeing, the mid provider by siding with
+                        # one of them, the trusted provider, or nobody (no answer; nobody is paid).
+                        "jobs_decided_by": {
+                            rung: sum(1 for r in rows if (r[13] or ("low_cost" if int(r[7]) else None)) == rung)
+                            for rung in DECIDERS
+                        },
                         "value_settled": sum(int(r[8]) for r in rows),
                         "distinct_callers": len({str(r[9]) for r in rows}),
                         "distinct_providers_paid": {kind: len(addresses) for kind, addresses in paid.items()},

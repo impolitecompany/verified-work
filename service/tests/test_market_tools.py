@@ -56,11 +56,33 @@ def test_admin_approves_providers_and_lists_unsent_batches(tmp_path: Path, capsy
         world.relayer.register(provider.node.registration(provider.endpoint))
         db = ["--db", str(tmp_path / "market.sqlite3")]
         assert admin.main([*db, "list-providers"]) == 0
-        assert f"{provider.hex}\tpending\tindependent" in capsys.readouterr().out
-        assert admin.main([*db, "set-provider", "--address", provider.hex, "--status", "approved", "--kind", "wrapped"]) == 0
+        listed = capsys.readouterr().out
+        assert f"{provider.hex}\tpending\tindependent" in listed
+        reviewed = listed.strip().rsplit("issued_at=", 1)[1]  # what the operator saw
+        assert int(reviewed) == world.market_store.providers()[0].issued_at
+        approve = [*db, "set-provider", "--address", provider.hex, "--status", "approved", "--kind", "wrapped"]
+        # Approving names the registration that was reviewed.
+        assert admin.main(approve) == 2 and "issued_at" in capsys.readouterr().err
+        # The provider registers again, with other roles, between the operator's look and the approval.
+        world.clock.advance(5)
+        provider.node.roles = ("low_cost", "trusted")
+        world.relayer.register(provider.node.registration(provider.endpoint))
+        assert admin.main([*approve, "--issued-at", reviewed]) == 2
+        error = capsys.readouterr().err
+        assert "registered again" in error and "Nothing was changed" in error
+        stored = world.market_store.providers()[0]
+        assert (stored.status, stored.kind, stored.roles) == ("pending", "independent", ("low_cost", "trusted"))
+        assert world.market_store.providers("approved") == []
+        # Approving what is stored now, having seen it, works.
+        assert admin.main([*db, "list-providers"]) == 0
+        line = capsys.readouterr().out.strip()
+        assert "low_cost,trusted" in line
+        assert admin.main([*approve, "--issued-at", line.rsplit("issued_at=", 1)[1]]) == 0
         assert world.market_store.providers("approved")[0].kind == "wrapped"
+        # Suspending needs no such binding: it only takes away.
+        assert admin.main([*db, "set-provider", "--address", provider.hex, "--status", "suspended"]) == 0
         assert admin.main([*db, "set-provider", "--address", provider.hex, "--status", "nonsense"]) == 2
-        assert admin.main([*db, "set-provider", "--address", "0x" + "00" * 20, "--status", "approved"]) == 2
+        assert admin.main([*db, "set-provider", "--address", "0x" + "00" * 20, "--status", "approved", "--issued-at", "1"]) == 2
         batch = world.market_store.add_batch(3, {"to": "0xabc", "data": "0x01", "chainId": 42431}, False)
         capsys.readouterr()
         assert admin.main([*db, "list-batches"]) == 0

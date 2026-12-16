@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from .db import Database, open_database
+from .db import Connection, Database, open_database
 
 KEY_PREFIX = "vwk_"
 DAY = 86_400
@@ -220,20 +220,23 @@ class Store:
 
     def credit(self, key_id: int, amount_micro: int, reference: str) -> int:
         """Adds credit and returns the new balance. Raises KeyError for an unknown key."""
-        if amount_micro <= 0:
-            raise ValueError("credit must be a positive integer of micro-dollars")
         with self._db.begin(True) as con:
-            cursor = con.execute(
-                "UPDATE keys SET balance_micro = balance_micro + ? WHERE id = ?", (amount_micro, key_id)
-            )
-            if cursor.rowcount != 1:
-                raise KeyError(key_id)
-            con.execute(
-                "INSERT INTO ledger (key_id, kind, amount_micro, reference, created_at) VALUES (?, 'credit', ?, ?, ?)",
-                (key_id, amount_micro, reference, self.now()),
-            )
+            self.credit_in(con, key_id, amount_micro, reference)
             row = con.execute("SELECT balance_micro FROM keys WHERE id = ?", (key_id,)).fetchone()
         return int(row[0])
+
+    def credit_in(self, con: Connection, key_id: int, amount_micro: int, reference: str) -> None:
+        """`credit` inside a transaction the caller holds, so that the credit and whatever it belongs to
+        (a job marked rejected, say) are written together or not at all."""
+        if amount_micro <= 0:
+            raise ValueError("credit must be a positive integer of micro-dollars")
+        cursor = con.execute("UPDATE keys SET balance_micro = balance_micro + ? WHERE id = ?", (amount_micro, key_id))
+        if cursor.rowcount != 1:
+            raise KeyError(key_id)
+        con.execute(
+            "INSERT INTO ledger (key_id, kind, amount_micro, reference, created_at) VALUES (?, 'credit', ?, ?, ?)",
+            (key_id, amount_micro, reference, self.now()),
+        )
 
     def debit(self, key_id: int, amount_micro: int, reference: str) -> bool:
         """Takes `amount_micro` if the balance covers it, in one transaction. False (nothing changed) if not."""

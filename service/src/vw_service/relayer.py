@@ -1,18 +1,18 @@
 """The relayer: the off-chain middle of the provider market.
 
 It keeps the list of registered providers, collects their signed quotes, picks the pair for a job,
-runs commit, the exchange of commitments and reveal between the providers, asks the trusted provider
-when the two disagree, builds the settlement the contract accepts, and submits settlements in
-batches through a `SettlementBackend`. It holds no provider key and moves no money: who is paid is
+runs commit, the exchange of commitments and reveal between the providers, asks the mid provider when
+the two disagree and the trusted provider when the mid provider sides with neither, builds the one
+settlement the contract accepts for the job, and submits settlements in batches through a
+`SettlementBackend`. One request is one job: the whole ladder is in the contract. It holds no provider key and moves no money: who is paid is
 decided by the contract from signatures the relayer only carries.
 
 What the relayer is trusted for, and what it is not:
 - it cannot pay a provider the caller did not name or more than the caller's maximum prices and
   budget, cannot forge an answer, and cannot make a provider's answer look different (the contract
   checks every signature);
-- it can refuse to serve, and it chooses when a settlement is submitted. In the three-rung ladder it
-  is also the relayer, not the contract, that drops a first job whose middle provider matched neither
-  low-cost answer (see `Relayer.run`).
+- it can refuse to serve, and it chooses when a settlement is submitted. It cannot settle around an
+  answer that is on record at the contract, and every provider can put its own evidence there.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import secrets
 import threading
 from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -31,6 +31,7 @@ from vw_client import PairingPolicy
 from vw_client.canonical import answer_hash, canonical, keccak256, task_class_id
 from vw_client.model import Address, ProviderRecord
 from vw_client.provider_protocol import (
+    ROLES,
     CommitReply,
     ProtocolError,
     ProviderClient,
@@ -47,13 +48,16 @@ from vw_client.settlement import (
     JobAuthorization,
     JobSettled,
     Outcome,
+    Reason,
     Settlement,
     Signer,
+    budget_for,
     charge_for,
     commit_hash,
     commitment_of,
     expected_event,
     from_hex,
+    mid_hash,
     reveal_hash,
     to_hex,
     trusted_hash,
@@ -69,13 +73,19 @@ from vw_client.settlement_backend import (
 )
 
 from .config import Settings
+from .db import Connection
 from .errors import ApiError
-from .market_store import MarketStore, ProviderRow
+from .market_store import POSTED_BUILT, POSTED_DONE, MarketStore, ProviderRow, QueuedJob
 from .safe_http import EndpointRefused, Resolver, guarded_client, vet
 from .selection_state import shared_state
 from .store import Store
 
-STATUS = {Outcome.AGREED: "agreed", Outcome.ESCALATED: "resolved", Outcome.UNRESOLVED: "no_answer"}
+# What a request's status is for each outcome. Which rung decided is reported next to it (`decided_by`).
+STATUS = {
+    Outcome.AGREED: "agreed", Outcome.MID_DECIDED: "resolved", Outcome.ESCALATED: "resolved",
+    Outcome.UNRESOLVED: "no_answer",
+}  # fmt: skip
+OLD_FORMAT = "OLD_FORMAT"  # a stored settlement written for an earlier contract version: it cannot be submitted
 
 
 _LOG = logging.getLogger("vw_service.relayer")
@@ -87,20 +97,29 @@ class MarketSettings:
     reveal_window: int = 120  # seconds from proposal to the reveal deadline
     settle_grace: int = 600  # seconds after the trusted window in which an unresolved job can still be settled
     max_fee_bps: int = 200  # what authorizations allow; must be at least the contract's fee
+    # The flat per-job fee authorizations allow, in token units, when that is more than the contract takes
+    # now; 0: exactly what the contract takes when the authorization is written.
+    max_flat_fee: int = 0
     cross_family: bool = True  # agreement counts only between two different vendor families
-    ladder: bool = True  # three rungs when two trusted-role providers are available
+    ladder: bool = True  # name a mid provider (the contract's middle rung) when one is available
     auto_approve: bool = False  # False: a registration waits for the operator
     allow_loopback_http: bool = False  # tests and local runs only
     registration_max_age: int = 600
     top_trusted: Address | None = None  # which trusted provider is the last rung; None: the dearest
-    middle: Address | None = None  # which trusted-role provider is the middle rung; None: the cheapest other
+    middle: Address | None = None  # which mid-role provider is the middle rung; None: the cheapest
     operator_callers: frozenset[Address] = frozenset()  # caller addresses that are the operator's own
     provider_timeout: float = 120.0
     quote_cache_seconds: int = 30  # how long a provider's signed quote is reused before asking again
     flush_inline: bool = True  # submit due settlements right after each request; False: only when `flush` is called
-    # A job with a trusted answer that is still unsettled this long before its trusted window ends gets
-    # that answer put on record with postTrustedAnswer, so that it can still settle after the window.
+    # A job with a mid or trusted answer that is still unsettled this long before its answer window ends
+    # gets those answers put on record (postMidAnswer, postTrustedAnswer), so that it can still settle after.
     post_margin: int = 300
+    # Ask the chosen low-cost providers whether they have an answer (`/v1/prepare`) before the authorization
+    # that names them is written, so that a provider without one is replaced before anybody signs.
+    prepare: bool = True
+    # A caller that asks for proposals and never signs makes providers work for nothing. This many prepared
+    # proposals per caller per hour may stay unsigned; beyond it proposals are written without asking.
+    prepare_unsigned_per_hour: int = 30
 
     def __post_init__(self) -> None:
         if self.reveal_window < 10 or self.settle_grace < 60:
@@ -109,17 +128,17 @@ class MarketSettings:
 
 @dataclass(frozen=True)
 class Proposal:
-    """Unsigned authorizations for one request: one, or two for the three-rung ladder (the first names
-    the middle provider in the trusted role, the second the trusted provider)."""
+    """The unsigned authorization for one request. It names the low-cost pair, the mid provider (zero
+    address and zero price when the job has no middle rung) and the trusted provider."""
 
     task_class: str
-    authorizations: tuple[JobAuthorization, ...]
+    authorization: JobAuthorization
     quotes: tuple[Quote, ...]
 
     def to_json(self) -> dict[str, Any]:
         return {
             "task_class": self.task_class,
-            "authorizations": [auth.to_json() for auth in self.authorizations],
+            "authorization": self.authorization.to_json(),
             "quotes": [quote.to_json() for quote in self.quotes],
         }
 
@@ -129,16 +148,16 @@ class Attempt:
     """One job run through the protocol."""
 
     auth: JobAuthorization
-    status: str  # "settle" | "superseded" | "abandoned"
+    status: str  # "settle" | "abandoned"
     settlement: Settlement | None = None
     not_before: int = 0
-    settle_by: int = 0  # with a trusted answer: the end of its trusted window (or the expiry, if sooner)
+    settle_by: int = 0  # with a mid or trusted answer: the end of the answer window (or the expiry, if sooner)
     answer: str | None = None
     reason: str = ""
     upstream: dict[str, dict[str, str]] = field(default_factory=dict)  # provider hex -> its reported purchase
     answers: dict[str, str] = field(default_factory=dict)  # provider hex -> canonical answer it gave
-    failed: tuple[Address, ...] = ()  # low-cost providers that did not commit
-    role: str = "trusted"  # what the job's trusted party is in this request: "middle" or "trusted"
+    failed: tuple[Address, ...] = ()  # low-cost providers that did not commit (unreachable, or a bad reply)
+    declined: tuple[Address, ...] = ()  # low-cost providers that declined to commit: they have no answer
 
 
 @dataclass
@@ -148,11 +167,12 @@ class MarketResult:
     answer: str | None
     answer_hash: str | None
     task_class: str
-    attempts: list[Attempt]
-    event: JobSettled | None  # what the settlement of the deciding job pays, as computed off-chain
+    attempt: Attempt
+    event: JobSettled | None  # what the job's settlement pays, as computed off-chain
     settlement_status: str  # settled | queued | simulated | rejected | abandoned
     charged: int
     lines: list[dict[str, Any]]
+    decided_by: str = "nobody"  # low_cost | mid | trusted | nobody: the rung whose answer is the final one
 
 
 ENDPOINT_UNUSABLE = (
@@ -208,7 +228,14 @@ class Relayer:
         self._clock = clock or backend.now
         self._lock = threading.Lock()  # selection and admission
         self._flush_lock = threading.Lock()  # one flush at a time in this process
+        # Admitted requests whose jobs are not in the database yet: their budgets count against the
+        # caller's credit, and their job keys cannot be admitted a second time. Guarded by `_lock`.
+        self._admitted_budget: dict[Address, int] = {}
+        self._admitted_keys: set[bytes] = set()
         self._quotes: dict[tuple[str, str], Quote] = {}
+        # (caller, spec hash) -> when first noted, and the low-cost providers known to have no answer for it.
+        self._no_answer: dict[tuple[Address, bytes], tuple[int, set[Address]]] = {}
+        self._unsigned: dict[Address, list[int]] = {}  # caller -> times of prepared proposals not yet signed
         self._quote_seen: dict[tuple[str, str], int] = {}
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="relayer")
         self.policy = PairingPolicy(
@@ -251,8 +278,8 @@ class Relayer:
         unknown = [c for c in registration.task_classes if c not in self.settings.task_classes]
         if unknown or not registration.task_classes:
             raise ApiError(400, "unknown_task_class", "task_classes must be among this market's classes")
-        if not registration.roles or any(role not in ("low_cost", "trusted") for role in registration.roles):
-            raise ApiError(400, "bad_roles", "roles must be low_cost, trusted or both")
+        if not registration.roles or any(role not in ROLES for role in registration.roles):
+            raise ApiError(400, "bad_roles", "roles must be among low_cost, mid and trusted")
         if not registration.family or len(registration.family) > 40:
             raise ApiError(400, "bad_family", "family names the model vendor, 1 to 40 characters")
         try:
@@ -308,7 +335,9 @@ class Relayer:
         return {row.address: (row, quote) for row, quote in zip(rows, found, strict=True) if quote is not None}
 
     def _rungs(self, quotes: Mapping[str, tuple[ProviderRow, Quote]]) -> tuple[Quote | None, Quote]:
-        """(middle rung or None, last rung): trusted-role providers the contract's allowlist accepts."""
+        """(mid rung or None, last rung). The last rung is a trusted-role provider on the contract's
+        trusted allowlist; the mid rung a mid-role provider on its mid allowlist (a separate list) that
+        asks less than the last rung, else there is no point in asking it first."""
         trusted = [
             quote
             for row, quote in quotes.values()
@@ -319,127 +348,281 @@ class Relayer:
         top = next((q for q in trusted if q.provider == self.market.top_trusted), None) or max(
             trusted, key=lambda q: (q.price, q.provider)
         )
-        others = [q for q in trusted if q.provider != top.provider and q.price < top.price]
         middle = None
-        if self.market.ladder and others:
-            middle = next((q for q in others if q.provider == self.market.middle), None) or min(
-                others, key=lambda q: (q.price, q.provider)
-            )
+        if self.market.ladder:
+            others = [
+                quote
+                for row, quote in quotes.values()
+                if "mid" in row.roles
+                and quote.provider != top.provider
+                and quote.price < top.price
+                and self.backend.is_mid_provider(quote.provider)
+            ]
+            if others:
+                middle = next((q for q in others if q.provider == self.market.middle), None) or min(
+                    others, key=lambda q: (q.price, q.provider)
+                )
         return middle, top
 
+    def next_nonce(self, caller: Address) -> int:
+        """The next job nonce for a caller: consecutive numbers (see `MarketStore.next_nonce` for why),
+        starting, for a caller this database has not served, at a number made from the current time, so
+        that a new database never walks over the nonces an older one used."""
+        for _ in range(64):
+            nonce = self.db.next_nonce(to_hex(caller), self.now() << 16)
+            if not self.backend.is_nonce_used(caller, nonce):
+                return nonce
+        raise ApiError(503, "no_nonce", "no unused nonce was found for this caller")
+
     def propose(
-        self, caller: Address, prompt: str, task_class: str, budget: int, nonces: Sequence[int],
-        exclude: Collection[Address] = (),
+        self, caller: Address, prompt: str, task_class: str, budget: int, nonce: int | None = None,
+        exclude: Collection[Address] = (), prepare: bool = True,
     ) -> Proposal:  # fmt: skip
-        """Picks the pair and writes the authorizations the caller is to sign. Changes nothing."""
+        """Picks the pair and writes the authorization the caller is to sign. `nonce=None`: the relayer
+        takes the caller's next consecutive nonce. With `prepare`, the pair is first asked whether it has
+        an answer (the providers run their models now; nothing but yes or no comes back), and a provider
+        without one is replaced, so that the authorization names providers that can commit. Nothing is
+        reserved or charged."""
         if task_class not in self.settings.task_classes:
             raise ApiError(400, "unknown_task_class", "that task class is not served")
-        fee_bps = self.backend.fee_bps()
+        fee_bps, flat_fee = self.backend.fee_bps(), self.backend.flat_fee()
         quotes = self.quotes(task_class)
         middle, top = self._rungs(quotes)
         outside = {top.provider} | ({middle.provider} if middle else set())
         class_id = task_class_id(task_class)
-        low_cost = {
+        candidates = {
             address: (row, quote)
             for address, (row, quote) in quotes.items()
             if "low_cost" in row.roles and quote.provider not in outside and quote.provider not in (caller, *exclude)
         }
-        names = {address: quote.provider for address, (_, quote) in low_cost.items()}
-        with self._lock:
-            history, reputation = shared_state(self.store, self.settings, task_class, class_id, names)
-            records = [
-                ProviderRecord(quote.provider, class_id, *reputation.get(quote.provider, (0, 0)), quote.price)
-                for _, quote in low_cost.values()
-            ]
-            reserved = charge_for(top.price, fee_bps)
-            try:
-                first, second = select_pair_by_agreement(
+        # What the rungs above the pair can cost: the budget must leave room for both.
+        above = [top.price, *([middle.price] if middle else [])]
+        reserved = budget_for(above, fee_bps, flat_fee)  # the flat per-job fee is reserved here, once
+
+        def pick(without: Collection[Address], keep: Collection[Address] = ()) -> tuple[ProviderRecord, ProviderRecord]:
+            low_cost = {address: entry for address, entry in candidates.items() if entry[1].provider not in without}
+            names = {address: quote.provider for address, (_, quote) in low_cost.items()}
+            with self._lock:
+                history, reputation = shared_state(self.store, self.settings, task_class, class_id, names)
+                records = [
+                    ProviderRecord(quote.provider, class_id, *reputation.get(quote.provider, (0, 0)), quote.price)
+                    for _, quote in low_cost.values()
+                ]
+                return select_pair_by_agreement(
                     records, history, class_id, budget, self._rng, fee_bps,
                     trusted_cost=charge_for((middle or top).price, fee_bps), max_total_cost=budget - reserved,
                     policy=self.policy,
                     families={q.provider: row.family for row, q in low_cost.values()} if self.market.cross_family else None,
+                    require=keep,
                 )  # fmt: skip
-            except NotEnoughProviders:
-                raise ApiError(
-                    503, "no_provider_pair", "no pair of low-cost providers fits the budget for this task class"
-                ) from None
+
+        def is_ready(provider: Address) -> bool | None:
+            """Whether the provider has an answer; None when it would not or could not say."""
+            row = candidates[to_hex(provider)][0]
+            try:
+                return self._client(row.endpoint, row.access_token).prepare(caller, prompt, task_class)
+            except ProtocolError:
+                return None
+
+        # Providers known to have no answer for this prompt are passed over. Only when no pair is left
+        # without them is one taken all the same: it is then asked for a commitment it will never open
+        # (`blank_ok`), which is how a job with a single answering provider still reaches the upper rungs.
+        topic = (caller, keccak256(prompt.encode("utf-8")))
+        asked: set[Address] = set()
+        ready: set[Address] = set()  # said yes: its answer is bought, so it stays in the pair if it can
+        pair: tuple[ProviderRecord, ProviderRecord] | None = None
+        for _ in range(8):
+            without = self._without_answer(topic)
+            tries: list[tuple[set[Address], set[Address]]] = [(without, ready), (without, set())] if ready else [(without, set())]
+            tries += [(without - {address}, set()) for address in sorted(without)] + [(set(), set())]
+            pair = None
+            for left_out, keep in tries:
+                try:
+                    pair = pick(left_out, keep)
+                    break
+                except NotEnoughProviders:
+                    continue
+            if pair is None or not (prepare and self.market.prepare):
+                break
+            unknown = [record.address for record in pair if record.address not in asked]
+            asked.update(unknown)
+            answers = dict(zip(unknown, self._pool.map(is_ready, unknown), strict=True))
+            ready.update(address for address, answer in answers.items() if answer is True)
+            empty = [address for address, answer in answers.items() if answer is False]
+            if not empty:
+                break
+            self._note_no_answer(topic, empty)
+        if pair is None:
+            raise ApiError(503, "no_provider_pair", "no pair of low-cost providers fits the budget for this task class")
+        first, second = pair
         now = self.now()
         reveal_deadline = now + self.market.reveal_window
         expiry = reveal_deadline + self.backend.trusted_window() + self.market.settle_grace
+        # The budget covers A, B, the mid and the trusted provider, each with the caller's half of the fee.
+        # (No job pays all four: when A and B differ at most one of them matches the final answer.)
+        worst = budget_for([first.price, second.price, *above], fee_bps, flat_fee)
+        authorization = JobAuthorization(
+            caller=caller, nonce=self.next_nonce(caller) if nonce is None else nonce, token=self.market.token,
+            provider_a=first.address, provider_b=second.address,
+            mid_provider=middle.provider if middle else bytes(20), trusted_provider=top.provider,
+            task_class=class_id, spec_hash=keccak256(prompt.encode("utf-8")), max_price_a=first.price,
+            max_price_b=second.price, max_price_mid=middle.price if middle else 0, max_price_trusted=top.price,
+            max_fee_bps=self.market.max_fee_bps,
+            # Exactly the contract's flat fee now, unless the operator allows for a rise (`max_flat_fee`).
+            max_flat_fee=max(flat_fee, self.market.max_flat_fee), budget=min(budget, worst), reveal_deadline=reveal_deadline,
+            expiry=expiry,
+        )  # fmt: skip
         rungs = [judge for judge in (middle, top) if judge is not None]
-        if len(nonces) < len(rungs) or len(set(nonces)) != len(nonces):
-            raise ApiError(400, "nonces_needed", f"{len(rungs)} distinct unused nonces are needed", needed=len(rungs))
-        authorizations = []
-        for nonce, judge in zip(nonces, rungs, strict=False):
-            worst = charge_for(first.price, fee_bps) + charge_for(second.price, fee_bps) + charge_for(judge.price, fee_bps)
-            authorization = JobAuthorization(
-                caller=caller, nonce=nonce, token=self.market.token, provider_a=first.address,
-                provider_b=second.address, trusted_provider=judge.provider, task_class=class_id,
-                spec_hash=keccak256(prompt.encode("utf-8")), max_price_a=first.price, max_price_b=second.price,
-                max_price_trusted=judge.price, max_fee_bps=self.market.max_fee_bps, budget=min(budget, worst),
-                reveal_deadline=reveal_deadline, expiry=expiry,
-            )  # fmt: skip
-            authorizations.append(authorization)
         used = [quotes[to_hex(address)][1] for address in (first.address, second.address, *(j.provider for j in rungs))]
-        return Proposal(task_class, tuple(authorizations), tuple(used))
+        return Proposal(task_class, authorization, tuple(used))
 
     # ---- admission -----------------------------------------------------------------------
 
-    def admit(self, prompt: str, task_class: str, signed: Sequence[tuple[JobAuthorization, bytes]]) -> dict[str, ProviderRow]:
-        """Checks signed authorizations before any provider works: the parties are approved providers
-        in the right roles, the signatures are the caller's, and the caller's credit at the contract
-        covers the budgets of all its open jobs and is locked until these jobs expire."""
-        if not signed or len(signed) > 2:
-            raise ApiError(400, "bad_authorizations", "one authorization, or two for the three-rung ladder")
+    def admit(self, prompt: str, task_class: str, auth: JobAuthorization, signature: bytes) -> dict[str, ProviderRow]:
+        """Checks a signed authorization before any provider works: the parties are approved providers
+        in the right roles and on the contract's allowlists, the signature is the caller's, and the
+        caller's credit at the contract covers the budgets of all its open jobs and is locked until
+        this job expires.
+
+        The budget is counted against the caller from here on, in the same locked step that checks it,
+        so requests arriving together cannot each be admitted against the same credit; and a job key
+        being worked on, or already recorded, is refused. `_release` ends the count once the job is in
+        the database (where `open_budget` finds it) or the request failed."""
         rows = {row.address: row for row in self.db.providers("approved")}
-        first = signed[0][0]
         now = self.now()
-        fee_bps = self.backend.fee_bps()
         class_id = task_class_id(task_class)
-        for auth, signature in signed:
-            parties = (auth.provider_a, auth.provider_b, auth.trusted_provider)
-            if any(to_hex(p) not in rows for p in parties):
-                raise ApiError(400, "unknown_provider", "an authorization names a provider that is not approved")
-            if any("low_cost" not in rows[to_hex(p)].roles or task_class not in rows[to_hex(p)].task_classes for p in parties[:2]):
-                raise ApiError(400, "wrong_role", "provider A and B must be low-cost providers of this task class")
-            if "trusted" not in rows[to_hex(auth.trusted_provider)].roles or not self.backend.is_trusted_provider(auth.trusted_provider):
-                raise ApiError(400, "wrong_role", "the trusted provider is not on the contract's allowlist")
-            if (auth.caller, auth.provider_a, auth.provider_b, auth.token) != (first.caller, first.provider_a, first.provider_b, self.market.token):
-                raise ApiError(400, "bad_authorizations", "the authorizations must share caller, pair and token")
-            if len({auth.caller, *parties}) != 4:
-                raise ApiError(400, "bad_authorizations", "caller and providers must be four distinct addresses")
-            if auth.spec_hash != keccak256(prompt.encode("utf-8")) or auth.task_class != class_id:
-                raise ApiError(400, "bad_authorizations", "the authorization is for another prompt or task class")
-            if auth.max_fee_bps < fee_bps:
-                raise ApiError(400, "fee_above_max", "the authorization allows a lower fee than the contract takes")
-            if auth.reveal_deadline - now < 10 or auth.expiry - auth.reveal_deadline < self.backend.trusted_window() + 60:
-                raise ApiError(400, "too_late", "the authorization leaves too little time")
-            if self.backend.is_nonce_used(auth.caller, auth.nonce):
-                raise ApiError(409, "nonce_used", "that nonce is already used")
-            if not valid_signature(auth.caller, self.domain.digest(auth.job_key()), signature):
-                raise ApiError(400, "bad_caller_signature", "an authorization is not signed by its caller")
-        if len(signed) == 2 and (signed[0][0].nonce == signed[1][0].nonce or signed[0][0].trusted_provider == signed[1][0].trusted_provider):
-            raise ApiError(400, "bad_authorizations", "the two authorizations need different nonces and trusted providers")
-        budgets = sum(auth.budget for auth, _ in signed)
-        latest = max(auth.expiry for auth, _ in signed)
+        parties = [auth.provider_a, auth.provider_b, auth.trusted_provider, *([auth.mid_provider] if auth.has_mid else [])]
+        if any(to_hex(p) not in rows for p in parties):
+            raise ApiError(400, "unknown_provider", "the authorization names a provider that is not approved")
+        if any("low_cost" not in rows[to_hex(p)].roles or task_class not in rows[to_hex(p)].task_classes for p in parties[:2]):
+            raise ApiError(400, "wrong_role", "provider A and B must be low-cost providers of this task class")
+        if "trusted" not in rows[to_hex(auth.trusted_provider)].roles or not self.backend.is_trusted_provider(auth.trusted_provider):
+            raise ApiError(400, "wrong_role", "the trusted provider is not on the contract's allowlist")
+        if auth.has_mid:
+            if "mid" not in rows[to_hex(auth.mid_provider)].roles or not self.backend.is_mid_provider(auth.mid_provider):
+                raise ApiError(400, "wrong_role", "the mid provider is not on the contract's mid allowlist")
+            if auth.max_price_mid <= 0:
+                raise ApiError(400, "bad_authorization", "a job that names a mid provider must allow it a price")
+        elif auth.max_price_mid:
+            raise ApiError(400, "bad_authorization", "the authorization prices a mid provider it does not name")
+        if auth.token != self.market.token:
+            raise ApiError(400, "bad_authorization", "the authorization is for another token")
+        if len({auth.caller, *parties}) != len(parties) + 1:
+            raise ApiError(400, "bad_authorization", "caller and providers must be distinct addresses")
+        if auth.spec_hash != keccak256(prompt.encode("utf-8")) or auth.task_class != class_id:
+            raise ApiError(400, "bad_authorization", "the authorization is for another prompt or task class")
+        if auth.max_fee_bps < self.backend.fee_bps():
+            raise ApiError(400, "fee_above_max", "the authorization allows a lower fee than the contract takes")
+        if auth.max_flat_fee < self.backend.flat_fee():
+            raise ApiError(
+                400, "flat_fee_above_max", "the authorization allows a lower flat fee than the contract takes",
+                flat_fee=self.backend.flat_fee(),
+            )  # fmt: skip
+        if auth.reveal_deadline - now < 10 or auth.expiry - auth.reveal_deadline < self.backend.trusted_window() + 60:
+            raise ApiError(400, "too_late", "the authorization leaves too little time")
+        if self.backend.is_nonce_used(auth.caller, auth.nonce):
+            raise ApiError(409, "nonce_used", "that nonce is already used")
+        if not valid_signature(auth.caller, self.domain.digest(auth.job_key()), signature):
+            raise ApiError(400, "bad_caller_signature", "the authorization is not signed by its caller")
+        key = auth.job_key()
         with self._lock:
-            credit = self.backend.credit_of(self.market.token, first.caller)
-            open_budget = self.db.open_budget(to_hex(first.caller))
-            if credit < open_budget + budgets:
+            if key in self._admitted_keys or self.db.has_job(to_hex(key)):
+                raise ApiError(409, "job_known", "the authorization is for a job this service already has")
+            credit = self.backend.credit_of(self.market.token, auth.caller)
+            open_budget = self.db.open_budget(to_hex(auth.caller)) + self._admitted_budget.get(auth.caller, 0)
+            if credit < open_budget + auth.budget:
                 raise ApiError(
                     402, "insufficient_credit", "the caller's credit at the settlement contract does not cover its open jobs",
-                    required=open_budget + budgets, available=credit,
+                    required=open_budget + auth.budget, available=credit,
                 )  # fmt: skip
-            if self.backend.locked_until(self.market.token, first.caller) < latest:
-                raise ApiError(402, "credit_not_locked", "the caller's credit must be locked until the job expires", until=latest)
+            if self.backend.locked_until(self.market.token, auth.caller) < auth.expiry:
+                raise ApiError(402, "credit_not_locked", "the caller's credit must be locked until the job expires", until=auth.expiry)
+            self._admitted_budget[auth.caller] = self._admitted_budget.get(auth.caller, 0) + auth.budget
+            self._admitted_keys.add(key)
+            if self._unsigned.get(auth.caller):
+                self._unsigned[auth.caller].pop(0)  # a proposal came back signed
         return rows
+
+    def _without_answer(self, topic: tuple[Address, bytes]) -> set[Address]:
+        with self._lock:
+            noted = self._no_answer.get(topic)
+            return set(noted[1]) if noted is not None and self.now() - noted[0] < 3600 else set()
+
+    def _note_no_answer(self, topic: tuple[Address, bytes], providers: Collection[Address]) -> None:
+        now = self.now()
+        with self._lock:
+            if len(self._no_answer) > 20_000:
+                self._no_answer = {key: value for key, value in self._no_answer.items() if now - value[0] < 3600}
+            noted = self._no_answer.get(topic)
+            if noted is None or now - noted[0] >= 3600:
+                noted = self._no_answer[topic] = (now, set())
+            noted[1].update(providers)
+
+    def may_prepare(self, caller: Address, task_class: str) -> bool:
+        """Whether providers are asked to work on an unsigned proposal for this caller: only for a caller
+        whose credit at the contract is locked and covers a job, and only while it has not left too many
+        prepared proposals unsigned. The address in a proposal request is not authenticated, so this bounds
+        what naming a funded caller can cost the providers; it does not prove who is asking."""
+        if not self.market.prepare:
+            return False
+        now = self.now()
+        try:
+            funded = (
+                self.backend.locked_until(self.market.token, caller) > now
+                and self.backend.credit_of(self.market.token, caller) >= self.worst_case(task_class)
+            )
+        except (SettlementError, ApiError):
+            return False
+        if not funded:
+            return False
+        with self._lock:
+            recent = [t for t in self._unsigned.get(caller, []) if now - t < 3600]
+            if len(recent) >= self.market.prepare_unsigned_per_hour:
+                self._unsigned[caller] = recent
+                return False
+            self._unsigned[caller] = [*recent, now]
+        return True
+
+    def _expected(self, settlement: Settlement) -> JobSettled:
+        """What the contract will do with a settlement, at its fees as they are now."""
+        return expected_event(settlement, self.backend.fee_bps(), self.backend.flat_fee())
+
+    def deposit_limits(self, account: Address | None = None) -> dict[str, Any]:
+        """The contract's caps on money coming in (zero: none), and how much more `account` could have
+        credited now. A voucher that would take the account or the token's total above a cap is refused
+        whole by the contract, so a caller sizes its voucher under `room`."""
+        token = self.market.token
+        per_account, per_token = self.backend.max_credit_per_account(), self.backend.max_total_per_token()
+        total = self.backend.total_credit(token)
+        limits: dict[str, Any] = {
+            "max_credit_per_account": per_account or None, "max_total_per_token": per_token or None, "total_credit": total,
+        }  # fmt: skip
+        rooms = [per_token - total] if per_token else []
+        if account is not None:
+            credit = self.backend.credit_of(token, account)
+            limits["credit"] = credit
+            if per_account:
+                rooms.append(per_account - credit)
+        limits["room"] = max(0, min(rooms)) if rooms else None
+        return limits
+
+    def _release(self, auth: JobAuthorization) -> None:
+        with self._lock:
+            left = self._admitted_budget.get(auth.caller, 0) - auth.budget
+            if left > 0:
+                self._admitted_budget[auth.caller] = left
+            else:
+                self._admitted_budget.pop(auth.caller, None)
+            self._admitted_keys.discard(auth.job_key())
 
     # ---- one job through the protocol ----------------------------------------------------
 
     def _attempt(
-        self, rows: Mapping[str, ProviderRow], auth: JobAuthorization, signature: bytes, prompt: str, task_class: str,
-        must_match: bool,
-    ) -> Attempt:  # fmt: skip
+        self, rows: Mapping[str, ProviderRow], auth: JobAuthorization, signature: bytes, prompt: str, task_class: str
+    ) -> Attempt:
+        """The ladder, one job: A and B; if they do not agree, the mid provider (when the job names one);
+        if its answer equals no revealed answer, the trusted provider. Every answer obtained is carried
+        in the one settlement, and the contract works out who decided and who is paid."""
         job_key = auth.job_key()
         digest = self.domain.digest
         sides = {"a": auth.provider_a, "b": auth.provider_b}
@@ -447,12 +630,18 @@ class Relayer:
             side: self._client(rows[to_hex(address)].endpoint, rows[to_hex(address)].access_token)
             for side, address in sides.items()
         }
-        attempt = Attempt(auth, "abandoned", role="middle" if must_match else "trusted")
+        attempt = Attempt(auth, "abandoned")
+
+        topic = (auth.caller, auth.spec_hash)
+        blank_ok = self._without_answer(topic)  # picked although known to have no answer: no other pair
+        declined: list[Address] = []
 
         def commit(side: str) -> CommitReply | None:
             try:
-                reply = clients[side].commit(auth, signature, prompt, task_class)
-            except ProtocolError:
+                reply = clients[side].commit(auth, signature, prompt, task_class, blank_ok=sides[side] in blank_ok)
+            except ProtocolError as error:
+                if error.code == "no_answer":
+                    declined.append(sides[side])
                 return None
             limit = auth.max_price_a if side == "a" else auth.max_price_b
             struct = commit_hash(job_key, sides[side], reply.price, reply.commitment)
@@ -470,8 +659,13 @@ class Relayer:
                 attempt.upstream[to_hex(sides[side])] = dict(reply.upstream)
         if commit_a is None or commit_b is None:
             # The contract needs both commitments: without them the job cannot be settled at all.
-            attempt.reason = "a low-cost provider did not commit"
-            attempt.failed = tuple(sides[side] for side, reply in (("a", commit_a), ("b", commit_b)) if reply is None)
+            # A provider with no answer declines; it is passed over when the request is proposed again.
+            self._note_no_answer(topic, declined)
+            attempt.declined = tuple(declined)
+            attempt.reason = "a low-cost provider has no answer" if declined else "a low-cost provider did not commit"
+            attempt.failed = tuple(
+                sides[side] for side, reply in (("a", commit_a), ("b", commit_b)) if reply is None and sides[side] not in declined
+            )
             return attempt
         commits = {"a": commit_a, "b": commit_b}
 
@@ -506,47 +700,67 @@ class Relayer:
                 fields[f"sig_{side}"] = shown.signature
                 attempt.answers[to_hex(sides[side])] = canonical(shown.answer).decode("utf-8")
         both = reveal_a is not None and reveal_b is not None
+        attempt.status = "settle"
         if reveal_a is not None and reveal_b is not None and reveal_a.answer_hash == reveal_b.answer_hash:
-            attempt.status, attempt.settlement = "settle", Settlement(auth, **fields)
+            attempt.settlement = Settlement(auth, **fields)
             attempt.answer = attempt.answers[to_hex(auth.provider_a)]
             return attempt
 
-        judge = rows[to_hex(auth.trusted_provider)]
-        answer: TrustedReply | None
-        try:
-            answer = self._client(judge.endpoint, judge.access_token).trusted(auth, signature, prompt, task_class, commit_a, commit_b)
-            struct = trusted_hash(job_key, answer.price, commit_a.commitment, commit_b.commitment, answer.answer_hash)
-            if not (
-                0 < answer.price <= auth.max_price_trusted
-                and bool(canonical(answer.answer))
-                and answer.answer_hash == answer_hash(answer.answer)
-                and valid_signature(auth.trusted_provider, digest(struct), answer.signature)
-            ):
-                answer = None
-        except ProtocolError:
-            answer = None
-        if answer is not None:
-            attempt.answers[to_hex(auth.trusted_provider)] = canonical(answer.answer).decode("utf-8")
-            if answer.upstream:
-                attempt.upstream[to_hex(auth.trusted_provider)] = dict(answer.upstream)
+        def ask(role: str) -> TrustedReply | None:
+            """The mid or the trusted provider's answer over both signed commitments, checked as the
+            contract will check it; None when it gave none that the contract would accept."""
+            provider, limit = (
+                (auth.mid_provider, auth.max_price_mid) if role == "mid" else (auth.trusted_provider, auth.max_price_trusted)
+            )
+            row = rows[to_hex(provider)]
+            client = self._client(row.endpoint, row.access_token)
+            try:
+                call = client.mid if role == "mid" else client.trusted
+                reply = call(auth, signature, prompt, task_class, commit_a, commit_b)
+            except ProtocolError:
+                return None
+            build = mid_hash if role == "mid" else trusted_hash
+            struct = build(job_key, reply.price, commit_a.commitment, commit_b.commitment, reply.answer_hash)
+            ok = (
+                0 < reply.price <= limit
+                and bool(canonical(reply.answer))
+                and reply.answer_hash == answer_hash(reply.answer)
+                and valid_signature(provider, digest(struct), reply.signature)
+            )
+            if not ok:
+                return None
+            attempt.answers[to_hex(provider)] = canonical(reply.answer).decode("utf-8")
+            if reply.upstream:
+                attempt.upstream[to_hex(provider)] = dict(reply.upstream)
+            return reply
+
+        # From revealDeadline + trustedWindow on, the contract takes a mid or trusted answer only if it was
+        # posted on-chain before then: the job must be settled, or its answers posted, by that time.
+        window_end = min(auth.reveal_deadline + self.backend.trusted_window(), auth.expiry)
         revealed = {r.answer_hash for r in (reveal_a, reveal_b) if r is not None}
-        if must_match and (answer is None or answer.answer_hash not in revealed):
-            # The middle rung decides only when it sides with a low-cost answer. This job is dropped:
-            # nothing about it is submitted, nobody is paid from it, its nonce stays unused.
-            attempt.status, attempt.reason = "superseded", "the middle provider matched neither low-cost answer"
+        middle = ask("mid") if auth.has_mid else None
+        if middle is not None:
+            fields |= {"price_mid": middle.price, "mid_hash": middle.answer_hash, "mid_sig": middle.signature}
+            attempt.settle_by = window_end
+        if middle is not None and middle.answer_hash in revealed:
+            # The mid provider sided with a low-cost answer: the contract settles this as MidDecided and
+            # the trusted provider is never asked.
+            attempt.settlement = Settlement(auth, **fields)
+            attempt.not_before = 0 if both else auth.reveal_deadline
+            attempt.answer = attempt.answers[to_hex(auth.mid_provider)]
             return attempt
-        attempt.status = "settle"
-        if answer is None:
+        top = ask("trusted")
+        if top is None:
+            # Unresolved, which the contract accepts only once the window is over, and then only with the
+            # answers that are on record: a mid answer carried here is posted before that (see `watch`).
             attempt.settlement = Settlement(auth, **fields)
             attempt.not_before = auth.reveal_deadline + self.backend.trusted_window()
             attempt.reason = "no trusted answer"
             return attempt
-        fields |= {"price_trusted": answer.price, "trusted_hash": answer.answer_hash, "trusted_sig": answer.signature}
+        fields |= {"price_trusted": top.price, "trusted_hash": top.answer_hash, "trusted_sig": top.signature}
         attempt.settlement = Settlement(auth, **fields)
         attempt.not_before = 0 if both else auth.reveal_deadline
-        # From revealDeadline + trustedWindow on the contract takes this answer only if it was posted
-        # on-chain before then: the job must be settled, or the answer posted, by that time.
-        attempt.settle_by = min(auth.reveal_deadline + self.backend.trusted_window(), auth.expiry)
+        attempt.settle_by = window_end
         attempt.answer = attempt.answers[to_hex(auth.trusted_provider)]
         return attempt
 
@@ -554,95 +768,80 @@ class Relayer:
         self,
         prompt: str,
         task_class: str,
-        signed: Sequence[tuple[JobAuthorization, bytes]],
+        auth: JobAuthorization,
+        signature: bytes,
         *,
         origin: str,
         custody: str,
         key_id: int | None = None,
         channel_id: str | None = None,
     ) -> MarketResult:
-        """Runs a request: one job, or the three-rung ladder as two.
+        """Runs a request: one signed authorization, one job, one settlement."""
+        rows = self.admit(prompt, task_class, auth, signature)
+        try:
+            return self._run(rows, prompt, task_class, auth, signature, origin, custody, key_id, channel_id)
+        finally:
+            self._release(auth)
 
-        Three rungs on a contract that knows two low-cost providers and one trusted provider: the
-        first authorization names the middle provider as `trustedProvider`. If the low-cost pair
-        agrees, that job settles as Agreed. If not, the middle provider answers; when its answer equals
-        a revealed low-cost answer the job settles as Escalated with the middle provider paid as the
-        trusted party. Otherwise that job is dropped unsettled and the second authorization, naming
-        the real trusted provider, is run with the same pair: the providers sign commit and reveal
-        again for the new job key and reuse the answer they already bought.
-        """
-        rows = self.admit(prompt, task_class, signed)
+    def _run(
+        self, rows: Mapping[str, ProviderRow], prompt: str, task_class: str, auth: JobAuthorization,
+        signature: bytes, origin: str, custody: str, key_id: int | None, channel_id: str | None,
+    ) -> MarketResult:  # fmt: skip
         receipt_id = "rcpt_" + secrets.token_urlsafe(16)
-        attempts: list[Attempt] = []
-        for index, (auth, signature) in enumerate(signed):
-            attempt = self._attempt(rows, auth, signature, prompt, task_class, must_match=index + 1 < len(signed))
-            attempts.append(attempt)
-            if attempt.status != "superseded":
-                break
-        final = attempts[-1]
-        fee_bps = self.backend.fee_bps()
-        event = expected_event(final.settlement, fee_bps) if final.settlement is not None else None
-        for position, attempt in enumerate(attempts):
-            auth = attempt.auth
-            job_key = to_hex(auth.job_key())
-            deciding = attempt is final and event is not None
-            self.db.add_job(
-                job_key=job_key, receipt_id=receipt_id, origin=origin, custody=custody, key_id=key_id,
-                caller=to_hex(auth.caller), task_class=task_class, provider_a=to_hex(auth.provider_a),
-                provider_b=to_hex(auth.provider_b), trusted=to_hex(auth.trusted_provider),
-                status="queued" if attempt.status == "settle" else attempt.status, budget=auth.budget,
-                expiry=auth.expiry, outcome=STATUS[event.outcome] if deciding and event else None,
-                agreed=bool(deciding and event and event.outcome is Outcome.AGREED),
-                paid=(event.paid_a, event.paid_b, event.paid_trusted) if deciding and event else (0, 0, 0),
-                fee=event.fee if deciding and event else 0, not_before=attempt.not_before,
-                settlement=attempt.settlement.to_json() if attempt.settlement else None, channel_id=channel_id,
-                reason=attempt.reason or None, position=position, settle_by=attempt.settle_by,
+        attempt = self._attempt(rows, auth, signature, prompt, task_class)
+        event = self._expected(attempt.settlement) if attempt.settlement is not None else None
+        job_key = to_hex(auth.job_key())
+        self.db.add_job(
+            job_key=job_key, receipt_id=receipt_id, origin=origin, custody=custody, key_id=key_id,
+            caller=to_hex(auth.caller), task_class=task_class, provider_a=to_hex(auth.provider_a),
+            provider_b=to_hex(auth.provider_b), mid=to_hex(auth.mid_provider) if auth.has_mid else "",
+            trusted=to_hex(auth.trusted_provider),
+            status="queued" if attempt.status == "settle" else attempt.status, budget=auth.budget,
+            expiry=auth.expiry, outcome=STATUS[event.outcome] if event else None,
+            decided_by=event.decided_by if event else None,
+            agreed=bool(event and event.outcome is Outcome.AGREED),
+            paid=(event.paid_a, event.paid_b, event.paid_mid, event.paid_trusted) if event else (0, 0, 0, 0),
+            fee=event.fee if event else 0, not_before=attempt.not_before,
+            settlement=attempt.settlement.to_json() if attempt.settlement else None, channel_id=channel_id,
+            reason=attempt.reason or None, settle_by=attempt.settle_by,
+        )  # fmt: skip
+        for provider, details in attempt.upstream.items():
+            try:
+                amount = int(details.get("amount", "0"))
+            except ValueError:
+                amount = 0
+            self.db.add_upstream(
+                job_key, provider, origin, service=details.get("service", ""), intent=details.get("intent", ""),
+                amount=max(0, amount), currency=details.get("currency", ""), reference=details.get("reference", ""),
+                confirmed=details.get("confirmed") == "true",
             )  # fmt: skip
-            for provider, details in attempt.upstream.items():
-                try:
-                    amount = int(details.get("amount", "0"))
-                except ValueError:
-                    amount = 0
-                self.db.add_upstream(
-                    job_key, provider, origin, service=details.get("service", ""), intent=details.get("intent", ""),
-                    amount=max(0, amount), currency=details.get("currency", ""), reference=details.get("reference", ""),
-                    confirmed=details.get("confirmed") == "true",
-                )  # fmt: skip
         status = STATUS[event.outcome] if event is not None else "no_answer"
-        answer = final.answer if status != "no_answer" else None
-        lines = self._lines(attempts, event)
         return MarketResult(
-            receipt_id=receipt_id, status=status, answer=answer,
+            receipt_id=receipt_id, status=status, answer=attempt.answer if status != "no_answer" else None,
             answer_hash=to_hex(event.final_hash) if event is not None and status != "no_answer" else None,
-            task_class=task_class, attempts=attempts, event=event,
-            settlement_status="queued" if final.status == "settle" else final.status,
-            charged=event.charged if event is not None else 0, lines=lines,
+            task_class=task_class, attempt=attempt, event=event,
+            settlement_status="queued" if attempt.status == "settle" else attempt.status,
+            charged=event.charged if event is not None else 0, lines=self._lines(attempt, event),
+            decided_by=event.decided_by if event is not None else "nobody",
         )  # fmt: skip
 
-    def _lines(self, attempts: Sequence[Attempt], event: JobSettled | None) -> list[dict[str, Any]]:
+    def _lines(self, attempt: Attempt, event: JobSettled | None) -> list[dict[str, Any]]:
         """One line per provider that took part: role, whether it answered, whether it matched, what it is paid."""
-        final = attempts[-1].auth
-        roles: dict[str, str] = {to_hex(final.provider_a): "low_cost", to_hex(final.provider_b): "low_cost"}
-        for attempt in attempts:
-            trusted = to_hex(attempt.auth.trusted_provider)
-            if trusted in attempt.answers or attempt.upstream.get(trusted):
-                roles[trusted] = attempt.role
-        answers: dict[str, str] = {}
-        upstream: dict[str, dict[str, str]] = {}
-        for attempt in attempts:
-            answers |= attempt.answers
-            upstream |= attempt.upstream
+        auth = attempt.auth
+        roles: dict[str, str] = {to_hex(auth.provider_a): "low_cost", to_hex(auth.provider_b): "low_cost"}
+        for provider, role in ((auth.mid_provider, "mid"), (auth.trusted_provider, "trusted")):
+            address = to_hex(provider)
+            if address in attempt.answers or attempt.upstream.get(address):
+                roles[address] = role
         lines = []
         for address, role in roles.items():
-            paid = event.paid(from_hex(address, 20)) if event is not None and from_hex(address, 20) in (
-                event.provider_a, event.provider_b, event.trusted_provider
-            ) else 0  # fmt: skip
-            text = answers.get(address)
+            text = attempt.answers.get(address)
             lines.append(
                 {
                     "provider": address, "role": role, "answered": text is not None, "canonical_answer": text,
                     "matched_final": bool(event and text is not None and answer_hash(text) == event.final_hash),
-                    "paid": paid, "upstream": upstream.get(address),
+                    "paid": event.paid(from_hex(address, 20)) if event is not None else 0,
+                    "upstream": attempt.upstream.get(address),
                 }
             )  # fmt: skip
         return lines
@@ -650,19 +849,19 @@ class Relayer:
     # ---- the two ways a request arrives ----------------------------------------------------
 
     def worst_case(self, task_class: str) -> int:
-        """The most a request in this class can be charged at current quotes: the two dearest low-cost
-        quotes plus the last rung, each with the caller's half of the fee."""
-        fee_bps = self.backend.fee_bps()
+        """The most a request in this class can be asked to cover at current quotes: the two dearest
+        low-cost quotes, the mid rung and the last rung, each with the caller's half of the fee."""
+        fee_bps, flat_fee = self.backend.fee_bps(), self.backend.flat_fee()
         quotes = self.quotes(task_class)
-        _, top = self._rungs(quotes)
+        middle, top = self._rungs(quotes)
         low = sorted((q.price for row, q in quotes.values() if "low_cost" in row.roles), reverse=True)[:2]
-        return sum(charge_for(price, fee_bps) for price in (*low, top.price))
+        return budget_for([*low, *([middle.price] if middle else []), top.price], fee_bps, flat_fee)
 
     def answer_custodial(
         self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,
         train: bool = False,
     ) -> MarketResult:  # fmt: skip
-        """A request paid from an API key's credit. The service signs the job authorizations with a
+        """A request paid from an API key's credit. The service signs the job authorization with a
         caller key it holds: custodial. The key is debited `budget` before any provider works and gets
         back whatever the job does not charge, so two requests can never spend the same credit."""
         hold = f"hold:{secrets.token_urlsafe(9)}"
@@ -674,14 +873,16 @@ class Relayer:
         result: MarketResult | None = None
         try:
             failed: set[Address] = set()
-            for _ in range(2):  # a job in which a provider never committed cannot settle: try one other pair
-                nonces = [secrets.randbits(160) for _ in range(2)]
-                proposal = self.propose(signer.address, prompt, task_class, budget, nonces, exclude=failed)
-                signed = [(auth, signer.sign_digest(self.domain.digest(auth.job_key()))) for auth in proposal.authorizations]
-                result = self.run(prompt, task_class, signed, origin=origin, custody="custodial", key_id=key_id)
+            # A job in which a provider did not commit cannot settle: propose again. A provider that declined
+            # (no answer) is passed over, one that failed is left out; the customer sees none of this.
+            for _ in range(3):
+                proposal = self.propose(signer.address, prompt, task_class, budget, exclude=failed)
+                auth = proposal.authorization
+                signature = signer.sign_digest(self.domain.digest(auth.job_key()))
+                result = self.run(prompt, task_class, auth, signature, origin=origin, custody="custodial", key_id=key_id)
                 if result.settlement_status != "abandoned":
                     break
-                failed |= set(result.attempts[-1].failed)
+                failed |= set(result.attempt.failed)
         finally:
             charged = result.charged if result is not None else 0
             if key_id is not None and budget > charged:
@@ -691,20 +892,21 @@ class Relayer:
         return result
 
     def answer_signed(
-        self, prompt: str, task_class: str, signed: Sequence[tuple[JobAuthorization, bytes]], *, channel_id: str | None
+        self, prompt: str, task_class: str, auth: JobAuthorization, signature: bytes, *, channel_id: str | None
     ) -> MarketResult:
-        """A request whose authorizations the caller signed itself: non-custodial. The service holds
+        """A request whose authorization the caller signed itself: non-custodial. The service holds
         nothing of the caller's; the contract charges the caller's own credit."""
-        origin = "operator" if signed and signed[0][0].caller in self.market.operator_callers else "third_party"
-        result = self.run(prompt, task_class, signed, origin=origin, custody="non_custodial", channel_id=channel_id)
+        origin = "operator" if auth.caller in self.market.operator_callers else "third_party"
+        result = self.run(prompt, task_class, auth, signature, origin=origin, custody="non_custodial", channel_id=channel_id)
         self._finish(result, prompt, None, train=False)
         return result
 
     def _finish(self, result: MarketResult, prompt: str, key_id: int | None, *, train: bool) -> None:
-        final = result.attempts[-1]
+        final = result.attempt
         body = {
             "receipt_id": result.receipt_id,
             "status": result.status,
+            "decided_by": result.decided_by,
             "task_class": result.task_class,
             "spec_hash": to_hex(keccak256(prompt.encode("utf-8"))),
             "prompt_chars": len(prompt),
@@ -713,6 +915,7 @@ class Relayer:
             "providers": result.lines,
             "charged": result.charged,
             "fee": result.event.fee if result.event else 0,
+            "flat_fee": result.event.flat_fee if result.event else 0,
             "budget": final.auth.budget,
             "caller": to_hex(final.auth.caller),
             "billed": key_id is not None,
@@ -733,7 +936,7 @@ class Relayer:
             flushed = self.flush()
             if flushed.get("settled") or flushed.get("simulated") or flushed.get("rejected"):
                 proofs = self.db.proofs(result.receipt_id)
-                statuses = [job["settlement_status"] for job in proofs["jobs"] if job["settlement_status"] not in ("superseded", "abandoned")]
+                statuses = [job["settlement_status"] for job in proofs["jobs"] if job["settlement_status"] != "abandoned"]
                 if statuses:
                     result.settlement_status = statuses[-1]
 
@@ -763,6 +966,16 @@ class Relayer:
                 raise ApiError(400, "bad_voucher_signature", "the voucher is not signed by the channel's signer")
             transaction = self.backend.pull_transaction(descriptor, cumulative_amount, signature)
         except SettlementError as error:
+            if "CapExceeded" in str(error):
+                # The contract limits what one account, and all accounts together, may hold. The voucher
+                # stays valid; one for a smaller cumulative amount fits.
+                limits = self.deposit_limits(descriptor.payer)
+                raise ApiError(
+                    409, "deposit_cap_exceeded",
+                    "the voucher would take the caller's credit, or the total held by the settlement contract, above "
+                    f"the contract's deposit cap; at most {limits['room']} more can be credited to this caller now",
+                    **limits,
+                ) from None  # fmt: skip
             raise ApiError(400, "voucher_rejected", f"the voucher would not be accepted: {error}") from None
         voucher = {
             "descriptor": [to_hex(v) for v in (
@@ -777,8 +990,8 @@ class Relayer:
     # ---- settlement queue ----------------------------------------------------------------
 
     def flush(self, limit: int = 200) -> dict[str, Any]:
-        """Submits every queued settlement whose time has come, as one batch, jobs with a trusted answer
-        first; then puts on record every trusted answer whose window is about to end (`watch`).
+        """Submits every queued settlement whose time has come, as one batch, jobs with a mid or trusted
+        answer first; then puts on record every such answer whose window is about to end (`watch`).
 
         With the in-memory backend the batch is settled here. With the chain backend nothing is sent:
         the batch is simulated and stored as an unsigned transaction for an operator, and its jobs
@@ -789,56 +1002,116 @@ class Relayer:
             result["posted"] = self.watch()
         return result
 
+    def _carried(self, s: Settlement) -> list[tuple[str, bytes, Callable[[], Any]]]:
+        """The mid and trusted answers a settlement carries: for each, its name, the value the contract
+        keeps when it is on record (the answer's struct hash), and the call that puts it there."""
+        auth = s.auth
+        job_key = auth.job_key()
+        a, b = s.commitments()
+        out: list[tuple[str, bytes, Callable[[], Any]]] = []
+        if s.mid_hash != ZERO32:
+            record = mid_hash(job_key, s.price_mid, a, b, s.mid_hash)
+            out.append(("mid", record, lambda: self.backend.post_mid_answer(auth, s.price_mid, a, b, s.mid_hash, s.mid_sig)))
+        if s.trusted_hash != ZERO32:
+            record = trusted_hash(job_key, s.price_trusted, a, b, s.trusted_hash)
+            out.append(
+                ("trusted", record, lambda: self.backend.post_trusted_answer(auth, s.price_trusted, a, b, s.trusted_hash, s.trusted_sig))
+            )  # fmt: skip
+        return out
+
+    def _on_record(self, s: Settlement) -> dict[str, bool]:
+        """For each answer the settlement carries, whether the contract has it on record."""
+        posted = self.backend.posted_evidence(s.auth.job_key())
+        found = {"mid": posted.mid_answer, "trusted": posted.trusted_answer}
+        return {name: found[name] == record for name, record, _ in self._carried(s)}
+
     def watch(self) -> list[dict[str, Any]]:
-        """Trusted answers at risk. A job that carries a trusted answer and is still not settled
-        `post_margin` seconds before its trusted window ends gets the answer put on record with
-        `postTrustedAnswer`: the contract then accepts that settlement until the job expires and refuses
-        to settle the job as unresolved. The in-memory backend records it; the chain backend returns the
-        unsigned transaction, which is stored as a batch for the operator and logged as critical. A job
-        whose window has already ended cannot be helped: its settlement is rejected as TrustedAnswerLate."""
+        """Answers at risk. A job that carries a mid or a trusted answer and is still not settled
+        `post_margin` seconds before its answer window ends gets each such answer put on record
+        (`postMidAnswer`, `postTrustedAnswer`): the contract then accepts that settlement until the job
+        expires and refuses any settlement of the job that leaves the answer out. The in-memory backend
+        records it; the chain backend returns the unsigned transaction, which is stored as a batch for
+        the operator and logged as critical. A job whose window has already ended cannot be helped: its
+        settlement is rejected as MidAnswerLate or TrustedAnswerLate."""
         now = self.now()
         out: list[dict[str, Any]] = []
         for job in self.db.at_risk(now + self.market.post_margin):
-            s = Settlement.from_json(job.settlement)
+            try:
+                s = Settlement.from_json(job.settlement)
+            except (KeyError, TypeError, ValueError):
+                self.db.mark_posted(job.job_key)  # an earlier contract version's job: nothing can be posted for it
+                continue
             auth = s.auth
             deadline = min(auth.reveal_deadline + self.backend.trusted_window(), auth.expiry)
             if now >= deadline:
                 _LOG.critical(
-                    "trusted answer of job %s was neither settled nor posted before its window ended at %d; "
-                    "the trusted provider will not be paid for it", job.job_key, deadline,
+                    "the mid or trusted answer of job %s was neither settled nor posted before its window ended at %d; "
+                    "its provider will not be paid for it", job.job_key, deadline,
                 )  # fmt: skip
                 self.db.mark_posted(job.job_key)  # nothing more can be done; do not report it again
                 continue
-            job_key = auth.job_key()
-            commitment_a = commitment_of(job_key, auth.provider_a, s.answer_hash_a, s.salt_a) if s.answer_hash_a != ZERO32 else s.commitment_a
-            commitment_b = commitment_of(job_key, auth.provider_b, s.answer_hash_b, s.salt_b) if s.answer_hash_b != ZERO32 else s.commitment_b
             try:
                 if self.backend.is_nonce_used(auth.caller, auth.nonce):
                     continue  # settled; the queue will catch up
-                transaction = self.backend.post_trusted_answer(
-                    auth, s.price_trusted, commitment_a, commitment_b, s.trusted_hash, s.trusted_sig
-                )
+                on_record = self._on_record(s)
             except SettlementError as error:
-                _LOG.critical("postTrustedAnswer for job %s cannot be built: %s", job.job_key, error)
+                _LOG.critical("cannot read what is on record for job %s: %s", job.job_key, error)
                 continue
-            entry: dict[str, Any] = {"job_key": job.job_key, "deadline": deadline, "batch": None}
-            if transaction is not None:
-                entry["batch"] = self.db.add_batch(
-                    0, transaction.to_json() | {"purpose": "post_trusted_answer", "job_key": job.job_key, "deadline": deadline},
-                    False,
-                )  # fmt: skip
-                entry["transaction"] = transaction.to_json()
+            built = False
+            for name, _, post in self._carried(s):
+                if on_record[name]:
+                    continue
+                function = "postMidAnswer" if name == "mid" else "postTrustedAnswer"
+                try:
+                    transaction = post()
+                except SettlementError as error:
+                    _LOG.critical("%s for job %s cannot be built: %s", function, job.job_key, error)
+                    built = True  # look again on the next pass
+                    continue
+                entry: dict[str, Any] = {"job_key": job.job_key, "deadline": deadline, "batch": None, "function": function}
+                if transaction is not None:
+                    built = True
+                    entry["batch"] = self.db.add_batch(
+                        0, transaction.to_json() | {"purpose": f"post_{name}_answer", "job_key": job.job_key, "deadline": deadline},
+                        False,
+                    )  # fmt: skip
+                    entry["transaction"] = transaction.to_json()
+                    _LOG.critical(
+                        "SEND NOW: %s for job %s must be included within %d s (before unix time %d); "
+                        "unsigned transaction stored as batch %d",
+                        function, job.job_key, deadline - now, deadline, entry["batch"],
+                    )  # fmt: skip
+                out.append(entry)
+            # Built is not posted: only the chain says an answer is on record (below, next pass).
+            self.db.mark_posted(job.job_key, POSTED_BUILT if built else POSTED_DONE)
+        for job in self.db.at_risk(now + self.market.post_margin, built=True):
+            if any(entry["job_key"] == job.job_key for entry in out):
+                continue
+            s = Settlement.from_json(job.settlement)
+            auth = s.auth
+            deadline = min(auth.reveal_deadline + self.backend.trusted_window(), auth.expiry)
+            try:
+                done = all(self._on_record(s).values()) or self.backend.is_nonce_used(auth.caller, auth.nonce)
+            except SettlementError as error:
+                _LOG.critical("cannot read whether the answers of job %s are on record: %s", job.job_key, error)
+                continue
+            if done:
+                self.db.mark_posted(job.job_key)
+            elif now >= deadline:
                 _LOG.critical(
-                    "SEND NOW: postTrustedAnswer for job %s must be included within %d s (before unix time %d); "
-                    "unsigned transaction stored as batch %d",
-                    job.job_key, deadline - now, deadline, entry["batch"],
+                    "the transactions posting the answers of job %s were built and not sent before its window ended "
+                    "at %d; a provider will not be paid for it", job.job_key, deadline,
                 )  # fmt: skip
-            self.db.mark_posted(job.job_key)
-            out.append(entry)
+                self.db.mark_posted(job.job_key)
+            else:
+                _LOG.critical(
+                    "STILL NOT ON RECORD: the answers of job %s must be posted within %d s (before unix time %d); "
+                    "the unsigned transactions are among the unsent batches", job.job_key, deadline - now, deadline,
+                )  # fmt: skip
         return out
 
     def watch_in_thread(self, interval: float = 30.0) -> threading.Event:
-        """Flushes every `interval` seconds in a daemon thread, so that jobs settle and trusted answers
+        """Flushes every `interval` seconds in a daemon thread, so that jobs settle and mid and trusted answers
         are posted in time even when no request arrives. Set the returned event to stop it."""
         stop = threading.Event()
 
@@ -858,13 +1131,20 @@ class Relayer:
             return {"submitted": 0, "settled": 0, "rejected": 0, "batch": None}
         now = self.now()
         expired = [job for job in due if job.expiry <= now]
-        live = [job for job in due if job.expiry > now]
-        if expired:
-            self.db.mark([job.job_key for job in expired], "rejected", reason="EXPIRED")
-            self._refund(expired)
+        by_key = {job.job_key: job for job in due}
+        rejected = len(self._reject(expired, "EXPIRED"))
+        live, settlements, unreadable = [], [], []
+        for job in due:
+            if job.expiry <= now:
+                continue
+            try:
+                settlements.append(Settlement.from_json(job.settlement))
+                live.append(job)
+            except (KeyError, TypeError, ValueError):
+                unreadable.append(job)  # written for an earlier contract version: it can never be submitted
+        rejected += len(self._reject(unreadable, OLD_FORMAT))
         if not live:
-            return {"submitted": 0, "settled": 0, "rejected": len(expired), "batch": None}
-        settlements = [Settlement.from_json(job.settlement) for job in live]
+            return {"submitted": 0, "settled": 0, "rejected": rejected, "batch": None}
         try:
             if isinstance(self.backend, ChainSettlement):
                 # One transaction for the operator: vouchers not yet redeemed, then the jobs.
@@ -873,23 +1153,84 @@ class Relayer:
                 result = self.backend.submit(settlements, False)
         except SettlementError as error:
             # Jobs that pass alone but not together (one caller's credit): leave them queued for the operator.
-            return {"submitted": len(live), "settled": 0, "rejected": len(expired), "batch": None, "error": str(error)}
-        by_key = {job.job_key: job for job in live}
+            return {"submitted": len(live), "settled": 0, "rejected": rejected, "batch": None, "error": str(error)}
         batch_id = self.db.add_batch(
             len(result.settled), result.transaction.to_json() if result.transaction else None, result.final
         )
         settled_keys = [to_hex(event.job_key) for event in result.settled]
-        self.db.mark(settled_keys, "settled" if result.final else "simulated", batch_id=batch_id)
-        for rejected in result.rejected:
-            self.db.mark([to_hex(rejected.job_key)], "rejected", reason=rejected.reason.name)
-        self._refund([by_key[to_hex(r.job_key)] for r in result.rejected])
+        # Every transition is taken only from `queued`, and what follows from one (a refund, telling the
+        # providers) is done for the jobs this call moved and no others.
+        settled_keys = self.db.mark(settled_keys, "settled" if result.final else "simulated", only_from=("queued",), batch_id=batch_id)
+        adopted = 0
+        for refused in result.rejected:
+            job = by_key[to_hex(refused.job_key)]
+            # The contract has an answer on record that this settlement lacks: take it from its event.
+            if refused.reason in (Reason.MID_ANSWER_POSTED, Reason.TRUSTED_ANSWER_POSTED) and self._adopt_posted(job):
+                adopted += 1  # stays queued; the next flush submits the rebuilt settlement
+                continue
+            self._reject([job], refused.reason.name)
         if result.final:
             self._tell_providers(settled_keys)
         return {
             "submitted": len(live), "settled": len(result.settled) if result.final else 0,
-            "simulated": 0 if result.final else len(result.settled), "rejected": len(result.rejected) + len(expired),
+            "simulated": 0 if result.final else len(result.settled),
+            "rejected": len(result.rejected) - adopted + rejected, "adopted": adopted,
             "batch": batch_id, "transaction": result.transaction.to_json() if result.transaction else None,
         }  # fmt: skip
+
+    def _adopt_posted(self, job: QueuedJob) -> bool:
+        """A mid or trusted provider can put its answer on record itself (`postMidAnswer`,
+        `postTrustedAnswer`) without ever giving it to this relayer; the contract then refuses every
+        settlement of the job that leaves it out. The event of the post carries the whole answer (price,
+        both commitments, answer hash, signature), so the settlement is rebuilt with it. Nothing is taken
+        from the log on trust: the fields must hash to what `postedEvidence` says is on record.
+
+        The request was answered long ago without this answer, so the customer is not charged for it: on
+        a custodial job the operator bears what the rebuilt settlement charges beyond the key's debit."""
+        try:
+            s = Settlement.from_json(job.settlement)
+            job_key = s.auth.job_key()
+            posted = self.backend.posted_evidence(job_key)
+            a, b = s.commitments()
+            carried = {name: record for name, record, _ in self._carried(s)}
+            changes: dict[str, Any] = {}
+            for role, record, build in (("mid", posted.mid_answer, mid_hash), ("trusted", posted.trusted_answer, trusted_hash)):
+                if record == ZERO32 or carried.get(role) == record:
+                    continue
+                found = self.backend.posted_answer(job_key, role)
+                if found is None or build(job_key, found.price, a, b, found.answer_hash) != record:
+                    _LOG.error("job %s: the %s answer on record could not be read from its event", job.job_key, role)
+                    return False
+                if role == "mid":
+                    changes |= {"price_mid": found.price, "mid_hash": found.answer_hash, "mid_sig": found.signature}
+                else:
+                    changes |= {"price_trusted": found.price, "trusted_hash": found.answer_hash, "trusted_sig": found.signature}
+            if not changes:
+                return False
+            rebuilt = replace(s, **changes)
+            event = self._expected(rebuilt)
+        except (KeyError, TypeError, ValueError, SettlementError) as error:
+            _LOG.error("job %s: could not rebuild the settlement with the posted answer: %s", job.job_key, error)
+            return False
+        auth = s.auth
+        both = s.answer_hash_a != ZERO32 and s.answer_hash_b != ZERO32
+        if event.outcome is Outcome.UNRESOLVED:
+            not_before = auth.reveal_deadline + self.backend.trusted_window()
+        else:
+            not_before = 0 if both else auth.reveal_deadline
+        absorbed = max(0, event.charged - (job.charged - job.absorbed)) if job.key_id is not None else 0
+        changed = self.db.adopt(
+            job.job_key, settlement=rebuilt.to_json(), outcome=STATUS[event.outcome], decided_by=event.decided_by,
+            agreed=event.outcome is Outcome.AGREED, paid=(event.paid_a, event.paid_b, event.paid_mid, event.paid_trusted),
+            fee=event.fee, not_before=not_before, absorbed=absorbed,
+        )  # fmt: skip
+        if changed:
+            _LOG.warning(
+                "job %s: settlement rebuilt with the answer(s) its provider posted on-chain (%s); it now charges %d "
+                "(was %d), of which the operator bears %d",
+                job.job_key, ", ".join(sorted(changes)), event.charged, job.charged, absorbed,
+            )  # fmt: skip
+        return changed
 
     def _pending_vouchers(self) -> list[tuple[ChannelDescriptor, int, bytes]]:
         """Vouchers taken whose own `pull` transaction no operator has recorded as sent."""
@@ -901,11 +1242,18 @@ class Relayer:
                 vouchers.append((ChannelDescriptor(*fields), int(voucher["cumulative_amount"]), from_hex(voucher["signature"])))
         return vouchers
 
-    def _refund(self, jobs: Sequence[Any]) -> None:
-        """A custodial job that was debited and then not settled gets its charge back."""
-        for job in jobs:
-            if job.key_id is not None and job.charged > 0:
-                self.store.credit(job.key_id, job.charged, f"refund:{job.receipt_id}")
+    def _reject(self, jobs: Sequence[QueuedJob], reason: str) -> list[str]:
+        """Marks queued jobs rejected and gives a custodial job its charge back, both in one database
+        transaction (`MarketStore.reject`): there is no moment at which a job is rejected and not refunded."""
+        if not jobs:
+            return []
+
+        def refund(con: Connection, job: QueuedJob) -> None:
+            debited = job.charged - job.absorbed  # what the key paid for this job
+            if job.key_id is not None and debited > 0:
+                self.store.credit_in(con, job.key_id, debited, f"refund:{job.receipt_id}")
+
+        return self.db.reject(jobs, reason, only_from=("queued",), refund=refund)
 
     def _tell_providers(self, job_keys: Sequence[str]) -> None:
         rows = {row.address: row for row in self.db.providers()}
@@ -915,29 +1263,65 @@ class Relayer:
             if settlement is None:
                 return
             auth = settlement["auth"]
-            for name in ("provider_a", "provider_b", "trusted_provider"):
-                row = rows.get(auth[name])
+            for name in ("provider_a", "provider_b", "mid_provider", "trusted_provider"):
+                row = rows.get(auth.get(name, ""))
                 if row is not None:
                     self._client(row.endpoint, row.access_token).settled(from_hex(job_key, 32))
 
         list(self._pool.map(tell, job_keys))
 
-    def confirm(self, batch_id: int, tx_hash: str, find: Callable[[JobAuthorization], JobSettled | None]) -> dict[str, int]:
-        """An operator sent a batch: record its transaction hash and mark as settled every job whose
-        `JobSettled` event `find` reads back from the chain and that equals what was simulated."""
+    def confirm(
+        self, batch_id: int, tx_hash: str, find: Callable[[JobAuthorization], JobSettled | None],
+        pulled: Callable[[str, Mapping[str, Any]], bool] | None = None,
+    ) -> dict[str, Any]:  # fmt: skip
+        """An operator sent a batch. Nothing is taken on the operator's word: the batch is recorded as
+        sent (and leaves the unsent ones) only when the chain shows what it was for.
+
+        - settlement batch: every job whose `JobSettled` event `find` reads back, equal to what was
+          simulated, is marked settled; the hash is recorded once at least one was found;
+        - `pull` batch: `pulled(tx_hash, voucher)` must find the redemption in that transaction. Until
+          it does the voucher stays among those the next settlement batch carries;
+        - `postMidAnswer` or `postTrustedAnswer` batch: the contract must show that answer on record (or
+          the job settled).
+        """
         if not (tx_hash.startswith("0x") and len(tx_hash) == 66):
             raise ValueError("tx_hash must be a 32-byte hex string")
+        batch = next((b for b in self.db.batches() if b["id"] == batch_id), None)
+        if batch is None:
+            return {"confirmed": 0, "not_found": 0}
+        transaction = batch["transaction"] or {}
+        if transaction.get("voucher") is not None:
+            done = pulled is not None and pulled(tx_hash, transaction["voucher"])
+            if done:
+                self.db.set_batch_hash(batch_id, tx_hash)
+            return {"confirmed": 0, "not_found": 0, "pulled": done}
+        purpose = str(transaction.get("purpose", ""))
+        if purpose in ("post_mid_answer", "post_trusted_answer"):
+            stored = self.db.job_settlement(str(transaction.get("job_key", "")))
+            done = False
+            if stored is not None:
+                settlement = Settlement.from_json(stored)
+                on_record = self._on_record(settlement)
+                settled = self.backend.is_nonce_used(settlement.auth.caller, settlement.auth.nonce)
+                done = settled or on_record.get("mid" if purpose == "post_mid_answer" else "trusted", False)
+                if settled or all(on_record.values()):
+                    self.db.mark_posted(str(transaction["job_key"]))
+            if done:
+                self.db.set_batch_hash(batch_id, tx_hash)
+            return {"confirmed": 0, "not_found": 0, "posted": done}
         confirmed, missing = [], 0
-        for job_key in self.db.set_batch_hash(batch_id, tx_hash):
+        for job_key in self.db.batch_jobs(batch_id):
             stored = self.db.job_settlement(job_key)
             if stored is None:
                 continue
             settlement = Settlement.from_json(stored)
             event = find(settlement.auth)
-            if event is not None and event == expected_event(settlement, self.backend.fee_bps()):
+            if event is not None and event == self._expected(settlement):
                 confirmed.append(job_key)
             else:
                 missing += 1
-        self.db.mark(confirmed, "settled", batch_id=batch_id)
+        if confirmed:
+            self.db.set_batch_hash(batch_id, tx_hash)
+        confirmed = self.db.mark(confirmed, "settled", only_from=("simulated",), batch_id=batch_id)
         self._tell_providers(confirmed)
         return {"confirmed": len(confirmed), "not_found": missing}

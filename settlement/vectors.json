@@ -1,461 +1,1942 @@
 {
-  "note": "Test vectors for WorkSettlement. Keys are the public anvil development keys 0..4. An escalated job: A answers 95095, B answers 101, the trusted provider answers 95095.",
+  "note": "Test vectors for WorkSettlement. Keys are the public anvil development keys 0..5. Every message of four jobs; test/Vectors.t.sol settles each from this file alone, after setting the contract's flat fee to the job's `contractFlatFee`.",
   "chainId": 31337,
   "verifyingContract": "0x00000000000000000000000000000000005E771E",
-  "domainSeparator": "0x8642e264ab493d9364ca775d21ab8cac01f6bb349e40a2ee8b91434710011478",
+  "domain": {
+    "name": "WorkSettlement",
+    "version": "3"
+  },
+  "domainSeparator": "0x9850b7203c4b905a03bf55c014adc7ffe406a725c59216d5b5c65b8ae9193be3",
+  "typeHashes": {
+    "JobAuthorization": "0x2a01599e919feea0c2edc14ba258926f1019d91783115f28492992e9c32fe55c",
+    "ProviderCommit": "0xf01e7f0634abfcdfcbfe66ad92c4b419ac53fb3c4d0a011dd115334d563fdfe7",
+    "ProviderReveal": "0xa8678d3a5484a40e4136c7565bd56af4d2b97066dfd23fe8b727f2b1532b8309",
+    "MidAnswer": "0x48b6f4a4742102d4390f5352c5d2e5637b7bd9da26db69a96f8fd21ba8b08db7",
+    "TrustedAnswer": "0xa0bb0315492d21f2d0863ed67fb1758c189a7e36e631f694412ee35966df08d1"
+  },
   "accounts": {
     "caller": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
     "providerA": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
     "providerB": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
     "trusted": "0x1a3e2045eEEBBf32Dc541ea4B58e4bb5Ad830e75",
-    "stranger": "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65"
+    "stranger": "0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65",
+    "mid": "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc"
   },
-  "jobKey": "0xbc959bb0bb72b1c35afee31b2cb6ceb716db72ddb46963e45240cdff2dca3b45",
-  "answerHashA": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
-  "answerHashB": "0xf9535bac1c0dacfe011b6a07ce55ad3fdc761de7345d7b004778e93b9d222ae5",
-  "answerHashTrusted": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
-  "saltA": "0xdc42464e3506c61210546741531c1488db1279ee87fe8d8a217b9a7682487a0e",
-  "saltB": "0x25528b9832de7eb90ee274df5adbe948d30b5ca1c90ad8bbdba33b9ebe700400",
-  "commitmentA": "0xccb5870e1f47bc4f4c2745156b77cd5cdc1c66fcac89f1829b3580af6ba8b639",
-  "commitmentB": "0xbda620479de97b589ce4f4efea50ddc6bff54ed6eae05c2d7d2a8de6e676e972",
-  "priceA": 10000,
-  "priceB": 12345,
-  "priceTrusted": 100000,
-  "authorization": {
-    "signer": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
-    "typedData": {
-      "types": {
-        "EIP712Domain": [
-          {
-            "name": "name",
-            "type": "string"
-          },
-          {
-            "name": "version",
-            "type": "string"
-          },
-          {
-            "name": "chainId",
-            "type": "uint256"
-          },
-          {
-            "name": "verifyingContract",
-            "type": "address"
-          }
-        ],
-        "JobAuthorization": [
-          {
-            "name": "caller",
-            "type": "address"
-          },
-          {
-            "name": "nonce",
-            "type": "uint256"
-          },
-          {
-            "name": "token",
-            "type": "address"
-          },
-          {
-            "name": "providerA",
-            "type": "address"
-          },
-          {
-            "name": "providerB",
-            "type": "address"
-          },
-          {
-            "name": "trustedProvider",
-            "type": "address"
-          },
-          {
-            "name": "taskClass",
-            "type": "bytes32"
-          },
-          {
-            "name": "specHash",
-            "type": "bytes32"
-          },
-          {
-            "name": "maxPriceA",
-            "type": "uint256"
-          },
-          {
-            "name": "maxPriceB",
-            "type": "uint256"
-          },
-          {
-            "name": "maxPriceTrusted",
-            "type": "uint256"
-          },
-          {
-            "name": "maxFeeBps",
-            "type": "uint256"
-          },
-          {
-            "name": "budget",
-            "type": "uint256"
-          },
-          {
-            "name": "revealDeadline",
-            "type": "uint256"
-          },
-          {
-            "name": "expiry",
-            "type": "uint256"
-          }
-        ]
+  "feeBps": 200,
+  "jobNames": [
+    "midDecided",
+    "escalatedPastMid",
+    "noMidProvider",
+    "agreedWithFlatFee"
+  ],
+  "jobs": {
+    "midDecided": {
+      "note": "A answers 95095, B answers 101, the mid provider answers 95095 and decides. No trusted answer.",
+      "contractFlatFee": 0,
+      "jobKey": "0xf344140e1943656a79dc785b80a3579e1da83759d7ec97ee4e2f853ebb315695",
+      "answers": {
+        "A": "95095",
+        "B": "101",
+        "mid": "95095",
+        "trusted": null
       },
-      "primaryType": "JobAuthorization",
-      "domain": {
-        "name": "WorkSettlement",
-        "version": "1",
-        "chainId": 31337,
-        "verifyingContract": "0x00000000000000000000000000000000005E771E"
+      "answerHashA": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+      "answerHashB": "0xf9535bac1c0dacfe011b6a07ce55ad3fdc761de7345d7b004778e93b9d222ae5",
+      "saltA": "0xf4d36dfbf9d0e2960aa4204739bda7db243aac188687cb7d68f47961bd1e779e",
+      "saltB": "0x5e809488462e691a3b8c9625e7d9357247d648dc1927b633d0c8914e5c05f996",
+      "commitmentA": "0x1e6981819d555ef09498edd6e283cfb2e839132df57601e683c2f0882bd2aa04",
+      "commitmentB": "0x301f90d4c81e10464ae24f6e2f5f8b8de2796bffdd42dabc01c32d37cd48c5ee",
+      "priceA": 10000,
+      "priceB": 12345,
+      "hasMidAnswer": true,
+      "hasTrustedAnswer": false,
+      "authorization": {
+        "signer": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "JobAuthorization": [
+              {
+                "name": "caller",
+                "type": "address"
+              },
+              {
+                "name": "nonce",
+                "type": "uint256"
+              },
+              {
+                "name": "token",
+                "type": "address"
+              },
+              {
+                "name": "providerA",
+                "type": "address"
+              },
+              {
+                "name": "providerB",
+                "type": "address"
+              },
+              {
+                "name": "midProvider",
+                "type": "address"
+              },
+              {
+                "name": "trustedProvider",
+                "type": "address"
+              },
+              {
+                "name": "taskClass",
+                "type": "bytes32"
+              },
+              {
+                "name": "specHash",
+                "type": "bytes32"
+              },
+              {
+                "name": "maxPriceA",
+                "type": "uint256"
+              },
+              {
+                "name": "maxPriceB",
+                "type": "uint256"
+              },
+              {
+                "name": "maxPriceMid",
+                "type": "uint256"
+              },
+              {
+                "name": "maxPriceTrusted",
+                "type": "uint256"
+              },
+              {
+                "name": "maxFeeBps",
+                "type": "uint256"
+              },
+              {
+                "name": "maxFlatFee",
+                "type": "uint256"
+              },
+              {
+                "name": "budget",
+                "type": "uint256"
+              },
+              {
+                "name": "revealDeadline",
+                "type": "uint256"
+              },
+              {
+                "name": "expiry",
+                "type": "uint256"
+              }
+            ]
+          },
+          "primaryType": "JobAuthorization",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "caller": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+            "nonce": "7",
+            "token": "0x20C0000000000000000000006A37dA5c996874bE",
+            "providerA": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "providerB": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+            "midProvider": "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+            "trustedProvider": "0x1a3e2045eEEBBf32Dc541ea4B58e4bb5Ad830e75",
+            "taskClass": "0x6172697468000000000000000000000000000000000000000000000000000000",
+            "specHash": "0x7075003827880ae5666b5a56904195108f8a15f99047869d577b77c570ce9fe2",
+            "maxPriceA": "10000",
+            "maxPriceB": "12345",
+            "maxPriceMid": "30000",
+            "maxPriceTrusted": "100000",
+            "maxFeeBps": "200",
+            "maxFlatFee": "10000",
+            "budget": "163868",
+            "revealDeadline": "2000000000",
+            "expiry": "2000086400"
+          }
+        },
+        "digest": "0xcd534a3849bc446cca3b728e6280674eb7d65aa96d66178dc7ef22e1684a2ffc",
+        "signature": "0xbaa2c1f052a4088e26e621eedf21b7b63447546f26969735f2446c762534c6fb68141528d826cf81b4057f1e1293fd52b6a4f5f596f7537c7cbdcf1098b51e141b"
       },
-      "message": {
-        "caller": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
-        "nonce": "7",
-        "token": "0x20C0000000000000000000006A37dA5c996874bE",
-        "providerA": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-        "providerB": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
-        "trustedProvider": "0x1a3e2045eEEBBf32Dc541ea4B58e4bb5Ad830e75",
-        "taskClass": "0x6172697468000000000000000000000000000000000000000000000000000000",
-        "specHash": "0x7075003827880ae5666b5a56904195108f8a15f99047869d577b77c570ce9fe2",
-        "maxPriceA": "10000",
-        "maxPriceB": "12345",
-        "maxPriceTrusted": "100000",
-        "maxFeeBps": "200",
-        "budget": "123568",
-        "revealDeadline": "2000000000",
-        "expiry": "2000086400"
+      "commitA": {
+        "signer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderCommit": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "commitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderCommit",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0xf344140e1943656a79dc785b80a3579e1da83759d7ec97ee4e2f853ebb315695",
+            "provider": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "price": "10000",
+            "commitment": "0x1e6981819d555ef09498edd6e283cfb2e839132df57601e683c2f0882bd2aa04"
+          }
+        },
+        "digest": "0x2e99c63a7d9ffe2199b17345e99f96c13f2ee51a42d91c2dddd172af4031f1e9",
+        "signature": "0x4a2cd15bd7dc0b1a30cc18f4e2379ae0284eb74c349e9d05c3177b3fb353bcb71b92350c75cb57dc09ec2636fa80d5ddebae0dd0d45334a8b2388c2ace05010c1b"
+      },
+      "commitB": {
+        "signer": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderCommit": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "commitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderCommit",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0xf344140e1943656a79dc785b80a3579e1da83759d7ec97ee4e2f853ebb315695",
+            "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+            "price": "12345",
+            "commitment": "0x301f90d4c81e10464ae24f6e2f5f8b8de2796bffdd42dabc01c32d37cd48c5ee"
+          }
+        },
+        "digest": "0x3f7cfde691599223b2e5100b15e925080e77c34d58c3aa04ac638c5c730e5fbe",
+        "signature": "0x2f551c4402dd2db610a4a359320280000a1b6d60e504d9390184c9adb4bd34ca13cfc2fcaaf6978dae74b8a0d0fcf2f00719d7a69bf74cf17ede8fdedc0c27191c"
+      },
+      "revealA": {
+        "signer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderReveal": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "answerHash",
+                "type": "bytes32"
+              },
+              {
+                "name": "salt",
+                "type": "bytes32"
+              },
+              {
+                "name": "counterpartyCommitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderReveal",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0xf344140e1943656a79dc785b80a3579e1da83759d7ec97ee4e2f853ebb315695",
+            "provider": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "price": "10000",
+            "answerHash": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+            "salt": "0xf4d36dfbf9d0e2960aa4204739bda7db243aac188687cb7d68f47961bd1e779e",
+            "counterpartyCommitment": "0x301f90d4c81e10464ae24f6e2f5f8b8de2796bffdd42dabc01c32d37cd48c5ee"
+          }
+        },
+        "digest": "0xbd927a7385626e325f436cdc0cbf4e8b49d7af812a9d20ce74e5cbcb8afaff60",
+        "signature": "0x5606af3f8e3258c68ecf48a7d1bed1bc0ee76852ad98d8cfdd5aab65dbf33f373ebcba69f2588cb7f5525684502b4753e676fa350223445a002e64b9c014e7a21b"
+      },
+      "revealB": {
+        "signer": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderReveal": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "answerHash",
+                "type": "bytes32"
+              },
+              {
+                "name": "salt",
+                "type": "bytes32"
+              },
+              {
+                "name": "counterpartyCommitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderReveal",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0xf344140e1943656a79dc785b80a3579e1da83759d7ec97ee4e2f853ebb315695",
+            "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+            "price": "12345",
+            "answerHash": "0xf9535bac1c0dacfe011b6a07ce55ad3fdc761de7345d7b004778e93b9d222ae5",
+            "salt": "0x5e809488462e691a3b8c9625e7d9357247d648dc1927b633d0c8914e5c05f996",
+            "counterpartyCommitment": "0x1e6981819d555ef09498edd6e283cfb2e839132df57601e683c2f0882bd2aa04"
+          }
+        },
+        "digest": "0xa39367a231687677848f7d065edee106bc70c5e28c1491a5da7f3e5279994715",
+        "signature": "0x191ab6bbc2108ff87a670aa6987df627abaaf32ca919e64ccf131833087e8ccb7001c807e6de2d7397dd501811073f4112e2445c765ee864f9509330fedd117c1b"
+      },
+      "priceMid": 30000,
+      "answerHashMid": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+      "midAnswer": {
+        "signer": "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "MidAnswer": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "commitmentA",
+                "type": "bytes32"
+              },
+              {
+                "name": "commitmentB",
+                "type": "bytes32"
+              },
+              {
+                "name": "answerHash",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "MidAnswer",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0xf344140e1943656a79dc785b80a3579e1da83759d7ec97ee4e2f853ebb315695",
+            "price": "30000",
+            "commitmentA": "0x1e6981819d555ef09498edd6e283cfb2e839132df57601e683c2f0882bd2aa04",
+            "commitmentB": "0x301f90d4c81e10464ae24f6e2f5f8b8de2796bffdd42dabc01c32d37cd48c5ee",
+            "answerHash": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f"
+          }
+        },
+        "digest": "0xdbd257260b2a1af551d0212ee86f9b5251e4e580abe0e7b7ad896d76f3404cc0",
+        "signature": "0xcb3890eee7e788752e2dd41c4f48514c33fdfe0eaf1545b0e94e0aee6fddfca02f0a88da13bc6a2e928e2f0d5a2d618568add22c5f106085ed9501380d677cd61b"
+      },
+      "expected": {
+        "outcome": 3,
+        "flags": 55,
+        "paidA": 9900,
+        "paidB": 0,
+        "paidMid": 29700,
+        "paidTrusted": 0,
+        "fee": 800,
+        "flatFee": 0,
+        "callerCharged": 40400
       }
     },
-    "digest": "0x61b7f03716dc2813175517a719250b4b287af007e0c992177849a25c0a791283",
-    "signature": "0x677fd5ba379bdb5710032fc4e2f4dbfc3797025f89e4706da18bc6698dd58595538aed5036a0f700bcf4bc13bca16ef987c860e6c99f81b8ccd4e18053ca861f1b"
-  },
-  "commitA": {
-    "signer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-    "typedData": {
-      "types": {
-        "EIP712Domain": [
-          {
-            "name": "name",
-            "type": "string"
-          },
-          {
-            "name": "version",
-            "type": "string"
-          },
-          {
-            "name": "chainId",
-            "type": "uint256"
-          },
-          {
-            "name": "verifyingContract",
-            "type": "address"
-          }
-        ],
-        "ProviderCommit": [
-          {
-            "name": "jobKey",
-            "type": "bytes32"
-          },
-          {
-            "name": "provider",
-            "type": "address"
-          },
-          {
-            "name": "price",
-            "type": "uint256"
-          },
-          {
-            "name": "commitment",
-            "type": "bytes32"
-          }
-        ]
+    "escalatedPastMid": {
+      "note": "A answers 95095, B answers 101, the mid provider answers 7 (matches neither), the trusted provider answers 95095 and decides.",
+      "contractFlatFee": 0,
+      "jobKey": "0x02da85661d3a766ea23d1277d093aab4bf0e6f3aeaa9979381af028af3917718",
+      "answers": {
+        "A": "95095",
+        "B": "101",
+        "mid": "7",
+        "trusted": "95095"
       },
-      "primaryType": "ProviderCommit",
-      "domain": {
-        "name": "WorkSettlement",
-        "version": "1",
-        "chainId": 31337,
-        "verifyingContract": "0x00000000000000000000000000000000005E771E"
+      "answerHashA": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+      "answerHashB": "0xf9535bac1c0dacfe011b6a07ce55ad3fdc761de7345d7b004778e93b9d222ae5",
+      "saltA": "0xbc295125009beb7dc3f8f6d21ebef3997bb798ffcc75215f19e80fad8c3dcbf2",
+      "saltB": "0x833f4d9d0d9359ac5e7c591d9d093de2c16d3d665c33efbfe593b3edbcb1848a",
+      "commitmentA": "0x2b84a5b0c48d9df6d2b697b8ab32ab15a228cb17eba3b5437d139fa58e35c99c",
+      "commitmentB": "0xa0a640c3ebf7d09162e22a9f563d4f4f90e21e794eea04b614fb3fe0df800153",
+      "priceA": 10000,
+      "priceB": 12345,
+      "hasMidAnswer": true,
+      "hasTrustedAnswer": true,
+      "authorization": {
+        "signer": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "JobAuthorization": [
+              {
+                "name": "caller",
+                "type": "address"
+              },
+              {
+                "name": "nonce",
+                "type": "uint256"
+              },
+              {
+                "name": "token",
+                "type": "address"
+              },
+              {
+                "name": "providerA",
+                "type": "address"
+              },
+              {
+                "name": "providerB",
+                "type": "address"
+              },
+              {
+                "name": "midProvider",
+                "type": "address"
+              },
+              {
+                "name": "trustedProvider",
+                "type": "address"
+              },
+              {
+                "name": "taskClass",
+                "type": "bytes32"
+              },
+              {
+                "name": "specHash",
+                "type": "bytes32"
+              },
+              {
+                "name": "maxPriceA",
+                "type": "uint256"
+              },
+              {
+                "name": "maxPriceB",
+                "type": "uint256"
+              },
+              {
+                "name": "maxPriceMid",
+                "type": "uint256"
+              },
+              {
+                "name": "maxPriceTrusted",
+                "type": "uint256"
+              },
+              {
+                "name": "maxFeeBps",
+                "type": "uint256"
+              },
+              {
+                "name": "maxFlatFee",
+                "type": "uint256"
+              },
+              {
+                "name": "budget",
+                "type": "uint256"
+              },
+              {
+                "name": "revealDeadline",
+                "type": "uint256"
+              },
+              {
+                "name": "expiry",
+                "type": "uint256"
+              }
+            ]
+          },
+          "primaryType": "JobAuthorization",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "caller": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+            "nonce": "8",
+            "token": "0x20C0000000000000000000006A37dA5c996874bE",
+            "providerA": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "providerB": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+            "midProvider": "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+            "trustedProvider": "0x1a3e2045eEEBBf32Dc541ea4B58e4bb5Ad830e75",
+            "taskClass": "0x6172697468000000000000000000000000000000000000000000000000000000",
+            "specHash": "0xa737118df97615690de4519a3aab30f56c9364ab3b64ef310c9a3f56a8d341e8",
+            "maxPriceA": "10000",
+            "maxPriceB": "12345",
+            "maxPriceMid": "30000",
+            "maxPriceTrusted": "100000",
+            "maxFeeBps": "200",
+            "maxFlatFee": "10000",
+            "budget": "163868",
+            "revealDeadline": "2000000000",
+            "expiry": "2000086400"
+          }
+        },
+        "digest": "0x73e0d9bddcce2a25264177614c0436d457d33efe72dd837fd4de372897fc30df",
+        "signature": "0x246432c02b27936b855f729c564e5970b077ff065fb7ab55efa99e760f7ac87526f33c6dca1ce0e25ddacc35a0431e0695997e606f1a45bdf4da0086e3b43e5a1c"
       },
-      "message": {
-        "jobKey": "0xbc959bb0bb72b1c35afee31b2cb6ceb716db72ddb46963e45240cdff2dca3b45",
-        "provider": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-        "price": "10000",
-        "commitment": "0xccb5870e1f47bc4f4c2745156b77cd5cdc1c66fcac89f1829b3580af6ba8b639"
+      "commitA": {
+        "signer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderCommit": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "commitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderCommit",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0x02da85661d3a766ea23d1277d093aab4bf0e6f3aeaa9979381af028af3917718",
+            "provider": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "price": "10000",
+            "commitment": "0x2b84a5b0c48d9df6d2b697b8ab32ab15a228cb17eba3b5437d139fa58e35c99c"
+          }
+        },
+        "digest": "0x38a3aa49d5332f699e553a2f2b567d3305965fc62c2be9eaa2d2c0546771d7ff",
+        "signature": "0x2f7f74f6ae1098da8ad0d2a71e84b1602b9ac3bf7bdc805937bde0c5dfc281d2777ea3da8a5cbbbafe53bf0a6533ddd8cf8dd95903604c343cf69cd067f5f5cc1c"
+      },
+      "commitB": {
+        "signer": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderCommit": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "commitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderCommit",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0x02da85661d3a766ea23d1277d093aab4bf0e6f3aeaa9979381af028af3917718",
+            "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+            "price": "12345",
+            "commitment": "0xa0a640c3ebf7d09162e22a9f563d4f4f90e21e794eea04b614fb3fe0df800153"
+          }
+        },
+        "digest": "0xf266bcd7a2c505154b08b0e31942a46c6f6c0609e1fa3091818e27628adf4a14",
+        "signature": "0xed1c77e4803a361f4d364e11347ea7a761b6a2f0ea7c9b7ad5a931c9994cbfed3c2a341eb367986818ff3f2eb012dede63c1a696f57662b9aae3d64270cfac771b"
+      },
+      "revealA": {
+        "signer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderReveal": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "answerHash",
+                "type": "bytes32"
+              },
+              {
+                "name": "salt",
+                "type": "bytes32"
+              },
+              {
+                "name": "counterpartyCommitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderReveal",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0x02da85661d3a766ea23d1277d093aab4bf0e6f3aeaa9979381af028af3917718",
+            "provider": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "price": "10000",
+            "answerHash": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+            "salt": "0xbc295125009beb7dc3f8f6d21ebef3997bb798ffcc75215f19e80fad8c3dcbf2",
+            "counterpartyCommitment": "0xa0a640c3ebf7d09162e22a9f563d4f4f90e21e794eea04b614fb3fe0df800153"
+          }
+        },
+        "digest": "0xe1bec5b11d24b33827b45e8fe83b58e2cbab692cb0d83246ce7177f16ef70dfc",
+        "signature": "0xfa3ef874e7d292cce514d20b67d823fe795d0436a8a182230a55b1bfbd2edb441c0560be0e85f19f18acc57f7a46b9d7dc215c3a18f94317bb03a9c6724231af1b"
+      },
+      "revealB": {
+        "signer": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderReveal": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "answerHash",
+                "type": "bytes32"
+              },
+              {
+                "name": "salt",
+                "type": "bytes32"
+              },
+              {
+                "name": "counterpartyCommitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderReveal",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0x02da85661d3a766ea23d1277d093aab4bf0e6f3aeaa9979381af028af3917718",
+            "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+            "price": "12345",
+            "answerHash": "0xf9535bac1c0dacfe011b6a07ce55ad3fdc761de7345d7b004778e93b9d222ae5",
+            "salt": "0x833f4d9d0d9359ac5e7c591d9d093de2c16d3d665c33efbfe593b3edbcb1848a",
+            "counterpartyCommitment": "0x2b84a5b0c48d9df6d2b697b8ab32ab15a228cb17eba3b5437d139fa58e35c99c"
+          }
+        },
+        "digest": "0x7c9b10facf6ec1e649eb582892ce0e238300fba0e682c2b8e9e558bf1d1e548b",
+        "signature": "0x3d2229338a35635941307c54a197721a15199fba5953aafcc469b1827e7a91483f17494e63128b2087e94062974aa431737196dbdecd9c09725778b931bc6b061c"
+      },
+      "priceMid": 30000,
+      "answerHashMid": "0x52f1a9b320cab38e5da8a8f97989383aab0a49165fc91c737310e4f7e9821021",
+      "midAnswer": {
+        "signer": "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "MidAnswer": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "commitmentA",
+                "type": "bytes32"
+              },
+              {
+                "name": "commitmentB",
+                "type": "bytes32"
+              },
+              {
+                "name": "answerHash",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "MidAnswer",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0x02da85661d3a766ea23d1277d093aab4bf0e6f3aeaa9979381af028af3917718",
+            "price": "30000",
+            "commitmentA": "0x2b84a5b0c48d9df6d2b697b8ab32ab15a228cb17eba3b5437d139fa58e35c99c",
+            "commitmentB": "0xa0a640c3ebf7d09162e22a9f563d4f4f90e21e794eea04b614fb3fe0df800153",
+            "answerHash": "0x52f1a9b320cab38e5da8a8f97989383aab0a49165fc91c737310e4f7e9821021"
+          }
+        },
+        "digest": "0xc6328faad6c9d800f4e20415be7a5c47a0050faf1a0a439f969c594fff3d51e2",
+        "signature": "0xe2bea1f24db1516b109d8145ed364a067ba78c78ead52835b85cd36694155c8330cb6a7c5996ac6090fe8aee941e1b0634afbe32a8df546de83b61de2102c7e81c"
+      },
+      "priceTrusted": 100000,
+      "answerHashTrusted": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+      "trustedAnswer": {
+        "signer": "0x1a3e2045eEEBBf32Dc541ea4B58e4bb5Ad830e75",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "TrustedAnswer": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "commitmentA",
+                "type": "bytes32"
+              },
+              {
+                "name": "commitmentB",
+                "type": "bytes32"
+              },
+              {
+                "name": "answerHash",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "TrustedAnswer",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0x02da85661d3a766ea23d1277d093aab4bf0e6f3aeaa9979381af028af3917718",
+            "price": "100000",
+            "commitmentA": "0x2b84a5b0c48d9df6d2b697b8ab32ab15a228cb17eba3b5437d139fa58e35c99c",
+            "commitmentB": "0xa0a640c3ebf7d09162e22a9f563d4f4f90e21e794eea04b614fb3fe0df800153",
+            "answerHash": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f"
+          }
+        },
+        "digest": "0x6e5178fab2bc9f134135fb84cca61b1834c22170d33f1ac492fded8bb0228473",
+        "signature": "0xac556317f75605d73f32a7592a345905386ed61b4e571db3b2b1c98aad87d4b80c4f5a18b30161314bd0243addabdeda8aaf3cf89b9cfc5271add623a3637b281c"
+      },
+      "expected": {
+        "outcome": 1,
+        "flags": 23,
+        "paidA": 9900,
+        "paidB": 0,
+        "paidMid": 0,
+        "paidTrusted": 99000,
+        "fee": 2200,
+        "flatFee": 0,
+        "callerCharged": 111100
       }
     },
-    "digest": "0x31465a6846026261df2c022cace4e0ff1ef0a5b9c98c2e29a7d0a43b40ae5faa",
-    "signature": "0x7bc2f04476c21921c0e1677cd2cbdf3e3cf72a244ca7c4102acb2184a03991685bd0ed27cafb4932c114e3565e0a8da152e0f8b31bb21dfd1640d72692a23a9f1b"
-  },
-  "commitB": {
-    "signer": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
-    "typedData": {
-      "types": {
-        "EIP712Domain": [
-          {
-            "name": "name",
-            "type": "string"
-          },
-          {
-            "name": "version",
-            "type": "string"
-          },
-          {
-            "name": "chainId",
-            "type": "uint256"
-          },
-          {
-            "name": "verifyingContract",
-            "type": "address"
-          }
-        ],
-        "ProviderCommit": [
-          {
-            "name": "jobKey",
-            "type": "bytes32"
-          },
-          {
-            "name": "provider",
-            "type": "address"
-          },
-          {
-            "name": "price",
-            "type": "uint256"
-          },
-          {
-            "name": "commitment",
-            "type": "bytes32"
-          }
-        ]
+    "noMidProvider": {
+      "note": "midProvider is the zero address: a job without a middle rung. A answers 95095, B answers 101, the trusted provider answers 95095.",
+      "contractFlatFee": 0,
+      "jobKey": "0xd7d5d60651ca32a406070b4c8f0664e2f6a25f9ad626097165a2940640ea0f79",
+      "answers": {
+        "A": "95095",
+        "B": "101",
+        "mid": null,
+        "trusted": "95095"
       },
-      "primaryType": "ProviderCommit",
-      "domain": {
-        "name": "WorkSettlement",
-        "version": "1",
-        "chainId": 31337,
-        "verifyingContract": "0x00000000000000000000000000000000005E771E"
+      "answerHashA": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+      "answerHashB": "0xf9535bac1c0dacfe011b6a07ce55ad3fdc761de7345d7b004778e93b9d222ae5",
+      "saltA": "0xd4e84ed150e1ac4f9f21f5cce54343924cfe67d5032f280dbffb161f78cd7d77",
+      "saltB": "0x46cf29ff5ac64f0dd8cbeb6f29bc6dc8eca935130e5278fef7d0d90c0514a8a3",
+      "commitmentA": "0x7553ebb6a3f2f13b62c7d8982e1b529c558d7b95b004947bc64978967bc6c104",
+      "commitmentB": "0x44c78a2dfcee9b9df946dd7029a8aeda48beb9d86bf2bc4b5e63acf063f25c1b",
+      "priceA": 10000,
+      "priceB": 12345,
+      "hasMidAnswer": false,
+      "hasTrustedAnswer": true,
+      "authorization": {
+        "signer": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "JobAuthorization": [
+              {
+                "name": "caller",
+                "type": "address"
+              },
+              {
+                "name": "nonce",
+                "type": "uint256"
+              },
+              {
+                "name": "token",
+                "type": "address"
+              },
+              {
+                "name": "providerA",
+                "type": "address"
+              },
+              {
+                "name": "providerB",
+                "type": "address"
+              },
+              {
+                "name": "midProvider",
+                "type": "address"
+              },
+              {
+                "name": "trustedProvider",
+                "type": "address"
+              },
+              {
+                "name": "taskClass",
+                "type": "bytes32"
+              },
+              {
+                "name": "specHash",
+                "type": "bytes32"
+              },
+              {
+                "name": "maxPriceA",
+                "type": "uint256"
+              },
+              {
+                "name": "maxPriceB",
+                "type": "uint256"
+              },
+              {
+                "name": "maxPriceMid",
+                "type": "uint256"
+              },
+              {
+                "name": "maxPriceTrusted",
+                "type": "uint256"
+              },
+              {
+                "name": "maxFeeBps",
+                "type": "uint256"
+              },
+              {
+                "name": "maxFlatFee",
+                "type": "uint256"
+              },
+              {
+                "name": "budget",
+                "type": "uint256"
+              },
+              {
+                "name": "revealDeadline",
+                "type": "uint256"
+              },
+              {
+                "name": "expiry",
+                "type": "uint256"
+              }
+            ]
+          },
+          "primaryType": "JobAuthorization",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "caller": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+            "nonce": "9",
+            "token": "0x20C0000000000000000000006A37dA5c996874bE",
+            "providerA": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "providerB": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+            "midProvider": "0x0000000000000000000000000000000000000000",
+            "trustedProvider": "0x1a3e2045eEEBBf32Dc541ea4B58e4bb5Ad830e75",
+            "taskClass": "0x6172697468000000000000000000000000000000000000000000000000000000",
+            "specHash": "0xe0dee5eb303d791f63a48cf6aa4fe514015a4831e6cc52ad526944006610748a",
+            "maxPriceA": "10000",
+            "maxPriceB": "12345",
+            "maxPriceMid": "0",
+            "maxPriceTrusted": "100000",
+            "maxFeeBps": "200",
+            "maxFlatFee": "10000",
+            "budget": "133568",
+            "revealDeadline": "2000000000",
+            "expiry": "2000086400"
+          }
+        },
+        "digest": "0xa297e8af96b1b080d772433b350a865ff511c260d467e69a45b7d0f4f3701c9a",
+        "signature": "0xafd026c7b7e6ba4db7b79ccec810bc13f936041fcde7eb4d98d79378b2ace6dc0d4169ba91a3e9eecb459c14a4f2a74233196a7607e1fbcbbd95153c6d93f62e1b"
       },
-      "message": {
-        "jobKey": "0xbc959bb0bb72b1c35afee31b2cb6ceb716db72ddb46963e45240cdff2dca3b45",
-        "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
-        "price": "12345",
-        "commitment": "0xbda620479de97b589ce4f4efea50ddc6bff54ed6eae05c2d7d2a8de6e676e972"
+      "commitA": {
+        "signer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderCommit": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "commitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderCommit",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0xd7d5d60651ca32a406070b4c8f0664e2f6a25f9ad626097165a2940640ea0f79",
+            "provider": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "price": "10000",
+            "commitment": "0x7553ebb6a3f2f13b62c7d8982e1b529c558d7b95b004947bc64978967bc6c104"
+          }
+        },
+        "digest": "0xda9d8bf2e45b5b27232a313403c52ec749031a0bca1bb2e9d6b2b652e0fc68b3",
+        "signature": "0xe73ee798831dbdee1eca206aad13e44bf6e257b8d11684c7fd3d51e0205fe2f5680cc3daab3297ec341b761079619cf24bc74995b1d3381eb36a2ebdda7795791b"
+      },
+      "commitB": {
+        "signer": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderCommit": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "commitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderCommit",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0xd7d5d60651ca32a406070b4c8f0664e2f6a25f9ad626097165a2940640ea0f79",
+            "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+            "price": "12345",
+            "commitment": "0x44c78a2dfcee9b9df946dd7029a8aeda48beb9d86bf2bc4b5e63acf063f25c1b"
+          }
+        },
+        "digest": "0x9ca4902b993a15581e389682ae007c0f28af762f4fa52af7039f2fb64396a43a",
+        "signature": "0x374f1c579acb34df529c572b7d0aa5d90f0191dc1c859ca6b4ef5dbfb1b1b8da1d4bf38ae49ab57f39725e5cc88703d7b8679b9f7773177fc1abd84b00d1d19d1b"
+      },
+      "revealA": {
+        "signer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderReveal": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "answerHash",
+                "type": "bytes32"
+              },
+              {
+                "name": "salt",
+                "type": "bytes32"
+              },
+              {
+                "name": "counterpartyCommitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderReveal",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0xd7d5d60651ca32a406070b4c8f0664e2f6a25f9ad626097165a2940640ea0f79",
+            "provider": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "price": "10000",
+            "answerHash": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+            "salt": "0xd4e84ed150e1ac4f9f21f5cce54343924cfe67d5032f280dbffb161f78cd7d77",
+            "counterpartyCommitment": "0x44c78a2dfcee9b9df946dd7029a8aeda48beb9d86bf2bc4b5e63acf063f25c1b"
+          }
+        },
+        "digest": "0x2ff8324957a27971ba5e9a07ce61c8de7a9865a8ab5bbaf0c2594c4fa93224e9",
+        "signature": "0xd31e4001746c557410cce54a4d01b4dc768eea17f7b3901ca2656778b26d75170a42a1721e133984660ca9b470b6865689cf1e6f4409b9e2cf2be685a1fa31ff1b"
+      },
+      "revealB": {
+        "signer": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderReveal": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "answerHash",
+                "type": "bytes32"
+              },
+              {
+                "name": "salt",
+                "type": "bytes32"
+              },
+              {
+                "name": "counterpartyCommitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderReveal",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0xd7d5d60651ca32a406070b4c8f0664e2f6a25f9ad626097165a2940640ea0f79",
+            "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+            "price": "12345",
+            "answerHash": "0xf9535bac1c0dacfe011b6a07ce55ad3fdc761de7345d7b004778e93b9d222ae5",
+            "salt": "0x46cf29ff5ac64f0dd8cbeb6f29bc6dc8eca935130e5278fef7d0d90c0514a8a3",
+            "counterpartyCommitment": "0x7553ebb6a3f2f13b62c7d8982e1b529c558d7b95b004947bc64978967bc6c104"
+          }
+        },
+        "digest": "0x9c7e80786af02c94ab83fea55ad4eced4084e23953e2341e5358dfa53a656d03",
+        "signature": "0x58459069514f9f384f2fb7185cb2464c69ee06b91d2e720598bd43a93016a4d07d509677d9bc8bd90749315f2b876347a51d674293028ef0bf62af4599bb0b991c"
+      },
+      "priceTrusted": 100000,
+      "answerHashTrusted": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+      "trustedAnswer": {
+        "signer": "0x1a3e2045eEEBBf32Dc541ea4B58e4bb5Ad830e75",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "TrustedAnswer": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "commitmentA",
+                "type": "bytes32"
+              },
+              {
+                "name": "commitmentB",
+                "type": "bytes32"
+              },
+              {
+                "name": "answerHash",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "TrustedAnswer",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0xd7d5d60651ca32a406070b4c8f0664e2f6a25f9ad626097165a2940640ea0f79",
+            "price": "100000",
+            "commitmentA": "0x7553ebb6a3f2f13b62c7d8982e1b529c558d7b95b004947bc64978967bc6c104",
+            "commitmentB": "0x44c78a2dfcee9b9df946dd7029a8aeda48beb9d86bf2bc4b5e63acf063f25c1b",
+            "answerHash": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f"
+          }
+        },
+        "digest": "0x15602ed9352c5d74ada67472a6b83212b3592a0a5915dde1e9fb964bec87f1c9",
+        "signature": "0xf5643d8752c326fae4a757b589ebb0119ba46317a21fed011045f381f0674cff133ecb474f5d4928951fb016e870068c567da6f7c74091d8aacc0bb7b331a40b1c"
+      },
+      "expected": {
+        "outcome": 1,
+        "flags": 7,
+        "paidA": 9900,
+        "paidB": 0,
+        "paidMid": 0,
+        "paidTrusted": 99000,
+        "fee": 2200,
+        "flatFee": 0,
+        "callerCharged": 111100
       }
     },
-    "digest": "0x19e1bbe944189b020419792cdf80666a1de87bef47fee2794442d8689a11985f",
-    "signature": "0xb495f320ab08b0a39ad976d63b3de3571e0185f2767563753dcc7c880a32801d4121be6ba974d58008549b15ad6696c7100363f14f7f2840ddc630a5a9f2928e1b"
-  },
-  "revealA": {
-    "signer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-    "typedData": {
-      "types": {
-        "EIP712Domain": [
-          {
-            "name": "name",
-            "type": "string"
-          },
-          {
-            "name": "version",
-            "type": "string"
-          },
-          {
-            "name": "chainId",
-            "type": "uint256"
-          },
-          {
-            "name": "verifyingContract",
-            "type": "address"
-          }
-        ],
-        "ProviderReveal": [
-          {
-            "name": "jobKey",
-            "type": "bytes32"
-          },
-          {
-            "name": "provider",
-            "type": "address"
-          },
-          {
-            "name": "price",
-            "type": "uint256"
-          },
-          {
-            "name": "answerHash",
-            "type": "bytes32"
-          },
-          {
-            "name": "salt",
-            "type": "bytes32"
-          },
-          {
-            "name": "counterpartyCommitment",
-            "type": "bytes32"
-          }
-        ]
+    "agreedWithFlatFee": {
+      "note": "A and B both answer 95095 while the contract's flat fee is 2500 units and the caller signed maxFlatFee 2500. The caller pays both prices, the percentage fees (100 + 123 on top; the same again is withheld from the providers) and the flat fee once; `fee` is everything the treasury gets (446 + 2500), `flatFee` the flat part.",
+      "contractFlatFee": 2500,
+      "jobKey": "0x0f25bda1769df6193a6c83cb58449e98a55735a644aacce940c72d718d0e3e24",
+      "answers": {
+        "A": "95095",
+        "B": "95095",
+        "mid": null,
+        "trusted": null
       },
-      "primaryType": "ProviderReveal",
-      "domain": {
-        "name": "WorkSettlement",
-        "version": "1",
-        "chainId": 31337,
-        "verifyingContract": "0x00000000000000000000000000000000005E771E"
+      "answerHashA": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+      "answerHashB": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+      "saltA": "0xe654bf34375c62628378f0ff1383f7abd0b6a87af66fa94a1dd99f89f14b58b2",
+      "saltB": "0x4e84ed072c2598a8da9310248190aae4c413dc8029fa0b710b6915ee69d9e14a",
+      "commitmentA": "0x8abb65ec0aa70884b83464cfadd8e26c8f4e155e05781537af5e99c6a83557f7",
+      "commitmentB": "0xa66867017a0990f1070c9bcb60dbd935c26140480c1e9030275060cdbc4d8a9f",
+      "priceA": 10000,
+      "priceB": 12345,
+      "hasMidAnswer": false,
+      "hasTrustedAnswer": false,
+      "authorization": {
+        "signer": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "JobAuthorization": [
+              {
+                "name": "caller",
+                "type": "address"
+              },
+              {
+                "name": "nonce",
+                "type": "uint256"
+              },
+              {
+                "name": "token",
+                "type": "address"
+              },
+              {
+                "name": "providerA",
+                "type": "address"
+              },
+              {
+                "name": "providerB",
+                "type": "address"
+              },
+              {
+                "name": "midProvider",
+                "type": "address"
+              },
+              {
+                "name": "trustedProvider",
+                "type": "address"
+              },
+              {
+                "name": "taskClass",
+                "type": "bytes32"
+              },
+              {
+                "name": "specHash",
+                "type": "bytes32"
+              },
+              {
+                "name": "maxPriceA",
+                "type": "uint256"
+              },
+              {
+                "name": "maxPriceB",
+                "type": "uint256"
+              },
+              {
+                "name": "maxPriceMid",
+                "type": "uint256"
+              },
+              {
+                "name": "maxPriceTrusted",
+                "type": "uint256"
+              },
+              {
+                "name": "maxFeeBps",
+                "type": "uint256"
+              },
+              {
+                "name": "maxFlatFee",
+                "type": "uint256"
+              },
+              {
+                "name": "budget",
+                "type": "uint256"
+              },
+              {
+                "name": "revealDeadline",
+                "type": "uint256"
+              },
+              {
+                "name": "expiry",
+                "type": "uint256"
+              }
+            ]
+          },
+          "primaryType": "JobAuthorization",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "caller": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+            "nonce": "10",
+            "token": "0x20C0000000000000000000006A37dA5c996874bE",
+            "providerA": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "providerB": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+            "midProvider": "0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc",
+            "trustedProvider": "0x1a3e2045eEEBBf32Dc541ea4B58e4bb5Ad830e75",
+            "taskClass": "0x6172697468000000000000000000000000000000000000000000000000000000",
+            "specHash": "0xd21e90c689fd3a54e6875d238b174469fa5fd2b3182e9d2b358ae5bf5dd0099b",
+            "maxPriceA": "10000",
+            "maxPriceB": "12345",
+            "maxPriceMid": "30000",
+            "maxPriceTrusted": "100000",
+            "maxFeeBps": "200",
+            "maxFlatFee": "2500",
+            "budget": "156368",
+            "revealDeadline": "2000000000",
+            "expiry": "2000086400"
+          }
+        },
+        "digest": "0x300b0089c822863544e167b2505167d73540d72140a5b831e0c52e73dd71c1ee",
+        "signature": "0x26a37b410c2b0d4201d9ca0127a39141852a7b9aa47144130bdb201eea76decb7fbf2e665f75944d3b392fa23c52c7d073517664ea13adc82542a888fa0be6971b"
       },
-      "message": {
-        "jobKey": "0xbc959bb0bb72b1c35afee31b2cb6ceb716db72ddb46963e45240cdff2dca3b45",
-        "provider": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-        "price": "10000",
-        "answerHash": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
-        "salt": "0xdc42464e3506c61210546741531c1488db1279ee87fe8d8a217b9a7682487a0e",
-        "counterpartyCommitment": "0xbda620479de97b589ce4f4efea50ddc6bff54ed6eae05c2d7d2a8de6e676e972"
+      "commitA": {
+        "signer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderCommit": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "commitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderCommit",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0x0f25bda1769df6193a6c83cb58449e98a55735a644aacce940c72d718d0e3e24",
+            "provider": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "price": "10000",
+            "commitment": "0x8abb65ec0aa70884b83464cfadd8e26c8f4e155e05781537af5e99c6a83557f7"
+          }
+        },
+        "digest": "0xf5c0f47bef27670439af15c5b32e56867b3f88172c67302907e0c49d88909b9b",
+        "signature": "0x164d80d0ae292ebf4b4cefe8f4034e46953eb0c4871211361e85c8ed90128f3c1acc8100cce2c1ebb850078a466898d7228853e15b3261febdba41d7011cad721c"
+      },
+      "commitB": {
+        "signer": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderCommit": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "commitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderCommit",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0x0f25bda1769df6193a6c83cb58449e98a55735a644aacce940c72d718d0e3e24",
+            "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+            "price": "12345",
+            "commitment": "0xa66867017a0990f1070c9bcb60dbd935c26140480c1e9030275060cdbc4d8a9f"
+          }
+        },
+        "digest": "0x12a672e662b4554309317e928064cdb1bc13ab854d7931b8fbe6ef7e1cc801c7",
+        "signature": "0x3bc3ec2bfbd51d552a9c8ed8f6787670f7f365fdd80067a72e13af197cacf2d67c83b258ca982d73e90ef77cefac65ffaf607edfa827e8d3e3b296e109344c9e1c"
+      },
+      "revealA": {
+        "signer": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderReveal": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "answerHash",
+                "type": "bytes32"
+              },
+              {
+                "name": "salt",
+                "type": "bytes32"
+              },
+              {
+                "name": "counterpartyCommitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderReveal",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0x0f25bda1769df6193a6c83cb58449e98a55735a644aacce940c72d718d0e3e24",
+            "provider": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+            "price": "10000",
+            "answerHash": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+            "salt": "0xe654bf34375c62628378f0ff1383f7abd0b6a87af66fa94a1dd99f89f14b58b2",
+            "counterpartyCommitment": "0xa66867017a0990f1070c9bcb60dbd935c26140480c1e9030275060cdbc4d8a9f"
+          }
+        },
+        "digest": "0xf5aa9dd7993bb84c79f1b7f6206c8731da824db4390da32f352823877793e83f",
+        "signature": "0x325d531027350bd4e3405d25e66d22c914d7539367e25d9d3ce5dffa4b622b643ecf6b1541927a7f680f1fcbbb2363bdb507312d4d4839adea449bb327abbf181c"
+      },
+      "revealB": {
+        "signer": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+        "typedData": {
+          "types": {
+            "EIP712Domain": [
+              {
+                "name": "name",
+                "type": "string"
+              },
+              {
+                "name": "version",
+                "type": "string"
+              },
+              {
+                "name": "chainId",
+                "type": "uint256"
+              },
+              {
+                "name": "verifyingContract",
+                "type": "address"
+              }
+            ],
+            "ProviderReveal": [
+              {
+                "name": "jobKey",
+                "type": "bytes32"
+              },
+              {
+                "name": "provider",
+                "type": "address"
+              },
+              {
+                "name": "price",
+                "type": "uint256"
+              },
+              {
+                "name": "answerHash",
+                "type": "bytes32"
+              },
+              {
+                "name": "salt",
+                "type": "bytes32"
+              },
+              {
+                "name": "counterpartyCommitment",
+                "type": "bytes32"
+              }
+            ]
+          },
+          "primaryType": "ProviderReveal",
+          "domain": {
+            "name": "WorkSettlement",
+            "version": "3",
+            "chainId": 31337,
+            "verifyingContract": "0x00000000000000000000000000000000005E771E"
+          },
+          "message": {
+            "jobKey": "0x0f25bda1769df6193a6c83cb58449e98a55735a644aacce940c72d718d0e3e24",
+            "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+            "price": "12345",
+            "answerHash": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f",
+            "salt": "0x4e84ed072c2598a8da9310248190aae4c413dc8029fa0b710b6915ee69d9e14a",
+            "counterpartyCommitment": "0x8abb65ec0aa70884b83464cfadd8e26c8f4e155e05781537af5e99c6a83557f7"
+          }
+        },
+        "digest": "0x14dca4118cf18e3c5834149781da291e29f94d8788519a0b4b5553ce5db4e255",
+        "signature": "0xbaa481479f52510c9970d3a88904508c662c9b99d461577807a338b6313192625e07fd2b9fef9044702f2aab92ee28fb5228064a950256cbd80f856f543b4e411b"
+      },
+      "expected": {
+        "outcome": 0,
+        "flags": 15,
+        "paidA": 9900,
+        "paidB": 12222,
+        "paidMid": 0,
+        "paidTrusted": 0,
+        "fee": 2946,
+        "flatFee": 2500,
+        "callerCharged": 25068
       }
-    },
-    "digest": "0xfa7f9989d5ac232e2247f71612e0bbca244044f4e0ee1332a81b746370e41fe4",
-    "signature": "0xc7f4567965e15bef176328433fc398369d35529c95af214b100bd0cba1aaabdf5c8115c67294296a4ae82f067f8489acedec38cc3fdb9679b0e2bb599d3819d11b"
-  },
-  "revealB": {
-    "signer": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
-    "typedData": {
-      "types": {
-        "EIP712Domain": [
-          {
-            "name": "name",
-            "type": "string"
-          },
-          {
-            "name": "version",
-            "type": "string"
-          },
-          {
-            "name": "chainId",
-            "type": "uint256"
-          },
-          {
-            "name": "verifyingContract",
-            "type": "address"
-          }
-        ],
-        "ProviderReveal": [
-          {
-            "name": "jobKey",
-            "type": "bytes32"
-          },
-          {
-            "name": "provider",
-            "type": "address"
-          },
-          {
-            "name": "price",
-            "type": "uint256"
-          },
-          {
-            "name": "answerHash",
-            "type": "bytes32"
-          },
-          {
-            "name": "salt",
-            "type": "bytes32"
-          },
-          {
-            "name": "counterpartyCommitment",
-            "type": "bytes32"
-          }
-        ]
-      },
-      "primaryType": "ProviderReveal",
-      "domain": {
-        "name": "WorkSettlement",
-        "version": "1",
-        "chainId": 31337,
-        "verifyingContract": "0x00000000000000000000000000000000005E771E"
-      },
-      "message": {
-        "jobKey": "0xbc959bb0bb72b1c35afee31b2cb6ceb716db72ddb46963e45240cdff2dca3b45",
-        "provider": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
-        "price": "12345",
-        "answerHash": "0xf9535bac1c0dacfe011b6a07ce55ad3fdc761de7345d7b004778e93b9d222ae5",
-        "salt": "0x25528b9832de7eb90ee274df5adbe948d30b5ca1c90ad8bbdba33b9ebe700400",
-        "counterpartyCommitment": "0xccb5870e1f47bc4f4c2745156b77cd5cdc1c66fcac89f1829b3580af6ba8b639"
-      }
-    },
-    "digest": "0x950e56cae656a75fdcda0b8fb4bd9ef80c0644d99ac27207ac932be92758b4c1",
-    "signature": "0x2616a77d23c5f4755fe6b7c582e6e54f1f452c894af530955b5a185be10298bf2333dc6e243be1b7eb14abe1ebbd72ce4ff386c824eb7d96916d9df264fb2c1b1b"
-  },
-  "trustedAnswer": {
-    "signer": "0x1a3e2045eEEBBf32Dc541ea4B58e4bb5Ad830e75",
-    "typedData": {
-      "types": {
-        "EIP712Domain": [
-          {
-            "name": "name",
-            "type": "string"
-          },
-          {
-            "name": "version",
-            "type": "string"
-          },
-          {
-            "name": "chainId",
-            "type": "uint256"
-          },
-          {
-            "name": "verifyingContract",
-            "type": "address"
-          }
-        ],
-        "TrustedAnswer": [
-          {
-            "name": "jobKey",
-            "type": "bytes32"
-          },
-          {
-            "name": "price",
-            "type": "uint256"
-          },
-          {
-            "name": "commitmentA",
-            "type": "bytes32"
-          },
-          {
-            "name": "commitmentB",
-            "type": "bytes32"
-          },
-          {
-            "name": "answerHash",
-            "type": "bytes32"
-          }
-        ]
-      },
-      "primaryType": "TrustedAnswer",
-      "domain": {
-        "name": "WorkSettlement",
-        "version": "1",
-        "chainId": 31337,
-        "verifyingContract": "0x00000000000000000000000000000000005E771E"
-      },
-      "message": {
-        "jobKey": "0xbc959bb0bb72b1c35afee31b2cb6ceb716db72ddb46963e45240cdff2dca3b45",
-        "price": "100000",
-        "commitmentA": "0xccb5870e1f47bc4f4c2745156b77cd5cdc1c66fcac89f1829b3580af6ba8b639",
-        "commitmentB": "0xbda620479de97b589ce4f4efea50ddc6bff54ed6eae05c2d7d2a8de6e676e972",
-        "answerHash": "0x7523d89f228feff9238f6a2c187d7ed82a6331c943b579421255bb7673ce9a6f"
-      }
-    },
-    "digest": "0xd94e7207a4563812fa6178e4ced70dae809768bd5a93de357beb5d22a73cf365",
-    "signature": "0xf5025d8ec890e5ac377742d8dc178cb608195f82faa79ee22ab3d4bf1d26ba333e51290533f874fffbba8a91b9b44fd3c9c2efca0e86b314e534575943470b901c"
-  },
-  "expected": {
-    "outcome": "Escalated",
-    "flags": 7,
-    "paidA": 9900,
-    "paidB": 0,
-    "paidTrusted": 99000,
-    "fee": 2200,
-    "callerCharged": 111100
+    }
   }
 }

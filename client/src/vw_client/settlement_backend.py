@@ -13,13 +13,14 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from .canonical import keccak256
 from .model import Address
 from .settlement import (
     AUTHORIZATION_ABI_TYPE,
     MAX_FEE_BPS,
+    MAX_FLAT_FEE,
     MAX_LOCK,
     MAX_PRICE,
     MAX_TRUSTED_WINDOW,
@@ -38,6 +39,7 @@ from .settlement import (
     commitment_of,
     expected_event,
     from_hex,
+    mid_hash,
     reveal_hash,
     to_hex,
     trusted_hash,
@@ -46,7 +48,7 @@ from .settlement import (
 )
 
 RESERVE_ADDRESS = bytes.fromhex("4d50500000000000000000000000000000000000")  # TIP-1034 precompile
-ROLE_A, ROLE_B, ROLE_TRUSTED = 0, 1, 2
+ROLE_A, ROLE_B, ROLE_TRUSTED, ROLE_MID = 0, 1, 2, 3
 DEFAULT_ADDRESS = bytes.fromhex("5e771e000000000000000000000000000000beef")  # in-memory only
 ALLOWED_CHAIN_IDS = (31337, 42431)  # a local node, Tempo testnet. Mainnet (4217) is refused on purpose.
 VOUCHER_TYPEHASH = keccak256(b"Voucher(bytes32 channelId,uint96 cumulativeAmount)")
@@ -95,23 +97,81 @@ class Submission:
     final: bool = True  # False when the batch was only simulated
 
 
+class PostedEvidence(NamedTuple):
+    """`postedEvidence(jobKey)`: what is on record for a job, zero where nothing was posted. The first two
+    are the commitments that posted reveals open; the last two are struct hashes of posted answers."""
+
+    commitment_a: bytes
+    commitment_b: bytes
+    mid_answer: bytes
+    trusted_answer: bytes
+
+
+class PostedAnswer(NamedTuple):
+    """A mid or trusted answer as it was posted on-chain (`MidAnswerPosted`, `TrustedAnswerPosted`):
+    everything a settlement needs to carry it."""
+
+    price: int
+    commitment_a: bytes
+    commitment_b: bytes
+    answer_hash: bytes
+    signature: bytes
+
+
+MID_ANSWER_POSTED_TOPIC = keccak256(b"MidAnswerPosted(bytes32,address,uint256,bytes32,bytes32,bytes32,bytes)")
+TRUSTED_ANSWER_POSTED_TOPIC = keccak256(b"TrustedAnswerPosted(bytes32,address,uint256,bytes32,bytes32,bytes32,bytes)")
+
+
+def encode_answer_posted(role: str, job_key: bytes, provider: Address, answer: PostedAnswer) -> dict[str, Any]:
+    """The log of a posted mid ("mid") or trusted answer, as a node returns it. For stand-in nodes."""
+    topic = MID_ANSWER_POSTED_TOPIC if role == "mid" else TRUSTED_ANSWER_POSTED_TOPIC
+    padded = answer.signature + bytes(-len(answer.signature) % 32)
+    data = (
+        word(answer.price) + answer.commitment_a + answer.commitment_b + answer.answer_hash + word(160)
+        + word(len(answer.signature)) + padded
+    )  # fmt: skip
+    return {"topics": [to_hex(topic), to_hex(job_key), to_hex(word(provider))], "data": to_hex(data)}
+
+
+def decode_answer_posted(log: Any) -> PostedAnswer:
+    data = from_hex(log["data"])
+    if len(data) < 192:
+        raise ValueError("an answer-posted log has at least six words of data")
+    offset = int.from_bytes(data[128:160], "big")
+    length = int.from_bytes(data[offset : offset + 32], "big")
+    signature = data[offset + 32 : offset + 32 + length]
+    if len(signature) != length:
+        raise ValueError("the signature in the log is cut short")
+    return PostedAnswer(int.from_bytes(data[:32], "big"), data[32:64], data[64:96], data[96:128], signature)
+
+
 class SettlementBackend(Protocol):
     chain_id: int
     address: Address
 
     def now(self) -> int: ...
     def fee_bps(self) -> int: ...
+    def flat_fee(self) -> int: ...
+    def max_credit_per_account(self) -> int: ...
+    def max_total_per_token(self) -> int: ...
+    def total_credit(self, token: Address) -> int: ...
     def trusted_window(self) -> int: ...
     def credit_of(self, token: Address, account: Address) -> int: ...
     def locked_until(self, token: Address, account: Address) -> int: ...
     def is_nonce_used(self, caller: Address, nonce: int) -> bool: ...
     def is_trusted_provider(self, provider: Address) -> bool: ...
+    def is_mid_provider(self, provider: Address) -> bool: ...
     def submit(self, jobs: Sequence[Settlement], strict: bool = False) -> Submission: ...
     def settled_event(self, job_key: bytes) -> JobSettled | None: ...
-    def posted_evidence(self, job_key: bytes) -> tuple[bytes, bytes, bytes]: ...
+    def posted_evidence(self, job_key: bytes) -> PostedEvidence: ...
+    def posted_answer(self, job_key: bytes, role: str) -> PostedAnswer | None: ...
     def post_trusted_answer(
         self, auth: JobAuthorization, price: int, commitment_a: bytes, commitment_b: bytes, answer_hash: bytes,
         trusted_sig: bytes,
+    ) -> UnsignedTransaction | None: ...  # fmt: skip
+    def post_mid_answer(
+        self, auth: JobAuthorization, price: int, commitment_a: bytes, commitment_b: bytes, answer_hash: bytes,
+        mid_sig: bytes,
     ) -> UnsignedTransaction | None: ...  # fmt: skip
 
 
@@ -192,6 +252,8 @@ class MemorySettlement:
         self.domain = Domain(chain_id, address)
         self.treasury = treasury
         self._fee_bps = fee_bps
+        self._flat_fee = 0
+        self._caps = (0, 0)  # maxCreditPerAccount, maxTotalPerToken; zero: no cap
         self._trusted_window = trusted_window
         self._clock = clock
         self.paused = False
@@ -199,9 +261,11 @@ class MemorySettlement:
         self._nonces: set[tuple[Address, int]] = set()
         self._tokens: set[Address] = set()
         self._trusted: set[Address] = set()
-        # job key -> role (0 A, 1 B, 2 trusted) -> what was posted in time: the commitment a posted reveal
-        # opens, or the struct hash of a posted trusted answer.
+        self._mid: set[Address] = set()
+        # job key -> role (0 A, 1 B, 2 trusted, 3 mid) -> what was posted in time: the commitment a posted
+        # reveal opens, or the struct hash of a posted trusted or mid answer.
         self._posted: dict[bytes, dict[int, bytes]] = {}
+        self._answers: dict[bytes, dict[int, PostedAnswer]] = {}  # what the answer-posted events carry
         self._channels: dict[bytes, _Channel] = {}
         self.events: list[JobSettled | JobRejected] = []
         self._settled: dict[bytes, JobSettled] = {}
@@ -216,6 +280,9 @@ class MemorySettlement:
     def set_trusted_provider(self, provider: Address, allowed: bool = True) -> None:
         (self._trusted.add if allowed else self._trusted.discard)(provider)
 
+    def set_mid_provider(self, provider: Address, allowed: bool = True) -> None:
+        (self._mid.add if allowed else self._mid.discard)(provider)
+
     def set_fee_bps(self, fee_bps: int) -> None:
         if not 0 <= fee_bps <= MAX_FEE_BPS:
             raise SettlementError("FeeTooHigh")
@@ -228,6 +295,24 @@ class MemorySettlement:
 
     def fee_bps(self) -> int:
         return self._fee_bps
+
+    def set_flat_fee(self, flat_fee: int) -> None:
+        if not 0 <= flat_fee <= MAX_FLAT_FEE:
+            raise SettlementError("FlatFeeTooHigh")
+        self._flat_fee = flat_fee
+
+    def flat_fee(self) -> int:
+        return self._flat_fee
+
+    def set_caps(self, max_credit_per_account: int, max_total_per_token: int) -> None:
+        """`setCaps`: limits on money coming in; zero means no limit."""
+        self._caps = (max_credit_per_account, max_total_per_token)
+
+    def max_credit_per_account(self) -> int:
+        return self._caps[0]
+
+    def max_total_per_token(self) -> int:
+        return self._caps[1]
 
     def trusted_window(self) -> int:
         return self._trusted_window
@@ -244,10 +329,14 @@ class MemorySettlement:
     def is_trusted_provider(self, provider: Address) -> bool:
         return provider in self._trusted
 
+    def is_mid_provider(self, provider: Address) -> bool:
+        return provider in self._mid
+
     def settled_event(self, job_key: bytes) -> JobSettled | None:
         return self._settled.get(job_key)
 
     def total_credit(self, token: Address) -> int:
+        """`totalCredit(token)`: the sum of all credits of the token."""
         return sum(account.balance for (tok, _), account in self._accounts.items() if tok == token)
 
     def _account(self, token: Address, account: Address) -> _Account:
@@ -263,6 +352,14 @@ class MemorySettlement:
         self._credit(token, account, amount)
 
     def _credit(self, token: Address, account: Address, amount: int) -> None:
+        """`_creditInflow`: the only place where credit is created, and where the caps are checked."""
+        if amount == 0:
+            return
+        per_account, per_token = self._caps
+        if per_account and self._account(token, account).balance + amount > per_account:
+            raise SettlementError("AccountCapExceeded")
+        if per_token and self.total_credit(token) + amount > per_token:
+            raise SettlementError("TotalCapExceeded")
         self._account(token, account).balance += amount
         self.received[token] = self.received.get(token, 0) + amount
 
@@ -309,8 +406,8 @@ class MemorySettlement:
         if not valid_signature(descriptor.signer, voucher_digest(channel_id, cumulative_amount, self.chain_id), signature):
             raise SettlementError("bad voucher signature")
         received = max(0, cumulative_amount - channel.settled)
+        self._credit(descriptor.token, descriptor.payer, received)  # a cap refuses here: the channel is untouched
         channel.settled = max(channel.settled, cumulative_amount)
-        self._credit(descriptor.token, descriptor.payer, received)
         return received
 
     # -- settlement --
@@ -350,26 +447,57 @@ class MemorySettlement:
         self, auth: JobAuthorization, price: int, commitment_a: bytes, commitment_b: bytes, answer_hash: bytes,
         trusted_sig: bytes,
     ) -> None:  # fmt: skip
-        """`postTrustedAnswer`: anyone holding the signed answer records it before the trusted window ends."""
+        """`postTrustedAnswer`: anyone holding the signed answer records it before the window ends."""
+        if auth.trusted_provider not in self._trusted:
+            raise SettlementError("InvalidEvidence")
+        struct = trusted_hash(auth.job_key(), price, commitment_a, commitment_b, answer_hash)
+        self._record_answer(
+            auth, ROLE_TRUSTED, auth.trusted_provider, auth.max_price_trusted, price, commitment_a, commitment_b,
+            answer_hash, struct, trusted_sig,
+        )  # fmt: skip
+
+    def post_mid_answer(
+        self, auth: JobAuthorization, price: int, commitment_a: bytes, commitment_b: bytes, answer_hash: bytes,
+        mid_sig: bytes,
+    ) -> None:  # fmt: skip
+        """`postMidAnswer`: the same for the job's mid provider."""
+        if auth.mid_provider == ZERO_ADDRESS or auth.mid_provider not in self._mid:
+            raise SettlementError("InvalidEvidence")
+        struct = mid_hash(auth.job_key(), price, commitment_a, commitment_b, answer_hash)
+        self._record_answer(
+            auth, ROLE_MID, auth.mid_provider, auth.max_price_mid, price, commitment_a, commitment_b, answer_hash,
+            struct, mid_sig,
+        )  # fmt: skip
+
+    def _record_answer(
+        self, auth: JobAuthorization, role: int, provider: Address, max_price: int, price: int, commitment_a: bytes,
+        commitment_b: bytes, answer_hash: bytes, struct: bytes, signature: bytes,
+    ) -> None:  # fmt: skip
+        """`_recordAnswer` and the checks its two callers make before it, in the contract's order."""
+        if answer_hash == ZERO32 or commitment_a == ZERO32 or commitment_b == ZERO32:
+            raise SettlementError("InvalidEvidence")
         if self.now() >= auth.expiry or self._window_over(auth):
             raise SettlementError("TrustedWindowPassed")
-        if (
-            answer_hash == ZERO32 or commitment_a == ZERO32 or commitment_b == ZERO32
-            or price > auth.max_price_trusted or price > MAX_PRICE
-            or auth.trusted_provider not in self._trusted
-        ):  # fmt: skip
+        if price > max_price or price > MAX_PRICE:
+            raise SettlementError("InvalidEvidence")
+        if not valid_signature(provider, self.domain.digest(struct), signature):
             raise SettlementError("InvalidEvidence")
         job_key = auth.job_key()
-        struct = trusted_hash(job_key, price, commitment_a, commitment_b, answer_hash)
-        if not valid_signature(auth.trusted_provider, self.domain.digest(struct), trusted_sig):
-            raise SettlementError("InvalidEvidence")
         if self.is_nonce_used(auth.caller, auth.nonce):
             raise SettlementRejected(job_key, Reason.NONCE_USED)
-        self._posted.setdefault(job_key, {})[ROLE_TRUSTED] = struct
+        self._posted.setdefault(job_key, {})[role] = struct
+        self._answers.setdefault(job_key, {})[role] = PostedAnswer(price, commitment_a, commitment_b, answer_hash, signature)
 
-    def posted_evidence(self, job_key: bytes) -> tuple[bytes, bytes, bytes]:
+    def posted_answer(self, job_key: bytes, role: str) -> PostedAnswer | None:
+        """The posted mid ("mid") or trusted ("trusted") answer of a job, as its event carries it."""
+        return self._answers.get(job_key, {}).get(ROLE_MID if role == "mid" else ROLE_TRUSTED)
+
+    def posted_evidence(self, job_key: bytes) -> PostedEvidence:
         posted = self._posted.get(job_key, {})
-        return posted.get(ROLE_A, ZERO32), posted.get(ROLE_B, ZERO32), posted.get(ROLE_TRUSTED, ZERO32)
+        return PostedEvidence(
+            posted.get(ROLE_A, ZERO32), posted.get(ROLE_B, ZERO32), posted.get(ROLE_MID, ZERO32),
+            posted.get(ROLE_TRUSTED, ZERO32),
+        )  # fmt: skip
 
     def clear_evidence(self, auth: JobAuthorization) -> None:
         if not self.is_nonce_used(auth.caller, auth.nonce):
@@ -377,7 +505,7 @@ class MemorySettlement:
         self._posted.pop(auth.job_key(), None)
 
     def _window_over(self, auth: JobAuthorization) -> bool:
-        """`_trustedWindowOver`: true from revealDeadline + trustedWindow on."""
+        """`_windowOver`: true from T = revealDeadline + trustedWindow on."""
         now = self.now()
         return now >= auth.reveal_deadline and now - auth.reveal_deadline >= self._trusted_window
 
@@ -411,10 +539,11 @@ class MemorySettlement:
 
     def _snapshot(self) -> tuple[Any, ...]:
         accounts = {key: _Account(a.balance, a.locked_until) for key, a in self._accounts.items()}
-        return accounts, set(self._nonces), list(self.events), dict(self._settled), {k: dict(v) for k, v in self._posted.items()}
+        posted = {k: dict(v) for k, v in self._posted.items()}
+        return accounts, set(self._nonces), list(self.events), dict(self._settled), posted, set(self._mid), set(self._trusted)
 
     def _restore(self, snapshot: tuple[Any, ...]) -> None:
-        self._accounts, self._nonces, self.events, self._settled, self._posted = snapshot
+        self._accounts, self._nonces, self.events, self._settled, self._posted, self._mid, self._trusted = snapshot
 
     def _settle_one(self, s: Settlement) -> JobSettled | JobRejected:
         """`_settleOne`: every check in the contract's order, then the writes."""
@@ -426,26 +555,37 @@ class MemorySettlement:
         def no(reason: Reason) -> JobRejected:
             return JobRejected(job_key, reason)
 
-        # 1. Checks that need no signature and no storage.
+        # 1. Checks that need no signature and no storage, and the outcome.
         if now >= a.expiry:
             return no(Reason.EXPIRED)
-        if len({a.caller, a.provider_a, a.provider_b, a.trusted_provider}) != 4:
+        parties = [a.caller, a.provider_a, a.provider_b, a.trusted_provider] + ([a.mid_provider] if a.has_mid else [])
+        if len(set(parties)) != len(parties):
             return no(Reason.PARTIES_NOT_DISTINCT)
         if fee_bps > a.max_fee_bps:
             return no(Reason.FEE_ABOVE_MAX)
+        if self._flat_fee > a.max_flat_fee:
+            return no(Reason.FLAT_FEE_ABOVE_MAX)
         revealed_a, revealed_b = s.answer_hash_a != ZERO32, s.answer_hash_b != ZERO32
-        answered = s.trusted_hash != ZERO32
+        mid_answered, answered = s.mid_hash != ZERO32, s.trusted_hash != ZERO32
+        window_over = False
         if revealed_a and revealed_b and s.answer_hash_a == s.answer_hash_b:
+            if mid_answered:
+                return no(Reason.UNNEEDED_MID_ANSWER)
             if answered:
                 return no(Reason.UNNEEDED_TRUSTED_ANSWER)
         else:
             if not (revealed_a and revealed_b) and now < a.reveal_deadline:
                 return no(Reason.REVEAL_DEADLINE_NOT_REACHED)
-            if not answered and not self._window_over(a):
+            if mid_answered and not a.has_mid:
+                return no(Reason.NO_MID_PROVIDER)
+            window_over = self._window_over(a)
+            decided = answered or (mid_answered and s.mid_hash in (s.answer_hash_a, s.answer_hash_b))
+            if not decided and not window_over:
                 return no(Reason.TRUSTED_WINDOW_NOT_OVER)
         if (
             (revealed_a and (s.price_a > a.max_price_a or s.price_a > MAX_PRICE))
             or (revealed_b and (s.price_b > a.max_price_b or s.price_b > MAX_PRICE))
+            or (mid_answered and (s.price_mid > a.max_price_mid or s.price_mid > MAX_PRICE))
             or (answered and (s.price_trusted > a.max_price_trusted or s.price_trusted > MAX_PRICE))
         ):
             return no(Reason.PRICE_ABOVE_MAX)
@@ -454,8 +594,7 @@ class MemorySettlement:
         digest = self.domain.digest
         if not valid_signature(a.caller, digest(job_key), s.caller_sig):
             return no(Reason.BAD_CALLER_SIGNATURE)
-        commitment_a = commitment_of(job_key, a.provider_a, s.answer_hash_a, s.salt_a) if revealed_a else s.commitment_a
-        commitment_b = commitment_of(job_key, a.provider_b, s.answer_hash_b, s.salt_b) if revealed_b else s.commitment_b
+        commitment_a, commitment_b = s.commitments()
         if commitment_a == ZERO32 or commitment_b == ZERO32:
             return no(Reason.ZERO_COMMITMENT)
         hash_a = (
@@ -472,18 +611,22 @@ class MemorySettlement:
         )
         if not valid_signature(a.provider_b, digest(hash_b), s.sig_b):
             return no(Reason.BAD_SIGNATURE_B)
+        mid_answer = trusted_answer = ZERO32
+        if mid_answered:
+            if a.mid_provider not in self._mid:
+                return no(Reason.MID_PROVIDER_NOT_ALLOWED)
+            mid_answer = mid_hash(job_key, s.price_mid, commitment_a, commitment_b, s.mid_hash)
+            if not valid_signature(a.mid_provider, digest(mid_answer), s.mid_sig):
+                return no(Reason.BAD_MID_SIGNATURE)
         if answered:
             if a.trusted_provider not in self._trusted:
                 return no(Reason.TRUSTED_PROVIDER_NOT_ALLOWED)
-            struct = trusted_hash(job_key, s.price_trusted, commitment_a, commitment_b, s.trusted_hash)
-            if not valid_signature(a.trusted_provider, digest(struct), s.trusted_sig):
+            trusted_answer = trusted_hash(job_key, s.price_trusted, commitment_a, commitment_b, s.trusted_hash)
+            if not valid_signature(a.trusted_provider, digest(trusted_answer), s.trusted_sig):
                 return no(Reason.BAD_TRUSTED_SIGNATURE)
-            # After its window a trusted answer counts only if it was put on record in time.
-            if self._window_over(a) and self._posted.get(job_key, {}).get(ROLE_TRUSTED) != struct:
-                return no(Reason.TRUSTED_ANSWER_LATE)
 
         # 3. Who is paid what.
-        event = expected_event(s, fee_bps)
+        event = expected_event(s, fee_bps, self._flat_fee)
         charge = event.charged
         if charge > a.budget:
             return no(Reason.OVER_BUDGET)
@@ -491,12 +634,26 @@ class MemorySettlement:
         # 4. Storage checks, then writes.
         if (a.caller, a.nonce) in self._nonces:
             return no(Reason.NONCE_USED)
-        posted = self._posted.get(job_key, {})
-        if (not revealed_a and posted.get(ROLE_A) == commitment_a) or (not revealed_b and posted.get(ROLE_B) == commitment_b):
-            # A reveal is claimed missing although that provider posted the reveal of this very commitment.
-            return no(Reason.EVIDENCE_CONTRADICTS)
-        if event.outcome is Outcome.UNRESOLVED and posted.get(ROLE_TRUSTED, ZERO32) != ZERO32:
-            return no(Reason.TRUSTED_ANSWER_POSTED)
+        if event.outcome is not Outcome.AGREED:
+            # `_checkEvidence`. A reveal is claimed missing although that provider posted the reveal of
+            # this very commitment; then, for the mid and the trusted answer alike: the answer carried
+            # must be the one on record, except that before T one may be carried while none is on record.
+            posted = self._posted.get(job_key, {})
+            if (not revealed_a and posted.get(ROLE_A) == commitment_a) or (not revealed_b and posted.get(ROLE_B) == commitment_b):
+                return no(Reason.EVIDENCE_CONTRADICTS)
+            if a.has_mid:
+                on_record = posted.get(ROLE_MID, ZERO32)
+                if on_record != mid_answer:
+                    if on_record != ZERO32:
+                        return no(Reason.MID_ANSWER_POSTED)
+                    if window_over:
+                        return no(Reason.MID_ANSWER_LATE)
+            on_record = posted.get(ROLE_TRUSTED, ZERO32)
+            if on_record != trusted_answer:
+                if on_record != ZERO32:
+                    return no(Reason.TRUSTED_ANSWER_POSTED)
+                if window_over:
+                    return no(Reason.TRUSTED_ANSWER_LATE)
         if charge:
             payer = self._account(a.token, a.caller)
             if payer.balance < charge:
@@ -504,6 +661,8 @@ class MemorySettlement:
             payer.balance -= charge
             self._account(a.token, a.provider_a).balance += event.paid_a
             self._account(a.token, a.provider_b).balance += event.paid_b
+            if event.paid_mid:
+                self._account(a.token, a.mid_provider).balance += event.paid_mid
             self._account(a.token, a.trusted_provider).balance += event.paid_trusted
             self._account(a.token, self.treasury).balance += event.fee
         self._nonces.add((a.caller, a.nonce))
@@ -556,6 +715,7 @@ POST_REVEAL_TYPES = [AUTHORIZATION_ABI_TYPE, "uint256", "bytes32", "bytes32", "u
 POST_REVEAL = selector(f"postReveal({','.join(POST_REVEAL_TYPES)})")
 POST_TRUSTED_TYPES = [AUTHORIZATION_ABI_TYPE, "uint256", "bytes32", "bytes32", "bytes32", "bytes"]
 POST_TRUSTED_ANSWER = selector(f"postTrustedAnswer({','.join(POST_TRUSTED_TYPES)})")
+POST_MID_ANSWER = selector(f"postMidAnswer({','.join(POST_TRUSTED_TYPES)})")
 POSTED_EVIDENCE = selector("postedEvidence(bytes32)")
 Voucher = tuple[ChannelDescriptor, int, bytes]  # descriptor, cumulative amount, the payer's signature
 
@@ -587,6 +747,17 @@ def post_trusted_answer_calldata(
     )
 
 
+def post_mid_answer_calldata(
+    auth: JobAuthorization, price: int, commitment_a: bytes, commitment_b: bytes, answer_hash: bytes, mid_sig: bytes
+) -> bytes:
+    """Calldata of `postMidAnswer` (same arguments as `postTrustedAnswer`), which anyone may send before T."""
+    from eth_abi.abi import encode
+
+    return POST_MID_ANSWER + encode(
+        POST_TRUSTED_TYPES, [_auth_tuple(auth), price, commitment_a, commitment_b, answer_hash, mid_sig]
+    )
+
+
 def _descriptor_tuple(descriptor: ChannelDescriptor) -> tuple[Any, ...]:
     return (
         to_hex(descriptor.payer), to_hex(descriptor.payee), to_hex(descriptor.operator), to_hex(descriptor.token),
@@ -608,6 +779,7 @@ class ChainSettlement:
         self._rpc = rpc
         self.chain_id = chain_id
         self.address = address
+        self.log_lookback_blocks = 200_000  # how far back `posted_answer` looks for an event
         self.sender = sender  # the `from` used in simulations; any address, it signs nothing
         self.domain = Domain(chain_id, address)
         self._simulated: dict[bytes, JobSettled] = {}
@@ -646,6 +818,18 @@ class ChainSettlement:
     def fee_bps(self) -> int:
         return self._view("feeBps()")
 
+    def flat_fee(self) -> int:
+        return self._view("flatFee()")
+
+    def max_credit_per_account(self) -> int:
+        return self._view("maxCreditPerAccount()")
+
+    def max_total_per_token(self) -> int:
+        return self._view("maxTotalPerToken()")
+
+    def total_credit(self, token: Address) -> int:
+        return self._view("totalCredit(address)", token)
+
     def trusted_window(self) -> int:
         return self._view("trustedWindow()")
 
@@ -661,14 +845,45 @@ class ChainSettlement:
     def is_trusted_provider(self, provider: Address) -> bool:
         return bool(self._view("isTrustedProvider(address)", provider))
 
+    def is_mid_provider(self, provider: Address) -> bool:
+        return bool(self._view("isMidProvider(address)", provider))
+
     def settled_event(self, job_key: bytes) -> JobSettled | None:
         """Only what this object simulated. Reading real `JobSettled` logs is the caller SDK's job."""
         return self._simulated.get(job_key)
 
-    def posted_evidence(self, job_key: bytes) -> tuple[bytes, bytes, bytes]:
-        """`postedEvidence`: the commitments opened by posted reveals of A and B, and the posted trusted answer."""
+    def posted_evidence(self, job_key: bytes) -> PostedEvidence:
+        """`postedEvidence`: the commitments opened by posted reveals of A and B, then the struct hashes of
+        the posted mid answer and the posted trusted answer."""
         raw = self._call(POSTED_EVIDENCE + word(job_key))
-        return raw[:32], raw[32:64], raw[64:96]
+        if len(raw) < 128:
+            raise SettlementError("postedEvidence returned fewer than four words: is the contract the ladder version?")
+        return PostedEvidence(raw[:32], raw[32:64], raw[64:96], raw[96:128])
+
+    def posted_answer(self, job_key: bytes, role: str) -> PostedAnswer | None:
+        """Reads the job's `MidAnswerPosted` ("mid") or `TrustedAnswerPosted` ("trusted") event with one
+        `eth_getLogs` over the last `log_lookback_blocks` blocks: the answer a provider put on record,
+        with its signature, for a relayer that was never given it. The caller must still check it against
+        `postedEvidence`, which is the contract's own record; a log is only where the fields are found."""
+        topic = MID_ANSWER_POSTED_TOPIC if role == "mid" else TRUSTED_ANSWER_POSTED_TOPIC
+        try:
+            latest = int(self._rpc("eth_blockNumber", []), 16)
+            query = {
+                "address": to_hex(self.address), "topics": [to_hex(topic), to_hex(job_key)],
+                "fromBlock": hex(max(0, latest - self.log_lookback_blocks)), "toBlock": hex(latest),
+            }  # fmt: skip
+            logs = self._rpc("eth_getLogs", [query])
+        except SettlementError:
+            raise
+        except Exception as error:
+            raise SettlementError(f"could not read the answer-posted event: {error}") from error
+        for log in reversed(logs or []):
+            try:
+                if from_hex(log["address"], 20) == self.address:
+                    return decode_answer_posted(log)
+            except (KeyError, TypeError, ValueError):
+                continue
+        return None
 
     def unsent(self, data: bytes, sender: Address | None = None) -> UnsignedTransaction:
         """Simulates a call to the contract from `sender` and returns it unsigned, with a gas estimate.
@@ -687,6 +902,13 @@ class ChainSettlement:
     ) -> UnsignedTransaction:  # fmt: skip
         """Simulates `postTrustedAnswer` and returns it unsigned. Nothing is sent."""
         return self.unsent(post_trusted_answer_calldata(auth, price, commitment_a, commitment_b, answer_hash, trusted_sig))
+
+    def post_mid_answer(
+        self, auth: JobAuthorization, price: int, commitment_a: bytes, commitment_b: bytes, answer_hash: bytes,
+        mid_sig: bytes,
+    ) -> UnsignedTransaction:  # fmt: skip
+        """Simulates `postMidAnswer` and returns it unsigned. Nothing is sent."""
+        return self.unsent(post_mid_answer_calldata(auth, price, commitment_a, commitment_b, answer_hash, mid_sig))
 
     def _simulate(self, data: bytes) -> Reason | None:
         """None when the call would succeed, the reason when the contract rejects the job; other
@@ -733,7 +955,7 @@ class ChainSettlement:
                 continue
             usable.append(request)
 
-        fee_bps = self.fee_bps()
+        fee_bps, flat_fee = self.fee_bps(), self.flat_fee()
         passing: list[Settlement] = []
         rejected: list[JobRejected] = []
         for job in jobs:
@@ -756,7 +978,7 @@ class ChainSettlement:
             raise SettlementError(f"the batch fails together although each job passes alone: {together.name}")
         call = {"from": to_hex(self.sender), "to": to_hex(self.address), "data": to_hex(data)}
         gas = int(self._rpc("eth_estimateGas", [call]), 16)
-        events = tuple(expected_event(job, fee_bps) for job in passing)
+        events = tuple(expected_event(job, fee_bps, flat_fee) for job in passing)
         for event in events:
             self._simulated[event.job_key] = event
         transaction = UnsignedTransaction(self.chain_id, to_hex(self.address), to_hex(data), gas)
@@ -782,6 +1004,7 @@ __all__ = [
     "ChannelDescriptor",
     "MemorySettlement",
     "Outcome",
+    "PostedEvidence",
     "RpcError",
     "SettlementBackend",
     "SettlementError",
@@ -789,6 +1012,7 @@ __all__ = [
     "Submission",
     "UnsignedTransaction",
     "http_rpc",
+    "post_mid_answer_calldata",
     "post_reveal_calldata",
     "post_trusted_answer_calldata",
     "voucher_digest",

@@ -404,7 +404,7 @@ Nothing in this package can send a transaction or make a payment for settlement;
 it builds and simulates transactions and hands them, unsigned, to an operator.
 
 ```
-caller ── POST /v1/answers ──> relayer ── signed quotes, commit, reveal ──> providers (HTTP, vw-provider/1)
+caller ── POST /v1/answers ──> relayer ── signed quotes, commit, reveal ──> providers (HTTP, vw-provider/2)
                                   │                                           │ wrapped providers buy each
                                   │ pullAndSettleBatch (unsigned, simulated)  │ answer upstream over MPP
                                   ▼                                           ▼
@@ -414,13 +414,13 @@ caller ── POST /v1/answers ──> relayer ── signed quotes, commit, rev
 ### Two ways to pay
 
 1. **API key (custodial convenience).** `POST /v1/answers` with `Authorization: Bearer <key>`. The service
-   signs the job authorizations from a caller account whose key the service holds
+   signs the job authorization from a caller account whose key the service holds
    (`VW_MARKET_CUSTODIAL_KEY`), and debits the key's credit for what the contract charges. **This path is
    custodial**: the credit behind an API key is a number in this service's database, the on-chain credit
    belongs to the service's own account, and you are trusting the operator for both. It exists so that a
    caller without a wallet can try the service.
 2. **Caller-signed (non-custodial).** The caller opens a Tempo channel whose payee is the contract, locks its
-   credit, asks `POST /v1/jobs` for the job authorizations, checks and signs them, and sends them to
+   credit, asks `POST /v1/jobs` for the job authorization, checks and signs it, and sends it to
    `POST /v1/answers` (optionally with a channel voucher, or to `POST /v1/vouchers`). The contract charges the
    caller's own credit; the service never holds a key that can spend it. `vw_client.caller` builds the typed
    data, checks what the relayer proposed (`CallerAccount.check`), and verifies the `JobSettled` event
@@ -433,40 +433,78 @@ credential (see `directory-listing/PR.md`).
 
 ### What the caller is charged
 
-- **No answer: nothing.** When the pair disagrees and no trusted answer decides the job, the contract
+- **No answer: nothing.** When the pair disagrees and neither a mid nor a trusted answer decides the job, the contract
   settles it as unresolved with a charge of zero. The custodial path holds `max_price` on the key while the
   job runs and releases all of it.
-- **Agreement:** the two low-cost prices plus the fee. **Resolved:** the deciding provider's price, plus each
-  low-cost provider whose answer equals the final answer, plus the fee. A provider whose answer does not
+- **Agreement:** the two low-cost prices plus the fee. **Resolved:** the deciding provider's price (the mid
+  provider's or the trusted provider's), plus every other provider of the job whose answer equals the final
+  answer, plus the fee. The answer body and the receipt say which rung decided (`decided_by`: `low_cost`,
+  `mid`, `trusted` or `nobody`). A provider whose answer does not
   match is not paid, whatever it spent upstream.
 - **Never more than the budget** in the signed authorization (`max_price` on the custodial path).
 - **Refunds and partial captures.** There are none after settlement: a settled job is final. Before
   settlement nothing has been captured, so there is nothing to refund on-chain. On the custodial path the
   key is debited when the answer is returned; if the settlement is later rejected by the contract or
-  expires unsent, the key is credited back in full (`refund:<receipt>` in the ledger). Upstream, a wrapped
+  expires unsent, the key is credited back in full (`refund:<receipt>` in the ledger). Marking the job
+  rejected and writing that credit are one database transaction (`MarketStore.reject`), so a job is never
+  rejected without its refund nor refunded twice. Upstream, a wrapped
   provider that pays for a model call and gets no usable answer bears that cost itself; it is priced into
   its bid through the pass rate.
 
-### The three-rung ladder on a two-plus-one contract
+### The three-rung ladder: one job per request
 
-The contract knows two low-cost providers and one trusted provider per job. The ladder (two low-cost, then
-a mid-priced model, then the top model) is run as up to two ordinary jobs over the same pair:
+The ladder is in the contract (domain version 3). One request is one `JobAuthorization`, one job and one
+settlement. The authorization names the low-cost pair, a **mid provider** (`midProvider`, `maxPriceMid`; both
+zero for a job without a middle rung) and the trusted provider, and its budget covers all four with the
+percentage fee, plus the contract's flat per-job fee once.
 
-1. Authorization 1 names the **middle** provider as `trustedProvider`. If the pair agrees it settles as
-   Agreed. If not, the middle provider answers; if its answer equals one of the two revealed answers, job 1
-   settles as Escalated and the middle provider and the matching low-cost provider are paid.
-2. If the middle answer matches neither, job 1 is **not settled** (its nonce stays unused and it lapses at
-   expiry; nobody is paid for it), and authorization 2, same pair, names the **top** provider. The low-cost
-   providers sign fresh commits and reveals for the new job key and reuse the answer they already bought.
+**Flat fee.** The contract's owner can set a flat fee per job (`flatFee()`, at most 10,000 units), charged to
+the caller once and credited to the treasury on every outcome that pays somebody, never on a job without an
+answer. The relayer reads it, writes `maxFlatFee` into the authorization (exactly the contract's fee, or
+`MarketSettings.max_flat_fee` if the operator allows for a rise), counts it in the budget and in the price
+`worst_case` quotes, refuses a signed authorization whose `maxFlatFee` is below the contract's fee
+(`flat_fee_above_max`), and reports it as `flat_fee` in the answer, the receipt, `/v1/jobs` and `/v1/info`.
+`fee` is everything the treasury got, the flat fee included.
 
-Both the middle and the top provider must be on the contract's trusted allowlist. No contract change is
-needed for this. Two weaknesses follow from doing it off-chain: "the middle answer counts only if it matches
-a low-cost answer" is enforced by the relayer, not the contract; and authorization 1 stays valid until it
-expires, so whoever holds the signatures (a low-cost provider together with the middle provider) could
-settle job 1 as well. The caller's exposure is bounded by the two budgets it signed. The smallest contract
-change that closes both: add `midProvider` and `maxPriceMid` to `JobAuthorization` and `priceMid, midHash,
-midSig` to `Settlement`, with the rule "the mid answer decides only if its hash equals a revealed low-cost
-hash; otherwise a trusted answer is required".
+**Deposit caps.** The owner can cap the credit of one account and the total of a token (`setCaps`). A voucher
+that would exceed a cap is refused whole by the contract. `/v1/info` and the 402 publish the caps
+(`deposit_caps`), `/v1/jobs` returns the caller's `credit` with the `room` left for it, and a voucher that
+does not fit gets `409 deposit_cap_exceeded` with that room, so the caller signs a smaller one.
+
+**A provider without an answer is replaced before anybody signs.** Before the authorization is written the
+relayer asks the chosen pair whether it has an answer (`POST /v1/prepare`): each provider runs its model on
+the prompt and says yes or no, nothing else; the answer stays private until commit and reveal. A provider
+that says no is replaced (one that said yes is kept), and only when no other pair exists is it named all the
+same and asked for a commitment it will never open (`blank_ok`), so that the job still reaches the mid and
+trusted rungs. On the custodial path this is invisible. On the caller-signed path it means one signature in
+the common case; it is done only for a caller whose credit at the contract is locked and covers a job, and
+for at most `prepare_unsigned_per_hour` (30) proposals per caller per hour that stay unsigned. Otherwise the
+proposal is written without asking, a provider with no answer declines at commit, and `/v1/answers` returns
+`409 provider_declined`: nothing is charged, the nonce is unused, and the next `/v1/jobs` passes that
+provider over. What this costs: prepare is work without a signed, funded job behind it. The address in a
+proposal request is not authenticated, so anybody can make providers answer a prompt in a funded caller's
+name; the bounds are the relayer's limit above and each provider's own (`Limits.prepares_per_caller_per_hour`,
+`prepares_per_hour`; zero: prepare is not offered and the relayer falls back to signing again).
+
+1. The relayer asks A and B. If their answers agree, it settles the job as Agreed.
+2. Otherwise it asks the mid provider (`POST /v1/mid`), giving it both signed commitments, which the mid
+   provider signs together with its answer (`MidAnswer`). If that answer equals a revealed low-cost answer,
+   the job settles as MidDecided: the mid provider and the matching low-cost provider are paid, and the
+   trusted provider is never asked.
+3. Otherwise it asks the trusted provider and settles with both the mid answer and the trusted answer
+   carried. The trusted answer decides; the mid provider is paid only if its answer equals it.
+
+Who decided and who is paid is the contract's rule, not the relayer's: the settlement only carries the
+signatures. The mid provider must hold the `mid` role and be on the contract's **mid allowlist**
+(`setMidProvider`), the trusted provider the `trusted` role and the trusted allowlist; the two lists are
+separate, and the relayer picks a mid provider only if it asks less than the trusted one. With
+`VW_MARKET_LADDER=0`, or when no mid provider is available, jobs name none.
+
+**Nonces are consecutive per caller.** The contract keeps used nonces in a bitmap, one storage word per 256
+nonces, and a new storage word costs about 250,000 gas on Tempo. The relayer therefore counts nonces per
+caller in its database (`market_nonces`), starting for a caller it has not served at `time << 16`, so that
+256 consecutive jobs share one word and a new database never walks over nonces an older one used.
+`POST /v1/jobs` takes an optional `nonce`; leave it out and the relayer hands out the caller's next one.
 
 The vendor-family rule (`VW_MARKET_CROSS_FAMILY`, default on) never pairs two low-cost providers of the same
 declared family. The family is the provider's own signed claim in its registration; the operator checks it
@@ -474,7 +512,7 @@ when approving.
 
 ### Providers
 
-A provider is an HTTP server speaking `vw-provider/1` (specified in `vw_client/provider_protocol.py`; the
+A provider is an HTTP server speaking `vw-provider/2` (specified in `vw_client/provider_protocol.py`; the
 reference server is `vw_client/provider_server.py`, run with `python -m vw_client.provider_cli`):
 
 | Call | Purpose |
@@ -488,7 +526,10 @@ reference server is `vw_client/provider_server.py`, run with `python -m vw_clien
 
 Registration is `POST /v1/providers` with address, endpoint, task classes, roles and family, signed by the
 provider's key (EIP-712, domain `VerifiedWorkMarket`). It is kept in this service's database; there is no
-on-chain registry. A new provider waits for `python -m vw_service.admin set-provider --status approved`. So does an approved
+on-chain registry. A new provider waits for
+`python -m vw_service.admin set-provider --address 0x.. --status approved --issued-at N`, where N is the
+`issued_at` that `admin list-providers` showed for the registration the operator looked at: if the provider
+registered again in between, the approval is refused and nothing changes. So does an approved
 provider that registers again with another endpoint, task classes, roles or family: it returns to pending and
 is offered no job until approved again (only the access token rotates without that; a suspended provider
 stays suspended). A registration must be issued within ten minutes of the service's clock and later than the
@@ -650,18 +691,31 @@ recorded and its `JobSettled` event was read back from the chain. With the in-me
 
 Operator loop with the chain backend: `admin list-batches` shows unsigned transactions (a
 `pullAndSettleBatch` per settlement batch, a `pull` per voucher); `admin show-batch --id N` prints one; the
-operator signs and sends it with their own tooling; `admin confirm-batch --id N --tx 0x..` reads the events
-back and marks the jobs settled.
+operator signs and sends it with their own tooling; `admin confirm-batch --id N --tx 0x..` reads the chain
+back and records the batch as sent only if the chain shows what it was for: the jobs' `JobSettled` events
+(each job found is marked settled), the `Pulled` event of a voucher in that transaction's receipt, or the
+posted mid or trusted answer. A batch the chain does not show stays among the unsent ones, and a voucher keeps
+riding in the next settlement batch.
 
-**Trusted answers have a deadline.** From `revealDeadline + trustedWindow` on, the contract accepts a trusted
-answer only if it was put on record with `postTrustedAnswer` before then, and rejects it otherwise
-(`TrustedAnswerLate`). The relayer therefore submits jobs that carry a trusted answer first, the one whose
-window ends soonest at the head of the batch, and five minutes before a window ends it builds
-`postTrustedAnswer` for every such job that is still not settled: with the memory backend it is recorded, with
-the chain backend the unsigned transaction is stored as a batch (`"purpose": "post_trusted_answer"`) and
-logged at level CRITICAL, because the operator must send it before the window ends. Once posted, the answer
-settles until the job expires and the job can no longer be settled as unresolved. A job whose window passed
-with neither is rejected by the contract; a custodial key gets that job's charge back.
+**Mid and trusted answers have a deadline.** From `revealDeadline + trustedWindow` on, the contract accepts
+a mid or a trusted answer only if it was put on record (`postMidAnswer`, `postTrustedAnswer`) before then,
+and rejects it otherwise (`MidAnswerLate`, `TrustedAnswerLate`). The relayer therefore submits jobs that carry
+such an answer first, the one whose window ends soonest at the head of the batch, and five minutes before a
+window ends it builds the post for every answer of every such job that is still not settled: with the memory
+backend it is recorded, with the chain backend the unsigned transaction is stored as a batch (`"purpose":
+"post_mid_answer"` or `"post_trusted_answer"`) and logged at level CRITICAL, because the operator must send
+it before the window ends; until the contract shows the answers on record the log line is repeated on every
+pass (`STILL NOT ON RECORD`). Once posted, an answer settles until the job expires and the job can no longer
+be settled without it. A job whose window passed with neither is rejected by the contract; a custodial key
+gets that job's charge back. A job in which the mid answer matched neither and the trusted provider gave no
+answer is unresolved: the contract takes that only after the window, and then only with the mid answer on
+record, so for that (rare) job the post is always needed.
+
+**Settle before the watchers act.** A provider that revealed asks for `postReveal` halfway between its reveal
+and the reveal deadline (or five minutes before the deadline, if that is later), and a post costs it about
+305,000 gas. With the memory backend the relayer settles right after each request. With the chain backend
+the operator must send each batch within that time, which the reveal window sets; the testnet runner sends
+a batch when it is full or its oldest job has waited a quarter of the reveal window.
 
 **Provider access tokens are encrypted at rest.** A provider's bearer token must be sent back to it on every
 request, so a hash is not enough. It is stored under AES-256-GCM with the key from configuration and the
@@ -674,7 +728,7 @@ encrypted at the next start. The key is not rotated by this code: to rotate, hav
 
 One command runs the whole market against the deployed contract (`../settlement/deployments/42431.json`): a
 relayer and five reference providers on localhost answering from the recorded model calls, the on-chain
-preparation, N recorded tasks through the signed protocol with the three-rung ladder, settlement batches,
+preparation, N recorded tasks through the signed protocol, one job per task with the contract's ladder, settlement batches,
 withdrawals, the channel close, and a report.
 
 ```bash
@@ -693,10 +747,10 @@ uv run python -m vw_service.testnet_run --ephemeral-keys --tasks 20
 
 The names are Foundry keystore account names (`cast wallet list`, files in `~/.foundry/keystores`); all seven
 share the password in the file. Keys are decrypted in memory with eth-account and never printed, logged or
-written. `OWNER` must be the contract owner if the middle or the trusted provider is not allowlisted yet, and
+written. `OWNER` must be the contract owner if the middle provider is not on the mid allowlist or the trusted provider not on the trusted one yet, and
 it is also the account that submits the relayer's transactions. What the accounts need for `--send`: the
-caller the deposit in OUSD (printed at the start; 0.75 OUSD for 20 tasks at the recorded bids: a budget of
-0.017 per job, two jobs per task for the ladder; 0.05 comes back at the close and the rest, less what the jobs
+caller the deposit in OUSD (printed at the start: the budget of one job per task plus one to spare, plus
+0.05; the 0.05 comes back at the close and the rest, less what the jobs
 charge, stays as the caller's credit) and every account a little of its fee token for gas
 (`--fee-token ADDRESS` sends Tempo transactions that name the fee token; without it plain EIP-1559
 transactions are sent and Tempo picks the account's default).
@@ -707,23 +761,29 @@ before every transaction, and are unreachable without `--send`; the JSON-RPC fun
 backend and to the providers refuses every method except reads and simulations; with `--send` every
 transaction is first dry-run with `eth_call` from its sender and the run stops there if it reverts.
 
-The steps, in order: the owner allowlists the middle and the trusted provider (skipped when already done);
-the caller opens an MPP channel whose payee is the contract and locks its credit until the last job of the
-run can no longer be settled; the relayer pulls a first voucher; tasks run in batches of `--batch-size`; the
+The steps, in order: the owner calls `setMidProvider` for the middle provider and `setTrustedProvider` for
+the trusted one (each skipped when already done); the caller opens an MPP channel whose payee is the
+contract and locks its credit until the last job of the run can no longer be settled (a lock left by an
+earlier run that already reaches that far is kept: `lock` can only extend one); the relayer pulls a first
+voucher; tasks run in batches of `--batch-size`, a batch going out early when its oldest job has waited a
+quarter of the reveal window, so that no provider's watcher has to act; the
 first batch goes out as `pullAndSettleBatch` carrying a second voucher, the others as `settleBatch`; the
 `JobSettled` events are read back and compared with what was computed off-chain, and the run stops before any
 withdrawal if one differs; a job with a missing reveal waits for its reveal deadline (`--reveal-window`,
-600 s), during which the provider that did reveal raises its watcher alert and the runner submits its
-`postReveal`; providers withdraw what they earned; the caller closes the channel and the reserve refunds the
-rest of the deposit. The report lists gas per transaction and per job, the outcome counts, and for every
+60 s by default, so a run takes about two minutes), during which the provider that did reveal raises its watcher alert and the runner submits its
+`postReveal`; providers withdraw what they earned, less one unit if their credit was zero before (a credit
+slot that returns to zero is a new slot, about 250,000 gas, at the next payment); the caller closes the
+channel and the reserve refunds the rest of the deposit. The caller's final withdrawal of its leftover
+credit is deferred: the credit is locked, by this run or by an earlier one, and the report says until when. The report lists gas per transaction and per job, the outcome counts, the job nonces and how many bitmap
+words they fall in, every watcher alert (none in a normal run), and for every
 party the change of its token balance and of its credit in the contract against what the events say it must
 be, to the unit, including gas fees an account paid in the payment token. The exit code is 0 only if that
 reconciliation is exact.
 
 Two things stay behind after a run, by design: the caller's unspent credit, which is locked until the time
 the report prints (about two hours after the start; the caller can withdraw it afterwards), and jobs that are neither
-settled nor expired (a first ladder job that was dropped; a job with no trusted answer, which can only be
-settled as unresolved after the trusted window).
+settled nor expired (a job with no trusted answer, which can only be settled as unresolved after the
+trusted window).
 
 What the simulation cannot show is printed at the end of every run under "not simulated": signing, nonces,
 fee payment and the fee token, inclusion and receipts, and reading events back with `eth_getLogs`.
@@ -777,12 +837,21 @@ been run in paying mode: the payment path is tested against a mocked MPP service
   the quoted amount, not a metered one).
 - **Upstream references are provider-reported**, unsigned, and only as trustworthy as the provider.
 - **Non-custodial jobs do not train selection** (their callers could steer it); only keyed third-party jobs do.
-- **Dropped ladder jobs and the watcher duty.** When the middle provider matches neither low-cost answer the
-  first job is dropped and never settles. The providers that revealed or answered in it cannot know that
-  from anything on-chain, so their watchers ask for `postReveal` (five minutes before that job's reveal
-  deadline) and `postTrustedAnswer` (five minutes before the end of its trusted window). Posting is harmless
-  and costs the provider gas; not posting is safe only if the provider trusts the relayer's word that the job
-  was dropped. The protocol has no signed "dropped" message yet.
+- **The watcher duty stays strict.** No job is dropped any more (one request is one job), but a provider
+  still cannot know from anything on-chain that the relayer will settle, so its watcher asks for `postReveal`
+  halfway to the reveal deadline (at the latest five minutes before it) and for `postMidAnswer` or
+  `postTrustedAnswer` five minutes before the end of the answer window. The relayer's part is to settle
+  before that; nothing it says replaces the settlement.
+- **An answer posted by its provider and never given to the relayer** is read from its event. The contract
+  rejects a settlement that leaves out an answer on record (`MidAnswerPosted`, `TrustedAnswerPosted`); the
+  relayer then reads the `MidAnswerPosted` / `TrustedAnswerPosted` log (one `eth_getLogs` over the last
+  200,000 blocks), checks that its fields hash to what `postedEvidence` holds, rebuilds the settlement with
+  it and submits it at the next flush. The request was answered long before, without that answer: the
+  customer's response and receipt are not changed, and on a custodial job the operator bears what the
+  rebuilt settlement charges beyond the key's debit (`absorbed` on the job). If the event cannot be read
+  or does not match the record, the job is rejected and refunded as before.
+- **Jobs stored by the relayer before the contract's version 3** (authorizations without `maxFlatFee`) cannot be
+  submitted; a queued one is rejected with reason `OLD_FORMAT` and refunded at the next flush.
 - **Evidence was reworked in the contract** (keyed by commitment, never cleared by a settlement), which closes
   the earlier finding that a settlement short of credit erased posted evidence. The mirror follows the new
   rules and `client/tests/test_settlement.py` tests them.

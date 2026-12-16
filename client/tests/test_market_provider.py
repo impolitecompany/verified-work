@@ -10,6 +10,8 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
+import threading
+import time
 from fractions import Fraction
 from typing import Any
 
@@ -45,10 +47,13 @@ from vw_client.settlement import (
     Settlement,
     Signer,
     commit_hash,
+    mid_hash,
     to_hex,
+    trusted_hash,
     valid_signature,
 )
 from vw_client.settlement_backend import (
+    POST_MID_ANSWER,
     POST_REVEAL,
     POST_REVEAL_TYPES,
     POST_TRUSTED_ANSWER,
@@ -57,7 +62,7 @@ from vw_client.settlement_backend import (
 )
 
 TOKEN = bytes.fromhex(OUSD[2:])
-KEYS = {name: Signer(keccak256(f"provider-test-{name}".encode())) for name in ("caller", "a", "b", "trusted", "treasury", "x")}
+KEYS = {name: Signer(keccak256(f"provider-test-{name}".encode())) for name in ("caller", "a", "b", "mid", "trusted", "treasury", "x")}
 ADDRESS = {name: signer.address for name, signer in KEYS.items()}
 PROMPT = "What is 2+2?"
 
@@ -123,6 +128,7 @@ class Market:
         self.backend = MemorySettlement(treasury=ADDRESS["treasury"], fee_bps=200, clock=self.clock)
         self.backend.set_token_allowed(TOKEN)
         self.backend.set_trusted_provider(ADDRESS["trusted"])
+        self.backend.set_mid_provider(ADDRESS["mid"])
         self.backend.deposit(ADDRESS["caller"], TOKEN, 10_000_000)
         self.backend.lock(ADDRESS["caller"], TOKEN, int(self.clock()) + 20 * 86_400)
         self.domain = self.backend.domain
@@ -132,7 +138,7 @@ class Market:
             self.access[name] = RecordedAccess({} if text is None else {PROMPT: (text, 100_000)})
             self.nodes[name] = ProviderNode(
                 signer=KEYS[name], domain=self.domain, token=TOKEN, task_classes=("arith",),
-                roles=("trusted",) if name == "trusted" else ("low_cost",), family=name, access=self.access[name],
+                roles=(name,) if name in ("mid", "trusted") else ("low_cost",), family=name, access=self.access[name],
                 bid=StandingBid(200, 100_000), clock=self.clock, outcome_source=self.backend.settled_event,
                 funds_check=JobCheck(self.backend),
             )  # fmt: skip
@@ -140,9 +146,11 @@ class Market:
     def authorization(self, nonce: int = 1, **changes: Any) -> tuple[JobAuthorization, bytes]:
         values: dict[str, Any] = {
             "caller": ADDRESS["caller"], "nonce": nonce, "token": TOKEN, "provider_a": ADDRESS["a"],
-            "provider_b": ADDRESS["b"], "trusted_provider": ADDRESS["trusted"], "task_class": task_class_id("arith"),
-            "spec_hash": keccak256(PROMPT.encode()), "max_price_a": 1_000, "max_price_b": 1_000,
-            "max_price_trusted": 1_000, "max_fee_bps": 200, "budget": 5_000, "reveal_deadline": 1_300, "expiry": 2_000,
+            "provider_b": ADDRESS["b"], "mid_provider": bytes(20), "trusted_provider": ADDRESS["trusted"],
+            "task_class": task_class_id("arith"), "spec_hash": keccak256(PROMPT.encode()), "max_price_a": 1_000,
+            "max_price_b": 1_000, "max_price_mid": 0,
+            "max_price_trusted": 1_000, "max_fee_bps": 200, "max_flat_fee": 0, "budget": 5_000, "reveal_deadline": 1_300,
+            "expiry": 2_000,
         }  # fmt: skip
         values.update(changes)
         auth = JobAuthorization(**values)
@@ -216,7 +224,7 @@ def test_provider_refuses_jobs_it_should_not_work_on() -> None:
     unfunded = ProviderNode(
         signer=KEYS["a"], domain=market.domain, token=TOKEN, task_classes=("arith",), roles=("low_cost",), family="a",
         access=market.access["a"], bid=StandingBid(200, 100_000), clock=market.clock,
-        funds_check=lambda auth, open_budget: "insufficient_credit",
+        funds_check=lambda auth, open_budget, role: "insufficient_credit",
     )  # fmt: skip
     with pytest.raises(ProviderError) as refused:
         unfunded.commit(auth, signature, PROMPT, "arith")
@@ -269,8 +277,8 @@ def test_trusted_provider_needs_both_signed_commitments_and_signs_them() -> None
     assert b.bid.price("arith") > a.bid.price("arith")
 
 
-def test_one_answer_is_bought_once_and_judged_once_across_a_superseded_job() -> None:
-    """The three-rung mapping: a first job is dropped, a second runs on the same prompt."""
+def test_one_answer_is_bought_once_and_judged_once_across_two_jobs_on_one_prompt() -> None:
+    """A first job is abandoned (its other provider never committed), a second runs on the same prompt."""
     market = Market({"a": "4", "b": "4"})
     a = market.nodes["a"]
     first, first_signature = market.authorization(nonce=1)
@@ -302,9 +310,12 @@ def test_a_job_that_never_settles_counts_as_unpaid_once_it_expires() -> None:
     assert a.bid.snapshot("arith")["judged"] == 1 and a.bid.pass_rate("arith") < Fraction(7, 10)
 
 
-def test_a_failed_model_call_is_no_answer_and_its_cost_still_counts() -> None:
+def test_a_provider_without_an_answer_declines_to_commit_and_its_cost_still_counts() -> None:
     class Failing:
+        calls = 0
+
         def answer(self, prompt: str, task_class: str) -> ModelReply:
+            Failing.calls += 1
             raise ModelFailure("upstream down", cost_nano=250_000)
 
     market = Market({"a": "4"})
@@ -312,9 +323,15 @@ def test_a_failed_model_call_is_no_answer_and_its_cost_still_counts() -> None:
         signer=KEYS["a"], domain=market.domain, token=TOKEN, task_classes=("arith",), roles=("low_cost",), family="a",
         access=Failing(), bid=StandingBid(200, 100_000), clock=market.clock, allow_unfunded_jobs=True,
     )  # fmt: skip
-    # It still commits (the contract cannot settle a job with one commitment) and then cannot reveal.
+    # It declines, so that the relayer can ask another provider; the job no longer counts against the caller.
     auth, signature = market.authorization()
-    commit = node.commit(auth, signature, PROMPT, "arith")
+    with pytest.raises(ProviderError) as declined:
+        node.commit(auth, signature, PROMPT, "arith")
+    assert declined.value.code == "no_answer" and node.spent_nano == 250_000
+    assert node.bid.mean_cost_nano("arith") == 250_000 and node._open.get(auth.caller, {}) == {}
+    assert node.watch() == []  # nothing committed: no watcher duty
+    # Asked to commit all the same (the job has no other pair), it commits to a value it will never open.
+    commit = node.commit(auth, signature, PROMPT, "arith", blank_ok=True)
     other = ProviderNode(
         signer=KEYS["b"], domain=market.domain, token=TOKEN, task_classes=("arith",), roles=("low_cost",), family="b",
         access=RecordedAccess({PROMPT: ("4", 1)}), bid=StandingBid(200, 100_000), clock=market.clock,
@@ -322,8 +339,60 @@ def test_a_failed_model_call_is_no_answer_and_its_cost_still_counts() -> None:
     )  # fmt: skip
     with pytest.raises(ProviderError) as refused:
         node.reveal(auth.job_key(), other.commit(auth, signature, PROMPT, "arith"))
-    assert refused.value.code == "no_answer" and node.spent_nano == 250_000
-    assert commit.commitment != bytes(32) and node.bid.mean_cost_nano("arith") == 250_000
+    assert refused.value.code == "no_answer" and commit.commitment != bytes(32)
+    assert Failing.calls == 1 and node.spent_nano == 250_000  # the model was called once for all of it
+
+
+def test_prepare_says_only_whether_there_is_an_answer_and_is_limited() -> None:
+    calls: list[str] = []
+
+    class Counting:
+        def answer(self, prompt: str, task_class: str) -> ModelReply:
+            calls.append(prompt)
+            return ModelReply("4" if prompt == PROMPT else "", 1_000)
+
+    market = Market({"a": "4"})
+
+    def node(limits: Limits) -> ProviderNode:
+        return ProviderNode(
+            signer=KEYS["a"], domain=market.domain, token=TOKEN, task_classes=("arith",), roles=("low_cost",), family="a",
+            access=Counting(), bid=StandingBid(200, 100_000), clock=market.clock, allow_unfunded_jobs=True, limits=limits,
+        )  # fmt: skip
+
+    caller = KEYS["caller"].address
+    one = node(Limits(prepares_per_caller_per_hour=2, prepares_per_hour=3))
+    assert one.prepare(caller, PROMPT, "arith") is True and one.prepare(caller, "no answer to this", "arith") is False
+    assert one.prepare(caller, PROMPT, "arith") is True and len(calls) == 2  # answered before: free, not counted
+    # The commit that follows uses the answer already made.
+    auth, signature = market.authorization()
+    assert one.commit(auth, signature, PROMPT, "arith").commitment != bytes(32) and len(calls) == 2
+    # Unbacked work is limited per caller and in total, and the limit forgets after an hour.
+    with pytest.raises(ProviderError) as limited:
+        one.prepare(caller, "a third prompt", "arith")
+    assert limited.value.code == "prepare_limit" and len(calls) == 2
+    assert one.prepare(KEYS["b"].address, "a third prompt", "arith") is False
+    with pytest.raises(ProviderError) as total:
+        one.prepare(KEYS["trusted"].address, "a fourth prompt", "arith")
+    assert total.value.code == "prepare_limit" and len(calls) == 3
+    market.clock.now += 3601
+    assert one.prepare(caller, "a third prompt", "arith") is False and len(calls) == 4
+    # A provider may not offer it at all, and an unknown task class is refused before any model call.
+    with pytest.raises(ProviderError) as closed:
+        node(Limits(prepares_per_caller_per_hour=0)).prepare(caller, PROMPT, "arith")
+    assert closed.value.code == "prepare_not_offered"
+    with pytest.raises(ProviderError):
+        one.prepare(caller, PROMPT, "poetry")
+    assert len(calls) == 4
+    # Over HTTP: one bit, and only for the holder of the access token.
+    http = TestClient(create_provider_app(one))
+    client = ProviderClient("http://provider", http, token=one.access_token)
+    assert client.prepare(caller, PROMPT, "arith") is True
+    assert http.post("/v1/prepare", json={"caller": "0x" + caller.hex(), "prompt": PROMPT, "task_class": "arith"}).status_code == 401
+    reply = http.post(
+        "/v1/prepare", json={"caller": "0x" + caller.hex(), "prompt": PROMPT, "task_class": "arith"},
+        headers={"Authorization": f"Bearer {one.access_token}"},
+    )  # fmt: skip
+    assert reply.json() == {"ready": True}
 
 
 def test_http_server_speaks_the_protocol() -> None:
@@ -411,6 +480,10 @@ class FakeService:
         self.paid: list[Credential] = []
         self.requests = 0
         self.reject_credentials = False
+        self.content: str | None = "2 and 2.\nANSWER: 4"
+        self.hold: threading.Event | None = None  # set: a request carrying a credential waits here
+        self.credentials = 0
+        self._count = threading.Lock()
 
     def challenge(self, intent: str) -> Challenge:
         return Challenge.create(
@@ -426,12 +499,16 @@ class FakeService:
             headers = [("www-authenticate", self.challenge(intent).to_www_authenticate("openrouter.mpp.example")) for intent in ("charge", "session")]
             return httpx.Response(402, headers=headers, json={"type": "payment-required"})
         credential = Credential.from_authorization(authorization)
+        with self._count:
+            self.credentials += 1
+        if self.hold is not None:
+            self.hold.wait(20)
         if self.reject_credentials:
             return httpx.Response(402, headers=[("www-authenticate", self.challenge("charge").to_www_authenticate("openrouter.mpp.example"))])
         self.paid.append(credential)
         receipt = {"status": "success", "timestamp": "2026-12-15T12:00:00Z", "reference": "0x" + "ab" * 32, "method": "tempo"}
         header = base64.urlsafe_b64encode(json.dumps(receipt).encode()).rstrip(b"=").decode()
-        body = {"choices": [{"message": {"content": "2 and 2.\nANSWER: 4"}}]} if self.status == 200 else {"error": "upstream"}
+        body = {"choices": [{"message": {"content": self.content}}]} if self.status == 200 else {"error": "upstream"}
         return httpx.Response(self.status, headers={"payment-receipt": header}, json=body)
 
 
@@ -646,6 +723,115 @@ def test_mpp_breaker_counts_error_answers_after_payment_and_only_consecutive_one
             SpendLedger(limits, **bad)
 
 
+def test_mpp_breaker_counts_a_paid_answer_without_text_as_a_refusal() -> None:
+    """A service that takes payment and returns nothing usable must not reset the breaker."""
+    limits = SpendLimits(daily_cap=100_000, per_call_max=500, session_deposit_cap=1_000)
+    service = FakeService(amount=10)
+    access = access_for(service, limits)
+    try:
+        for empty in (None, "", "   ", None):
+            if access.ledger.consecutive_refusals("openrouter") == 3:
+                break
+            service.content = empty
+            with pytest.raises(ModelFailure, match="no text") as failure:
+                access.answer("2+2", "arith")
+            assert failure.value.cost_nano == 10_000
+        assert access.ledger.consecutive_refusals("openrouter") == 3 and access.ledger.spent_today == 30
+        paid = service.credentials
+        with pytest.raises(ModelFailure, match="in a row without delivering"):
+            access.answer("2+2", "arith")
+        assert service.credentials == paid
+    finally:
+        access.close()
+
+
+def test_mpp_breaker_lets_exactly_one_trial_through_after_the_cooldown() -> None:
+    clock = Clock(86_400 * 10)
+    limits = SpendLimits(daily_cap=100_000, per_call_max=500, session_deposit_cap=1_000)
+    ledger = SpendLedger(limits, clock, max_consecutive_refusals=1, refusal_cooldown=600, trial_timeout=300)
+    service = FakeService(amount=10)
+    service.reject_credentials = True
+    accesses = [MppAccess(upstream(), [fake_method()], ledger, inner=httpx.MockTransport(service)) for _ in range(8)]
+
+    def together(hold: bool = True) -> list[str]:
+        """Every access asks at once; the one that gets to pay is held at the service until the others are done."""
+        service.hold = threading.Event()
+        if not hold:
+            service.hold.set()
+        start = threading.Barrier(len(accesses))
+        results: list[str] = []
+
+        def ask(access: MppAccess) -> None:
+            start.wait(10)
+            try:
+                results.append(access.answer("2+2", "arith").text)
+            except ModelFailure as failure:
+                results.append(str(failure))
+
+        threads = [threading.Thread(target=ask, args=(access,)) for access in accesses]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 10
+        while len(results) < len(accesses) - 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        service.hold.set()
+        for thread in threads:
+            thread.join(20)
+        return results
+
+    try:
+        with pytest.raises(ModelFailure, match="refused"):
+            accesses[0].answer("2+2", "arith")  # one refusal opens this breaker
+        assert service.credentials == 1
+        clock.now += 601
+        results = together()
+        assert service.credentials == 2 and ledger.spent_today == 20  # one trial was paid, not eight
+        assert sum("one trial payment is under way" in r for r in results) == 7
+        assert sum("refused the payment" in r for r in results) == 1
+        # The trial was refused: open again for a whole cooldown, for everybody.
+        assert all("in a row without delivering" in r for r in together()) and service.credentials == 2
+        # Next cooldown the service delivers: one trial pays while the rest wait, and then it is closed.
+        clock.now += 601
+        service.reject_credentials = False
+        results = together()
+        assert service.credentials == 3 and results.count("4") == 1 and len(results) == 8
+        assert together(hold=False) == ["4"] * 8 and service.credentials == 11
+    finally:
+        for access in accesses:
+            access.close()
+
+
+def test_mpp_breaker_trial_is_given_up_when_nothing_was_paid_or_its_caller_died() -> None:
+    clock = Clock(86_400 * 10)
+    limits = SpendLimits(daily_cap=100_000, per_call_max=500, session_deposit_cap=1_000)
+    ledger = SpendLedger(limits, clock, max_consecutive_refusals=1, refusal_cooldown=600, trial_timeout=300)
+    ledger.refused("openrouter")
+    clock.now += 601
+    ledger.admit("openrouter")  # a trial whose caller never reports back
+    with pytest.raises(SpendRefused, match="trial payment is under way"):
+        ledger.admit("openrouter")
+    clock.now += 299
+    with pytest.raises(SpendRefused, match="trial payment is under way"):
+        ledger.admit("openrouter")
+    clock.now += 2
+    ledger.admit("openrouter")  # the dead trial timed out: one more may try, and only one
+    with pytest.raises(SpendRefused):
+        ledger.admit("openrouter")
+    # A trial that ends without any credential (here: the price is over the per-call maximum) frees the slot.
+    ledger.abandoned("openrouter")
+    service = FakeService(amount=501)
+    access = MppAccess(upstream(), [fake_method()], ledger, inner=httpx.MockTransport(service))
+    try:
+        for _ in range(2):
+            with pytest.raises(ModelFailure, match="per-call maximum"):
+                access.answer("2+2", "arith")
+        assert ledger.consecutive_refusals("openrouter") == 1 and service.credentials == 0
+    finally:
+        access.close()
+    with pytest.raises(ValueError, match="refusing to start"):
+        SpendLedger(limits, trial_timeout=0)
+
+
 def test_spend_ledger_is_exact() -> None:
     ledger = SpendLedger(SpendLimits(daily_cap=100, per_call_max=60, session_deposit_cap=100), Clock())
     ledger.reserve(60)
@@ -708,7 +894,7 @@ def test_a_forged_authorization_is_refused_before_the_contract_is_even_read() ->
     auth, signature = market.authorization()
     raised = dataclasses.replace(auth, budget=auth.budget * 10)
     reads = []
-    market.nodes["a"]._funds_check = lambda a, b: reads.append(a) or None  # type: ignore[func-returns-value]
+    market.nodes["a"]._funds_check = lambda a, b, role: reads.append(a) or None  # type: ignore[func-returns-value]
     for bad_auth, bad_signature in ((raised, signature), (auth, KEYS["b"].sign_digest(market.domain.digest(auth.job_key())))):
         with pytest.raises(ProviderError) as refused:
             market.nodes["a"].commit(bad_auth, bad_signature, PROMPT, "arith")
@@ -827,6 +1013,132 @@ class BackedMarket(Market):
         commitment = keccak256(name.encode())
         digest = self.domain.digest(commit_hash(auth.job_key(), ADDRESS[name], 1_000, commitment))
         return CommitReply(auth.job_key(), 1_000, commitment, KEYS[name].sign_digest(digest))
+
+
+# ---- the mid role ----------------------------------------------------------------------------
+
+
+def mid_job(market: Market, **changes: Any) -> tuple[JobAuthorization, bytes]:
+    return market.authorization(**{"mid_provider": ADDRESS["mid"], "max_price_mid": 1_000, "budget": 6_000, **changes})
+
+
+def test_mid_provider_signs_a_mid_answer_over_both_commitments_and_decides_the_job() -> None:
+    market = BackedMarket({"a": "4", "b": "5", "mid": "5", "trusted": "4"})
+    auth, signature = mid_job(market)
+    a, b, mid, trusted = (market.nodes[name] for name in ("a", "b", "mid", "trusted"))
+    commit_a, commit_b = a.commit(auth, signature, PROMPT, "arith"), b.commit(auth, signature, PROMPT, "arith")
+    forged = CommitReply(commit_b.job_key, commit_b.price, keccak256(b"later"), commit_b.signature)
+    with pytest.raises(ProviderError) as refused:
+        mid.mid(auth, signature, PROMPT, "arith", commit_a, forged)
+    assert refused.value.code == "bad_commit" and market.access["mid"].calls == 0
+    # Roles do not cross: the mid provider is not the job's trusted provider, nor the other way round.
+    for node, call in ((mid, "trusted"), (trusted, "mid"), (a, "mid")):
+        with pytest.raises(ProviderError) as refused:
+            getattr(node, call)(auth, signature, PROMPT, "arith", commit_a, commit_b)
+        assert refused.value.code == "role_not_offered"
+    with pytest.raises(ProviderError) as refused:  # a job that names no mid provider has no mid answer
+        mid.mid(*market.authorization(nonce=2), PROMPT, "arith", commit_a, commit_b)
+    assert refused.value.code == "not_named"
+    cheap, cheap_signature = mid_job(market, nonce=3, max_price_mid=1)
+    with pytest.raises(ProviderError) as refused:
+        mid.mid(cheap, cheap_signature, PROMPT, "arith", market.fake_commit("a", cheap), market.fake_commit("b", cheap))
+    assert refused.value.code == "price_above_max"
+    assert market.access["mid"].calls == 0
+
+    reply = mid.mid(auth, signature, PROMPT, "arith", commit_a, commit_b)
+    assert mid.mid(auth, signature, PROMPT, "arith", commit_a, commit_b) == reply and market.access["mid"].calls == 1
+    job_key = auth.job_key()
+    signed = mid_hash(job_key, reply.price, commit_a.commitment, commit_b.commitment, reply.answer_hash)
+    assert valid_signature(ADDRESS["mid"], market.domain.digest(signed), reply.signature)
+    as_trusted = trusted_hash(job_key, reply.price, commit_a.commitment, commit_b.commitment, reply.answer_hash)
+    assert not valid_signature(ADDRESS["mid"], market.domain.digest(as_trusted), reply.signature)  # another message type
+    with pytest.raises(ProviderError) as refused:
+        mid.mid(auth, signature, PROMPT, "arith", commit_b, commit_a)
+    assert refused.value.code == "already_answered"
+
+    reveal_a, reveal_b = a.reveal(job_key, commit_b), b.reveal(job_key, commit_a)
+    settlement = Settlement(
+        auth, price_a=reveal_a.price, answer_hash_a=reveal_a.answer_hash, salt_a=reveal_a.salt,
+        price_b=reveal_b.price, answer_hash_b=reveal_b.answer_hash, salt_b=reveal_b.salt,
+        price_mid=reply.price, mid_hash=reply.answer_hash, caller_sig=signature, sig_a=reveal_a.signature,
+        sig_b=reveal_b.signature, mid_sig=reply.signature,
+    )  # fmt: skip
+    (event,) = market.backend.submit([settlement]).settled
+    assert event.outcome is Outcome.MID_DECIDED and event.decided_by == "mid"
+    assert event.paid_mid == reply.price - reply.price * 200 // 20000 and event.paid_b > 0 and event.paid_a == 0
+    assert event.paid(ADDRESS["mid"]) == event.paid_mid and event.paid(ADDRESS["x"]) == 0
+    mid.refresh()
+    a.refresh()
+    assert mid.bid.snapshot("arith")["judged"] == 1 and a.bid.snapshot("arith")["judged"] == 1
+    assert mid.bid.pass_rate("arith") > a.bid.pass_rate("arith")  # the mid provider was paid, A was not
+
+
+def test_a_mid_provider_checks_the_contracts_mid_allowlist_before_any_model_call() -> None:
+    market = BackedMarket({"a": "4", "b": "5", "mid": "5", "trusted": "4"})
+    auth, signature = mid_job(market)
+    commits = market.fake_commit("a", auth), market.fake_commit("b", auth)
+    market.backend.set_mid_provider(ADDRESS["mid"], False)
+    market.backend.set_trusted_provider(ADDRESS["mid"])  # the trusted allowlist is another list
+    with pytest.raises(ProviderError) as refused:
+        market.nodes["mid"].mid(auth, signature, PROMPT, "arith", *commits)
+    assert refused.value.code == "job_not_backed" and "mid_provider_not_allowlisted" in refused.value.message
+    assert market.access["mid"].calls == 0
+    # The trusted provider checks the trusted allowlist, as before, and not the mid one.
+    assert market.nodes["trusted"].trusted(auth, signature, PROMPT, "arith", *commits).answer == "4"
+    market.backend.set_mid_provider(ADDRESS["mid"])
+    assert market.nodes["mid"].mid(auth, signature, PROMPT, "arith", *commits).answer == "5"
+    check = JobCheck(market.backend)
+    assert check(auth, 0, "mid") is None and check(market.authorization(nonce=5)[0], 0, "mid") == "mid_provider_not_allowlisted"
+    market.backend.set_trusted_provider(ADDRESS["trusted"], False)
+    assert check(auth, 0, "mid") == check(auth, 0) == "trusted_provider_not_allowlisted"
+
+
+def test_watcher_builds_post_mid_answer_before_the_answer_window_ends() -> None:
+    market = Market({"a": "4", "b": "5", "mid": "5"})
+    market.clock.now = 100.0
+    auth, signature = mid_job(market)
+    a, b, mid = market.nodes["a"], market.nodes["b"], market.nodes["mid"]
+    commit_a, commit_b = a.commit(auth, signature, PROMPT, "arith"), b.commit(auth, signature, PROMPT, "arith")
+    reply = mid.mid(auth, signature, PROMPT, "arith", commit_a, commit_b)
+    mid._trusted_window = lambda: 400  # T = 1300 + 400 = 1700, before the expiry (2000)
+    market.clock.now = 1_399.0
+    assert mid.watch() == []
+    market.clock.now = 1_400.0
+    (alert,) = mid.watch()
+    assert alert.function == "postMidAnswer" and alert.deadline == 1_700 and alert.sender is None
+    assert alert.data[:4] == POST_MID_ANSWER != POST_TRUSTED_ANSWER and "postMidAnswer" in alert.text()
+    fields = decode(POST_TRUSTED_TYPES, alert.data[4:])
+    assert fields[1:] == (reply.price, commit_a.commitment, commit_b.commitment, reply.answer_hash, reply.signature)
+    # What the alert asks for is what the contract takes: once posted, the answer is on record.
+    market.backend._trusted_window = 400
+    market.backend.post_mid_answer(auth, *fields[1:])
+    on_record = market.backend.posted_evidence(auth.job_key())
+    assert on_record.mid_answer == mid_hash(auth.job_key(), *fields[1:5]) and on_record.trusted_answer == bytes(32)
+    assert mid.watch() == []  # raised once
+
+
+def test_http_server_serves_the_mid_endpoint_to_the_mid_provider_only() -> None:
+    market = Market({"a": "4", "b": "5", "mid": "5", "trusted": "4"})
+    http = {name: TestClient(create_provider_app(node)) for name, node in market.nodes.items()}
+    clients = {
+        name: ProviderClient("http://provider", client, token=market.nodes[name].access_token)
+        for name, client in http.items()
+    }
+    assert clients["mid"].info().roles == ("mid",)
+    auth, signature = mid_job(market)
+    commit_a = clients["a"].commit(auth, signature, PROMPT, "arith")
+    commit_b = clients["b"].commit(auth, signature, PROMPT, "arith")
+    reply = clients["mid"].mid(auth, signature, PROMPT, "arith", commit_a, commit_b)
+    assert reply.answer == "5" and reply.job_key == auth.job_key()
+    signed = mid_hash(auth.job_key(), reply.price, commit_a.commitment, commit_b.commitment, reply.answer_hash)
+    assert valid_signature(ADDRESS["mid"], market.domain.digest(signed), reply.signature)
+    with pytest.raises(ProtocolError) as refused:
+        clients["trusted"].mid(auth, signature, PROMPT, "arith", commit_a, commit_b)
+    assert refused.value.code == "role_not_offered"
+    assert http["mid"].post("/v1/mid", json={}).status_code == 401  # no token, no work
+    bearer = {"Authorization": f"Bearer {market.nodes['mid'].access_token}"}
+    body = {"authorization": auth.to_json(), "caller_signature": to_hex(signature), "prompt": PROMPT, "task_class": "arith"}
+    assert http["mid"].post("/v1/mid", json=body, headers=bearer).json()["error"]["code"] == "bad_request"
 
 
 # ---- watcher duty: evidence on record before the deadline ------------------------------------

@@ -31,17 +31,26 @@ RESERVE = "0x4d50500000000000000000000000000000000000"
 HOLDER = "0x58aa7ce42e1d13b2919e2ac7e006c4fbc171442c"  # holds OUSD on both networks; only impersonated in simulation
 ROOT = Path(__file__).resolve().parent.parent
 
-AUTH_T = "(address,uint256,address,address,address,address,bytes32,bytes32,uint256,uint256,uint256,uint256,uint256,uint256,uint256)"
-SETTLEMENT_T = f"({AUTH_T},uint256,bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,uint256,bytes32,bytes,bytes,bytes,bytes)"
+# JobAuthorization: caller, nonce, token, providerA, providerB, midProvider, trustedProvider, taskClass, specHash,
+# maxPriceA, maxPriceB, maxPriceMid, maxPriceTrusted, maxFeeBps, maxFlatFee, budget, revealDeadline, expiry
+AUTH_T = "(address,uint256,address,address,address,address,address,bytes32,bytes32,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256)"
+# Settlement: auth, priceA, answerHashA, saltA, commitmentA, priceB, answerHashB, saltB, commitmentB,
+# priceMid, midHash, priceTrusted, trustedHash, callerSig, sigA, sigB, midSig, trustedSig
+SETTLEMENT_T = f"({AUTH_T},uint256,bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,uint256,bytes32,uint256,bytes32,bytes,bytes,bytes,bytes,bytes)"
+# Indices into a settlement tuple.
+I_COMMIT_B, I_PRICE_MID, I_MID_HASH, I_PRICE_T, I_TRUSTED_HASH, I_SIG_A, I_SIG_B, I_MID_SIG, I_TRUSTED_SIG = 8, 9, 10, 11, 12, 14, 15, 16, 17
 DESC_T = "(address,address,address,address,bytes32,address,bytes32)"
 PULL_T = f"({DESC_T},uint96,bytes)"
 
 AUTH_TYPEHASH = keccak(
-    text="JobAuthorization(address caller,uint256 nonce,address token,address providerA,address providerB,address trustedProvider,bytes32 taskClass,bytes32 specHash,uint256 maxPriceA,uint256 maxPriceB,uint256 maxPriceTrusted,uint256 maxFeeBps,uint256 budget,uint256 revealDeadline,uint256 expiry)"
+    text="JobAuthorization(address caller,uint256 nonce,address token,address providerA,address providerB,address midProvider,address trustedProvider,bytes32 taskClass,bytes32 specHash,uint256 maxPriceA,uint256 maxPriceB,uint256 maxPriceMid,uint256 maxPriceTrusted,uint256 maxFeeBps,uint256 maxFlatFee,uint256 budget,uint256 revealDeadline,uint256 expiry)"
 )
 COMMIT_TYPEHASH = keccak(text="ProviderCommit(bytes32 jobKey,address provider,uint256 price,bytes32 commitment)")
 REVEAL_TYPEHASH = keccak(
     text="ProviderReveal(bytes32 jobKey,address provider,uint256 price,bytes32 answerHash,bytes32 salt,bytes32 counterpartyCommitment)"
+)
+MID_TYPEHASH = keccak(
+    text="MidAnswer(bytes32 jobKey,uint256 price,bytes32 commitmentA,bytes32 commitmentB,bytes32 answerHash)"
 )
 TRUSTED_TYPEHASH = keccak(
     text="TrustedAnswer(bytes32 jobKey,uint256 price,bytes32 commitmentA,bytes32 commitmentB,bytes32 answerHash)"
@@ -49,8 +58,10 @@ TRUSTED_TYPEHASH = keccak(
 DOMAIN_TYPEHASH = keccak(text="EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
 VOUCHER_TYPEHASH = keccak(text="Voucher(bytes32 channelId,uint96 cumulativeAmount)")
 
-PRICE_A, PRICE_B, PRICE_T, FEE_BPS = 10_000, 12_345, 100_000, 200
-BUDGET = 10_100 + 12_468 + 101_000
+PRICE_A, PRICE_B, PRICE_M, PRICE_T, FEE_BPS = 10_000, 12_345, 30_000, 100_000, 200
+MAX_FLAT_FEE, FLAT_FEE = 10_000, 2_500  # the contract's upper bound; the value the flat-fee rows set
+BUDGET = 10_100 + 12_468 + 101_000 + MAX_FLAT_FEE
+BUDGET_MID = BUDGET + 30_300
 ZERO32 = b"\0" * 32
 ZERO_ADDR = "0x" + "00" * 20
 
@@ -59,7 +70,9 @@ def key(name):
     return Account.from_key(keccak(text="verified-work settlement simulation key: " + name))
 
 
-OWNER, RELAYER, CALLER, PA, PB, TP = (key(n) for n in ("owner", "relayer", "caller", "providerA", "providerB", "trusted"))
+OWNER, RELAYER, CALLER, PA, PB, TP, MP = (
+    key(n) for n in ("owner", "relayer", "caller", "providerA", "providerB", "trusted", "mid")
+)
 
 
 def sel(sig):
@@ -103,7 +116,7 @@ class Signer:
         self.domain = keccak(
             encode(
                 ["bytes32", "bytes32", "bytes32", "uint256", "address"],
-                [DOMAIN_TYPEHASH, keccak(text="WorkSettlement"), keccak(text="1"), chain_id, contract],
+                [DOMAIN_TYPEHASH, keccak(text="WorkSettlement"), keccak(text="3"), chain_id, contract],
             )
         )
 
@@ -133,24 +146,33 @@ class Signer:
             )
         )
 
-    def trusted_digest(self, job_key, price, c_a, c_b, answer_hash):
+    def _answer_digest(self, typehash, job_key, price, c_a, c_b, answer_hash):
         return self.digest(
             keccak(
                 encode(
                     ["bytes32", "bytes32", "uint256", "bytes32", "bytes32", "bytes32"],
-                    [TRUSTED_TYPEHASH, job_key, price, c_a, c_b, answer_hash],
+                    [typehash, job_key, price, c_a, c_b, answer_hash],
                 )
             )
         )
 
+    def mid_digest(self, job_key, price, c_a, c_b, answer_hash):
+        return self._answer_digest(MID_TYPEHASH, job_key, price, c_a, c_b, answer_hash)
 
-def build_job(signer, nonce, now, h_a, h_b, h_t, reveal_deadline=None, sig=sign, parties=None):
-    """A fully signed settlement tuple. A None answer means that provider committed and did not reveal."""
+    def trusted_digest(self, job_key, price, c_a, c_b, answer_hash):
+        return self._answer_digest(TRUSTED_TYPEHASH, job_key, price, c_a, c_b, answer_hash)
+
+
+def build_job(signer, nonce, now, h_a, h_b, h_t, reveal_deadline=None, sig=sign, parties=None, mid=None, h_m=None,
+              max_flat=MAX_FLAT_FEE):
+    """A fully signed settlement tuple. A None answer means that provider committed and did not reveal
+    (A, B) or did not answer (mid, trusted). `mid` is the job's mid provider account; None: no middle rung."""
     caller, pa, pb, tp = parties or (CALLER, PA, PB, TP)
     auth = (
-        caller.address, nonce, to_checksum_address(OUSD), pa.address, pb.address, tp.address,
+        caller.address, nonce, to_checksum_address(OUSD), pa.address, pb.address,
+        mid.address if mid else ZERO_ADDR, tp.address,
         b"arith".ljust(32, b"\0"), keccak(text=f"spec-{nonce}"),
-        PRICE_A, PRICE_B, PRICE_T, FEE_BPS, BUDGET,
+        PRICE_A, PRICE_B, PRICE_M if mid else 0, PRICE_T, FEE_BPS, max_flat, BUDGET_MID if mid else BUDGET,
         reveal_deadline if reveal_deadline is not None else now + 3600, now + 86400,
     )
     jk = signer.job_key(auth)
@@ -170,12 +192,17 @@ def build_job(signer, nonce, now, h_a, h_b, h_t, reveal_deadline=None, sig=sign,
     else:
         part_b = (PRICE_B, ZERO32, ZERO32, c_b)
         sig_b = sig(pb, signer.commit_digest(jk, pb.address, PRICE_B, c_b))
+    if h_m:
+        mid_part = (PRICE_M, h_m)
+        sig_m = sig(mid, signer.mid_digest(jk, PRICE_M, c_a, c_b, h_m))
+    else:
+        mid_part, sig_m = (0, ZERO32), b""
     if h_t:
         trusted = (PRICE_T, h_t)
         sig_t = sig(tp, signer.trusted_digest(jk, PRICE_T, c_a, c_b, h_t))
     else:
         trusted, sig_t = (0, ZERO32), b""
-    return (auth, *part_a, *part_b, *trusted, sig(caller, signer.digest(jk)), sig_a, sig_b, sig_t)
+    return (auth, *part_a, *part_b, *mid_part, *trusted, sig(caller, signer.digest(jk)), sig_a, sig_b, sig_m, sig_t)
 
 
 def calldata_gas(data_hex):
@@ -264,9 +291,10 @@ def main():
     add("deploy ERC1967Proxy + initialize", OWNER.address, None, proxy_code)
     add("owner: setTokenAllowed", OWNER.address, proxy, call_data("setTokenAllowed(address,bool)", ["address", "bool"], [token, True]))
     add("owner: setTrustedProvider", OWNER.address, proxy, call_data("setTrustedProvider(address,bool)", ["address", "bool"], [TP.address, True]))
+    add("owner: setMidProvider", OWNER.address, proxy, call_data("setMidProvider(address,bool)", ["address", "bool"], [MP.address, True]))
     # On Tempo the first transaction of an account pays for creating its nonce slot (about 250k gas).
     # Do that here so that the measured calls below do not include it.
-    for name, acct in (("relayer", RELAYER), ("caller", CALLER), ("providerA", PA), ("providerB", PB), ("trusted", TP)):
+    for name, acct in (("relayer", RELAYER), ("caller", CALLER), ("providerA", PA), ("providerB", PB), ("trusted", TP), ("mid", MP)):
         add(f"setup: first transaction ever of a new account ({name}): empty call to itself", acct.address, acct.address, "0x")
     add("baseline: empty call to an account (intrinsic cost)", RELAYER.address, RELAYER.address, "0x")
     add("baseline: 1024 non-zero calldata bytes", RELAYER.address, RELAYER.address, "0x" + "11" * 1024)
@@ -359,6 +387,17 @@ def main():
     settle("settle, escalated, both revealed, trusted matches neither, steady state", build_job(signer, next(nonce), now, Y, Z, X))
     settle("settle, escalated, B did not reveal (commit signature), trusted matches A", build_job(signer, next(nonce), now, X, None, X, reveal_deadline=now - 60))
     settle("settle, unresolved (no trusted answer after the window), nobody paid", build_job(signer, next(nonce), now, X, Y, None, reveal_deadline=now - 7200))
+    # ---- the middle rung
+    def mid_job(h_a, h_b, h_m, h_t, **kw):
+        return build_job(signer, next(nonce), now, h_a, h_b, h_t, mid=MP, h_m=h_m, **kw)
+
+    settle("settle, agreed, steady state, job that names a mid provider (not asked)", mid_job(X, X, None, None))
+    settle("settle, mid-decided (mid matches A), FIRST for the mid provider (new slot)", mid_job(X, Y, X, None))
+    settle("settle, mid-decided (mid matches A), steady state", mid_job(X, Y, X, None))
+    settle("settle, mid-decided, B did not reveal (commit signature), mid matches A", mid_job(X, None, X, None, reveal_deadline=now - 60))
+    settle("settle, full escalation: mid matches neither, trusted matches A, steady state", mid_job(X, Y, Z, X))
+    settle("settle, full escalation: mid, trusted and A all equal (three payees), steady state", mid_job(X, Y, X, X))
+    settle("settle, escalated on a mid job without a mid answer, trusted matches A", mid_job(X, Y, None, X))
     # ---- evidence: jobs whose trusted window ends at now + 6600; the probes that need a later block
     # time are at the end of the sequence.
     hidden = keccak(text="never revealed")
@@ -375,7 +414,13 @@ def main():
     post_t = f"postTrustedAnswer({AUTH_T},uint256,bytes32,bytes32,bytes32,bytes)"
     post_tt = [AUTH_T, "uint256", "bytes32", "bytes32", "bytes32", "bytes"]
     add("postTrustedAnswer by a third party (new evidence slot)", RELAYER.address, proxy,
-        call_data(post_t, post_tt, [job_posted[0], PRICE_T, ca_p, cb_p, X, job_posted[14]]))
+        call_data(post_t, post_tt, [job_posted[0], PRICE_T, ca_p, cb_p, X, job_posted[I_TRUSTED_SIG]]))
+    job_mid_posted = mid_job(X, Y, X, None, reveal_deadline=now + 3000)
+    job_mid_late = mid_job(X, Y, X, None, reveal_deadline=now + 3000)
+    jk_m, ca_m, cb_m = commitments(job_mid_posted, X, Y)
+    post_m = f"postMidAnswer({AUTH_T},uint256,bytes32,bytes32,bytes32,bytes)"
+    add("postMidAnswer by a third party (new evidence slot)", RELAYER.address, proxy,
+        call_data(post_m, post_tt, [job_mid_posted[0], PRICE_M, ca_m, cb_m, X, job_mid_posted[I_MID_SIG]]))
     # B revealed X for job_reveal (the settler will claim it did not): it posts the reveal itself.
     jk_r, ca_r, _ = commitments(job_reveal, X, None)
     salt_b_r = keccak(b"saltB" + jk_r)
@@ -391,8 +436,10 @@ def main():
     batch("settleBatch, 10 agreed jobs", [agreed() for _ in range(10)])
     batch("settleBatch, 50 agreed jobs", [agreed() for _ in range(50)])
     batch("settleBatch, 10 escalated jobs (trusted matches A)", [build_job(signer, next(nonce), now, X, Y, X) for _ in range(10)])
+    batch("settleBatch, 10 mid-decided jobs (mid matches A)", [mid_job(X, Y, X, None) for _ in range(10)])
+    batch("settleBatch, 10 full escalations (mid matches neither, trusted matches A)", [mid_job(X, Y, Z, X) for _ in range(10)])
     bad = list(agreed())
-    bad[13] = sign(PB, b"\x22" * 32)
+    bad[I_SIG_B] = sign(PB, b"\x22" * 32)
     batch("settleBatch non-strict, 10 jobs of which 1 has a bad signature", [agreed() for _ in range(9)] + [tuple(bad)], strict=False)
     word2 = build_job(signer, 256, now, X, X, None)
     settle("settle, agreed, steady parties, first nonce of a NEW bitmap word (every 256 jobs)", word2)
@@ -400,6 +447,36 @@ def main():
     add("pullAndSettleBatch, 1 voucher + 10 agreed jobs", RELAYER.address, proxy,
         call_data(f"pullAndSettleBatch({PULL_T}[],{SETTLEMENT_T}[],bool)", [PULL_T + "[]", SETTLEMENT_T + "[]", "bool"],
                   [[(desc, 12_000_000, voucher(12_000_000))], jobs10, True]))
+
+    # ---- deposit caps (inflows only). The caller holds far more than 1 unit of credit.
+    def caps(label, per_account, per_token):
+        add(f"owner: setCaps({per_account}, {per_token}) {label}", OWNER.address, proxy,
+            call_data("setCaps(uint256,uint256)", ["uint256", "uint256"], [per_account, per_token]))
+
+    pasb = f"pullAndSettleBatch({PULL_T}[],{SETTLEMENT_T}[],bool)"
+    pasb_t = [PULL_T + "[]", SETTLEMENT_T + "[]", "bool"]
+    caps("(first: new slot)", 1, 0)
+    add("probe: pull above the account cap (must fail: AccountCapExceeded)", RELAYER.address, proxy,
+        call_data(f"pull({DESC_T},uint96,bytes)", [DESC_T, "uint96", "bytes"], [desc, 13_000_000, voucher(13_000_000)]))
+    add("probe: strict pullAndSettleBatch with that voucher (must fail: AccountCapExceeded)", RELAYER.address, proxy,
+        call_data(pasb, pasb_t, [[(desc, 13_000_000, voucher(13_000_000))], [agreed()], True]))
+    add("pullAndSettleBatch non-strict, 1 voucher refused by the account cap + 10 agreed jobs (jobs settle)", RELAYER.address, proxy,
+        call_data(pasb, pasb_t, [[(desc, 13_000_000, voucher(13_000_000))], [agreed() for _ in range(10)], False]))
+    n_capped_batch = len(calls) - 1
+    settle("settle, agreed, steady state, caps set far below the credits (settlement does not read them)", agreed())
+    add("withdraw, provider B, part of its credit, caps set far below it", PB.address, proxy,
+        call_data("withdraw(address,uint256,address)", ["address", "uint256", "address"], [token, 1_000, to_checksum_address(HOLDER)]))
+    add("setup: approve for the capped deposits", CALLER.address, OUSD, call_data("approve(address,uint256)", ["address", "uint256"], [proxy, 10]))
+    add("probe: deposit above the account cap (must fail: AccountCapExceeded)", CALLER.address, proxy,
+        call_data("deposit(address,uint256)", ["address", "uint256"], [token, 1]))
+    caps("", 0, 1)
+    add("probe: deposit above the total cap (must fail: TotalCapExceeded)", CALLER.address, proxy,
+        call_data("deposit(address,uint256)", ["address", "uint256"], [token, 1]))
+    add("probe: pull above the total cap (must fail: TotalCapExceeded)", RELAYER.address, proxy,
+        call_data(f"pull({DESC_T},uint96,bytes)", [DESC_T, "uint96", "bytes"], [desc, 13_000_000, voucher(13_000_000)]))
+    caps("(both set, neither binding)", 10**12, 10**12)
+    pull("pull, later, both caps set and not binding (the refused voucher, now accepted)", 13_000_000)
+    caps("(off again)", 0, 0)
 
     # ---- money out
     wd = "withdraw(address,uint256,address)"
@@ -412,7 +489,7 @@ def main():
     add("withdraw, trusted provider, ALL of its credit (clears the slot), to an existing holder", TP.address, proxy, None)
     n_tp_withdraw = len(calls) - 1
     add("closeChannel by the caller (capture = settled; reserve refunds the rest)", CALLER.address, proxy,
-        call_data(f"closeChannel({DESC_T},uint96,uint96,bytes)", [DESC_T, "uint96", "uint96", "bytes"], [desc, 12_000_000, 12_000_000, b""]))
+        call_data(f"closeChannel({DESC_T},uint96,uint96,bytes)", [DESC_T, "uint96", "uint96", "bytes"], [desc, 13_000_000, 13_000_000, b""]))
     add("channel open, same payer again (payer holds a storage credit from the close)", CALLER.address, RESERVE, open_data.replace(salt.hex(), keccak(text="salt-2").hex()), pin=True)
     # Unilateral close of the second channel, with simulated block times.
     opened_second = len(calls) - 1
@@ -424,10 +501,31 @@ def main():
     add("deposit(token, amount)", CALLER.address, proxy, call_data("deposit(address,uint256)", ["address", "uint256"], [token, 1_000_000]))
     add("lock(token, until) by the caller", CALLER.address, proxy, call_data("lock(address,uint256)", ["address", "uint256"], [token, now + 86400]))
     add("probe: caller withdraw while locked (must fail: CreditIsLocked)", CALLER.address, proxy, call_data(wd, wt, [token, 1, CALLER.address]))
+    # ---- flat per-job fee
+    def flat(value, label=""):
+        add(f"owner: setFlatFee({value}){label}", OWNER.address, proxy, call_data("setFlatFee(uint256)", ["uint256"], [value]))
+
+    settle("settle, agreed, steady state, flat fee zero (reference for the next row)", agreed())
+    flat(FLAT_FEE)
+    settle(f"settle, agreed, steady state, flat fee {FLAT_FEE}", agreed())
+    n_flat_job = len(calls) - 1
+    settle(f"settle, mid-decided (mid matches A), steady state, flat fee {FLAT_FEE}", mid_job(X, Y, X, None))
+    settle(f"settle, unresolved, flat fee {FLAT_FEE} set (charges nothing)", build_job(signer, next(nonce), now, X, Y, None, reveal_deadline=now - 7200))
+    batch(f"settleBatch, 10 agreed jobs, flat fee {FLAT_FEE}", [agreed() for _ in range(10)])
+    batch(f"settleBatch, 50 agreed jobs, flat fee {FLAT_FEE}", [agreed() for _ in range(50)])
+    add("probe: job whose caller signed maxFlatFee 0 (must fail: FlatFeeAboveMax)", RELAYER.address, proxy,
+        call_data(f"settle({SETTLEMENT_T})", [SETTLEMENT_T], [agreed(max_flat=0)]))
+    flat(0, " (off again)")
+
     # ---- evidence probes, after the trusted window of the three evidence jobs (now + 6600)
     def without_trusted(job):
         j = list(job)
-        j[9], j[10], j[14] = 0, ZERO32, b""
+        j[I_PRICE_T], j[I_TRUSTED_HASH], j[I_TRUSTED_SIG] = 0, ZERO32, b""
+        return tuple(j)
+
+    def without_mid(job):
+        j = list(job)
+        j[I_PRICE_MID], j[I_MID_HASH], j[I_MID_SIG] = 0, ZERO32, b""
         return tuple(j)
 
     add("probe: unresolved although a trusted answer was posted (must fail: TrustedAnswerPosted)", RELAYER.address, proxy,
@@ -435,18 +533,27 @@ def main():
     add("probe: trusted answer first shown after its window (must fail: TrustedAnswerLate)", RELAYER.address, proxy,
         call_data(f"settle({SETTLEMENT_T})", [SETTLEMENT_T], [job_late]))
     add("probe: postTrustedAnswer after the window (must fail: TrustedWindowPassed)", RELAYER.address, proxy,
-        call_data(post_t, post_tt, [job_late[0], PRICE_T, *commitments(job_late, X, Y)[1:], X, job_late[14]]))
+        call_data(post_t, post_tt, [job_late[0], PRICE_T, *commitments(job_late, X, Y)[1:], X, job_late[I_TRUSTED_SIG]]))
     # The settler claims B did not reveal, with B's signed commit to the commitment B's posted reveal opens.
     claim = list(job_reveal)
-    claim[8] = cb_r
-    claim[13] = sign(PB, signer.commit_digest(jk_r, PB.address, PRICE_B, cb_r))
-    claim[12] = sign(PA, signer.reveal_digest(jk_r, PA.address, PRICE_A, X, keccak(b"saltA" + jk_r), cb_r))
+    claim[I_COMMIT_B] = cb_r
+    claim[I_SIG_B] = sign(PB, signer.commit_digest(jk_r, PB.address, PRICE_B, cb_r))
+    claim[I_SIG_A] = sign(PA, signer.reveal_digest(jk_r, PA.address, PRICE_A, X, keccak(b"saltA" + jk_r), cb_r))
     add("probe: unresolved claiming a posted reveal is missing (must fail: EvidenceContradicts)", RELAYER.address, proxy,
         call_data(f"settle({SETTLEMENT_T})", [SETTLEMENT_T], [tuple(claim)]))
+    add("probe: unresolved although a mid answer was posted (must fail: MidAnswerPosted)", RELAYER.address, proxy,
+        call_data(f"settle({SETTLEMENT_T})", [SETTLEMENT_T], [without_mid(job_mid_posted)]))
+    add("probe: mid answer first shown after the window (must fail: MidAnswerLate)", RELAYER.address, proxy,
+        call_data(f"settle({SETTLEMENT_T})", [SETTLEMENT_T], [job_mid_late]))
+    add("probe: postMidAnswer after the window (must fail: TrustedWindowPassed)", RELAYER.address, proxy,
+        call_data(post_m, post_tt, [job_mid_late[0], PRICE_M, *commitments(job_mid_late, X, Y)[1:], X, job_mid_late[I_MID_SIG]]))
+    settle("settle, mid-decided, after the window, with the posted mid answer", job_mid_posted)
+    settle("settle, unresolved, after the window, job with a mid provider (two evidence slots read)", without_mid(job_mid_late))
     settle("settle, escalated, after the window, with the posted trusted answer", job_posted)
     settle("settle, unresolved, after the window (one evidence slot read)", without_trusted(job_late))
-    for who, acct in (("caller", CALLER), ("providerA", PA), ("providerB", PB), ("trusted", TP), ("treasury", OWNER)):
+    for who, acct in (("caller", CALLER), ("providerA", PA), ("providerB", PB), ("mid", MP), ("trusted", TP), ("treasury", OWNER)):
         view(f"creditOf({who})", "creditOf(address,address)", ["address", "address"], [token, acct.address])
+    view("totalCredit(OUSD)", "totalCredit(address)", ["address"], [token])
     add("view: OUSD.balanceOf(settlement)", RELAYER.address, OUSD, call_data("balanceOf(address)", ["address"], [proxy]))
     add("view: OUSD.balanceOf(caller)", RELAYER.address, OUSD, call_data("balanceOf(address)", ["address"], [CALLER.address]))
 
@@ -491,8 +598,14 @@ def main():
                 "TrustedWindowPassed": sel("TrustedWindowPassed()").hex(),
                 # SettlementRejected(jobKey, reason): the reason is the last word of the error data.
                 "EvidenceContradicts": rejected, "TrustedAnswerLate": rejected, "TrustedAnswerPosted": rejected,
+                "MidAnswerLate": rejected, "MidAnswerPosted": rejected, "FlatFeeAboveMax": rejected,
+                "AccountCapExceeded": sel("AccountCapExceeded(uint256,uint256)").hex(),
+                "TotalCapExceeded": sel("TotalCapExceeded(uint256,uint256)").hex(),
             }
-            reason = {"EvidenceContradicts": 17, "TrustedAnswerLate": 18, "TrustedAnswerPosted": 19}.get(expected)
+            reason = {
+                "EvidenceContradicts": 17, "TrustedAnswerLate": 18, "TrustedAnswerPosted": 19,
+                "MidAnswerLate": 24, "MidAnswerPosted": 25, "FlatFeeAboveMax": 26,
+            }.get(expected)
             if reason is not None and not json.dumps(row["error"]).rstrip('"}').endswith(f"{reason:064x}"):
                 row["UNEXPECTED"] = True
                 ok = False
@@ -514,14 +627,30 @@ def main():
 
     opened2 = [l for l in res[n_open - 1]["logs"] if l["address"].lower() == RESERVE]
     parity["expiringNonceHash_same_in_second_simulation"] = opened2[0]["data"] == opened[0]["data"]
-    credits = {k: ret(f"view: creditOf({k})") for k in ("caller", "providerA", "providerB", "trusted", "treasury")}
+    credits = {k: ret(f"view: creditOf({k})") for k in ("caller", "providerA", "providerB", "mid", "trusted", "treasury")}
     balance = ret("view: OUSD.balanceOf(settlement)")
     parity["sum_of_credits_equals_token_balance"] = sum(credits.values()) == balance
-    # 60 in; channel 1: 20 deposited, 12 pulled, 8 refunded by closeChannel; channel 2: 20 deposited,
+    parity["totalCredit_equals_token_balance"] = ret("view: totalCredit(OUSD)") == balance
+    # The capped voucher inside the non-strict batch: one PullRejected, no Pulled, ten JobSettled.
+    topics = [l["topics"][0] for l in res[n_capped_batch]["logs"] if l["address"].lower() == proxy.lower()]
+    count = lambda sig: topics.count("0x" + keccak(text=sig).hex())
+    job_settled = "JobSettled(bytes32,address,address,address,address,address,address,bytes32,bytes32,bytes32,uint256,uint256,uint256)"
+    parity["capped_pull_in_batch_rejected_and_jobs_settled_as_expected"] = (
+        count("PullRejected(address,address,uint256)") == 1 and count("Pulled(address,address,uint256,uint256)") == 0
+        and count(job_settled) == 10
+    )
+    # The flat-fee job's event: the last data word is the flat fee, and the fee in the result word
+    # (bits 196..255) is the percentage fee of an agreed job (446) plus it.
+    flat_log = [l for l in res[n_flat_job]["logs"] if l["topics"][0] == "0x" + keccak(text=job_settled).hex()][0]
+    words = bytes.fromhex(flat_log["data"][2:])
+    parity["flat_fee_in_event_as_expected"] = (
+        int.from_bytes(words[-32:], "big") == FLAT_FEE and int.from_bytes(words[8 * 32:9 * 32], "big") >> 196 == 446 + FLAT_FEE
+    )
+    # 60 in; channel 1: 20 deposited, 13 pulled, 7 refunded by closeChannel; channel 2: 20 deposited,
     # 3 pulled in the grace period, 17 refunded by the unilateral withdraw; 1 deposited directly.
     # The caller's transactions pay their gas fee in a stablecoin, which the simulation deducts from
     # the same balance, so the balance is a little below the expected figure.
-    shortfall = 60_000_000 - 12_000_000 - 3_000_000 - 1_000_000 - ret("view: OUSD.balanceOf(caller)")
+    shortfall = 60_000_000 - 13_000_000 - 3_000_000 - 1_000_000 - ret("view: OUSD.balanceOf(caller)")
     parity["caller_fee_units_deducted_in_simulation"] = shortfall
     parity["caller_token_balance_as_expected"] = 0 <= shortfall < 20_000
 

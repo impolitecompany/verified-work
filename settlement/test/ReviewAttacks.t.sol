@@ -95,8 +95,10 @@ contract ReviewAttacksTest is SettlementTest {
         _post(posted, ANSWER, OTHER);
         // A second answer by the same trusted key, never posted.
         WorkSettlement.Settlement memory other = _build(a, ANSWER, OTHER, OTHER);
+        // It is rejected before the window ends and after it: the answer on record is the answer.
+        _expectReject(other, WorkSettlement.Reason.TrustedAnswerPosted);
         _afterTrustedWindow();
-        _expectReject(other, WorkSettlement.Reason.TrustedAnswerLate);
+        _expectReject(other, WorkSettlement.Reason.TrustedAnswerPosted);
         ws.settle(posted);
         assertEq(_credit(pa), NET_A);
     }
@@ -153,13 +155,13 @@ contract ReviewAttacksTest is SettlementTest {
         vm.prank(owner);
         ws.setPaused(true);
         ws.postTrustedAnswer(a, PRICE_T, cA, cB, ANSWER, sig);
-        (,, bytes32 postedT) = ws.postedEvidence(jobKey);
+        (,,, bytes32 postedT) = ws.postedEvidence(jobKey);
         assertTrue(postedT != bytes32(0));
         vm.prank(owner);
         ws.setPaused(false);
         ws.settle(_build(a, ANSWER, OTHER, ANSWER));
         ws.clearEvidence(a);
-        (,, postedT) = ws.postedEvidence(jobKey);
+        (,,, postedT) = ws.postedEvidence(jobKey);
         assertEq(postedT, bytes32(0));
     }
 
@@ -205,7 +207,7 @@ contract ReviewAttacksTest is SettlementTest {
         bytes memory commitSigA = _sig(aPk, _commitDigest(jobKey, pa, PRICE_A, cA));
         vm.prank(pb);
         ws.postReveal(a, PRICE_B, OTHER, _saltB(jobKey), PRICE_A, cA, revealSig, secondCommitSigB, commitSigA);
-        (, bytes32 postedB,) = ws.postedEvidence(jobKey);
+        (, bytes32 postedB,,) = ws.postedEvidence(jobKey);
         assertEq(postedB, cOther);
         _afterRevealDeadline();
         // The evidence is about another commitment than the one this settlement uses for B: ignored.

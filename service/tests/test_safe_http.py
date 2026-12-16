@@ -238,8 +238,8 @@ def test_rebinding_between_registration_and_use_is_refused_on_every_kind_of_call
 
     client = world.relayer._client(row.endpoint)
     auth = JobAuthorization(
-        key("caller").address, 1, TOKEN, world.node.address, key("b").address, key("t").address, bytes(32), bytes(32),
-        10, 10, 10, 200, 100, 2_000_000_000, 2_000_000_100,
+        key("caller").address, 1, TOKEN, world.node.address, key("b").address, key("m").address, key("t").address,
+        bytes(32), bytes(32), 10, 10, 10, 10, 200, 0, 100, 2_000_000_000, 2_000_000_100,
     )  # fmt: skip
     commit = CommitReply(bytes(32), 1, b"\x01" * 32, b"\x02" * 65)
     calls = {
@@ -248,6 +248,7 @@ def test_rebinding_between_registration_and_use_is_refused_on_every_kind_of_call
         "commit": lambda: client.commit(auth, b"\x00" * 65, "q", "arith"),
         "reveal": lambda: client.reveal(bytes(32), commit),
         "trusted": lambda: client.trusted(auth, b"\x00" * 65, "q", "arith", commit, commit),
+        "mid": lambda: client.mid(auth, b"\x00" * 65, "q", "arith", commit, commit),
     }
     client.settled(bytes(32))  # best effort by design: it swallows the failure, and still sends nothing
     for name, call in calls.items():

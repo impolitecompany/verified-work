@@ -103,13 +103,20 @@ def test_without_send_every_step_is_simulated_and_nothing_is_sent_or_changed(tmp
     assert report["mode"] == "simulated" and report["transactions_sent"] == 0
     assert all(t["status"] == "simulated" and t["tx_hash"] is None for t in report["transactions"])
     functions = [t["function"] for t in report["transactions"]]
-    assert functions[:5] == ["setTrustedProvider", "setTrustedProvider", "open", "lock", "pull"]
+    assert functions[:5] == ["setMidProvider", "setTrustedProvider", "open", "lock", "pull"]
     assert functions.count("pullAndSettleBatch") == 1 and "settleBatch" in functions and functions[-1] == "closeChannel"
     assert functions.count("withdraw") >= 3
     # Five requests: two agree, two are decided by the middle provider, one goes on to the trusted provider.
     assert report["request_status"] == {"agreed": 2, "resolved": 3, "no_answer": 0} and report["correct_answers"] == 5
     assert report["outcomes"] == {"agreed": 2, "decided_by_middle": 2, "decided_by_trusted": 1, "unresolved": 0}
-    assert report["jobs"] == {"run": 6, "settled": 5, "superseded": 1, "abandoned": 0, "left_queued": 0}
+    # One job per request: nothing is dropped on the way up the ladder, and no provider's watcher had to act.
+    assert report["jobs"] == {"run": 5, "settled": 5, "abandoned": 0, "left_queued": 0}
+    assert report["watcher_alerts"] == [] and report["evidence_posts"] == []
+    assert "watcher alerts: 0" in printed.out and "in 1 word(s) of the contract's nonce bitmap" in printed.out
+    nonces = report["nonces"]
+    assert nonces == list(range(nonces[0], nonces[0] + 5)) and nonces[0] % 256 == 0
+    assert report["caller_withdrawal"]["status"] == "deferred" and not report["caller_withdrawal"]["lock_from_an_earlier_run"]
+    assert "final withdrawal is deferred" in printed.out
     gas = report["settlement_gas"]
     assert gas["jobs"] == 5 and gas["gas_per_job"] == gas["gas"] // 5 and gas["transactions"] == 3
     reconciliation = report["reconciliation"]
@@ -135,22 +142,85 @@ def test_with_send_the_same_steps_are_signed_sent_and_reconcile_exactly(tmp_path
     # The contract's own books after the run, against the report.
     mirror, reconciliation = world.node.state.mirror, report["reconciliation"]
     assert reconciliation["exact"] and len(mirror.events) == 5 == report["jobs"]["settled"]
-    assert mirror.is_trusted_provider(world.address["middle"]) and mirror.is_trusted_provider(world.address["trusted"])
+    # Two separate allowlists: the middle provider is on the mid one only, the trusted provider on the trusted one only.
+    assert mirror.is_mid_provider(world.address["middle"]) and mirror.is_trusted_provider(world.address["trusted"])
+    assert not mirror.is_trusted_provider(world.address["middle"]) and not mirror.is_mid_provider(world.address["trusted"])
+    assert [int(event.outcome) for event in mirror.events].count(3) == 2  # MidDecided, on the contract's books
     charged = sum(event.charged for event in mirror.events)
     assert reconciliation["charged_to_caller"] == charged
     for role in ("low1", "low2", "low3", "middle", "trusted"):
         mine = world.address[role]
-        earned = sum(
-            event.paid(mine) for event in mirror.events if mine in (event.provider_a, event.provider_b, event.trusted_provider)
-        )
-        assert mirror.credit_of(OUSD, world.address[role]) == 0  # withdrawn
-        assert world.node.balance(OUSD, world.address[role]) == before[role] + earned
+        earned = sum(event.paid(mine) for event in mirror.events)
+        # Withdrawn but for one unit: a credit slot left at zero is a new slot again at the next payment.
+        assert mirror.credit_of(OUSD, world.address[role]) == min(earned, 1)
+        assert world.node.balance(OUSD, world.address[role]) == before[role] + earned - min(earned, 1)
     assert mirror.credit_of(OUSD, world.address["owner"]) == reconciliation["fee_to_treasury"] > 0
     pulled = reconciliation["pulled_into_credit"]
     assert mirror.credit_of(OUSD, world.address["caller"]) == pulled - charged == reconciliation["caller_credit_left_in_contract"]
     assert world.node.balance(OUSD, world.address["caller"]) == before["caller"] - pulled  # the rest of the deposit came back
     assert mirror._channels == {} and reconciliation["refunded_at_close"] == 50_000
     assert mirror.locked_until(OUSD, world.address["caller"]) == reconciliation["caller_credit_locked_until"]
+
+
+def test_a_second_run_keeps_the_callers_lock_and_defers_its_final_withdrawal(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A caller whose credit is still locked from an earlier run: `lock` could only extend that lock, and
+    the caller cannot withdraw. The run keeps the lock, says so, and defers the caller's final withdrawal."""
+    world = World(tmp_path)
+    assert world.run("--send", prompts=("all agree", "middle decides")) == 0
+    mirror = world.node.state.mirror
+    first = world.report()
+    locked = mirror.locked_until(OUSD, world.address["caller"])
+    left = mirror.credit_of(OUSD, world.address["caller"])
+    assert left > 0 and first["caller_withdrawal"] == {
+        "status": "deferred", "credit_left": left, "locked_until": locked, "lock_from_an_earlier_run": False,
+    }  # fmt: skip
+    capsys.readouterr()
+    # The earlier lock reaches further than this run needs (the owner's allowlistings are in place too).
+    mirror._account(OUSD, world.address["caller"]).locked_until = locked + 5 * 86_400
+    sent = len(world.node.sent)
+    assert world.run("--send", prompts=("all agree", "trusted decides")) == 0
+    printed = capsys.readouterr().out
+    assert "already locked until" in printed and "(a lock from an earlier run)" in printed and "RECONCILIATION EXACT" in printed
+    report = world.report()
+    functions = [t["function"] for t in report["transactions"]]
+    assert "lock" not in functions and "setMidProvider" not in functions and "setTrustedProvider" not in functions
+    assert len(world.node.sent) - sent == len(functions)
+    mirror = world.node.state.mirror
+    assert mirror.locked_until(OUSD, world.address["caller"]) == locked + 5 * 86_400  # untouched
+    withdrawal = report["caller_withdrawal"]
+    assert withdrawal["status"] == "deferred" and withdrawal["lock_from_an_earlier_run"]
+    assert withdrawal["credit_left"] == mirror.credit_of(OUSD, world.address["caller"]) > left
+    assert report["reconciliation"]["exact"] and report["watcher_alerts"] == []
+    # A new database starts its nonces above anything an older one used, never on a used nonce.
+    assert min(report["nonces"]) > max(first["nonces"])
+    # A provider paid in the first run kept its credit slot alive with one unit, and still holds exactly that.
+    paid_first = [role for role in ("low1", "low2", "low3", "middle") if first["reconciliation"]["rows"] and any(
+        row["party"] == role and row["token_change"] > 0 for row in first["reconciliation"]["rows"])]  # fmt: skip
+    assert paid_first and all(mirror.credit_of(OUSD, world.address[role]) == 1 for role in paid_first)
+
+
+def test_a_flat_fee_is_reconciled_to_the_unit_and_deposit_caps_stop_the_run_before_anything_is_sent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = World(tmp_path)
+    world.node.state.mirror.set_flat_fee(2_500)
+    assert world.run("--send", prompts=("all agree", "middle decides", "trusted decides")) == 0
+    mirror = world.node.state.mirror
+    printed = capsys.readouterr().out
+    assert "flat fee 0.002500 per job" in printed and "RECONCILIATION EXACT" in printed
+    assert [event.flat_fee for event in mirror.events] == [2_500] * 3
+    reconciliation = world.report()["reconciliation"]
+    assert reconciliation["fee_to_treasury"] == sum(event.fee for event in mirror.events) > 7_500
+    assert reconciliation["charged_to_caller"] == sum(event.charged for event in mirror.events)
+    # A cap on what one account may hold, below what a run brings in: nothing is sent, and the message says what fits.
+    other = World(tmp_path / "capped") if (tmp_path / "capped").mkdir() is None else None
+    assert other is not None
+    other.node.state.mirror.set_trusted_provider(other.address["trusted"], True)
+    other.node.state.mirror.set_mid_provider(other.address["middle"], True)
+    other.node.state.mirror.set_caps(10_000, 0)
+    assert other.run("--send") == 1 and other.node.sent == []
+    error = capsys.readouterr().err
+    assert "deposit caps leave room for 0.010000" in error and "setCaps" in error
 
 
 def test_gas_fees_paid_in_the_payment_token_are_accounted_for_exactly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -174,6 +244,8 @@ def test_a_missing_reveal_waits_for_the_deadline_and_the_watcher_posts_the_revea
     # never revealed, so the job could not be settled before then.
     (post,) = report["evidence_posts"]
     assert post["ok"] and post["function"] == "postReveal" and post["tx_hash"] in [tx["hash"] for tx in world.node.sent]
+    (alert,) = report["watcher_alerts"]  # the one case in which a watcher must act: the job cannot settle sooner
+    assert alert["function"] == "postReveal"
     assert any(t["function"] == "postReveal" and t["status"] == "sent" for t in report["transactions"])
     assert "wait for their reveal deadline" in capsys.readouterr().out
 

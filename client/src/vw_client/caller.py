@@ -1,14 +1,14 @@
 """The caller side of the market: what to sign, and how to check what was settled.
 
 This SDK opens nothing on-chain and sends no transaction. It produces the EIP-712 documents a
-wallet signs (a JobAuthorization per job, a channel voucher to fund them), signs them when given a
+wallet signs (one JobAuthorization per request, a channel voucher to fund them), signs them when given a
 key, and verifies that the settlement recorded for a job is the one the caller authorized.
 
     account = CallerAccount(Signer(key), Domain(chain_id, settlement_address))
-    proposal = market.propose(prompt, task_class, budget)          # the relayer picks the pair
-    for auth in proposal.authorizations:
-        account.check(auth, prompt=prompt, budget=budget, ...)      # never sign what was not asked for
-    receipt = market.answer(proposal, [account.sign(auth) for auth in proposal.authorizations])
+    proposal = market.propose(prompt, task_class, budget)          # the relayer picks the pair and the rungs
+    auth = proposal.authorization                                   # one job per request
+    account.check(auth, prompt=prompt, budget=budget, ...)          # never sign what was not asked for
+    receipt = market.answer(proposal, account.sign(auth))
     verify_settlement(auth, event)                                  # against the JobSettled event
 
 Funding is a TIP-1034 channel whose payee is the settlement contract; opening it and calling `lock`
@@ -27,6 +27,7 @@ from .model import Address
 from .settlement import (
     FLAG_MATCHED_A,
     FLAG_MATCHED_B,
+    FLAG_MID_MATCHED,
     ZERO32,
     Domain,
     JobAuthorization,
@@ -41,13 +42,14 @@ from .settlement import (
 from .settlement_backend import RESERVE_ADDRESS, ChannelDescriptor, voucher_digest
 
 JOB_SETTLED_TOPIC = keccak256(
-    b"JobSettled(bytes32,address,address,address,address,address,bytes32,bytes32,bytes32,uint256)"
+    b"JobSettled(bytes32,address,address,address,address,address,address,bytes32,bytes32,bytes32,uint256,uint256,uint256)"
 )
 _AMOUNT_MASK = (1 << 60) - 1
 
 
 def pack_result(event: JobSettled) -> int:
-    """The `result` word of a `JobSettled` event, as the contract packs it."""
+    """The `result` word of a `JobSettled` event, as the contract packs it. The amount paid to the mid
+    provider is not in the word: it is the event's own `paidMid` field."""
     return (
         int(event.outcome) | event.flags << 8 | event.paid_a << 16 | event.paid_b << 76
         | event.paid_trusted << 136 | event.fee << 196
@@ -123,6 +125,7 @@ class CallerAccount:
         budget: int,
         max_fee_bps: int,
         latest_expiry: int,
+        max_flat_fee: int = 0,
         used_nonces: Sequence[int] = (),
     ) -> None:
         """Raises unless `auth` is a job this caller asked for, within what it allowed. A relayer
@@ -140,12 +143,19 @@ class CallerAccount:
             problems.append("has a larger budget")
         if auth.max_fee_bps > max_fee_bps:
             problems.append("allows a larger fee")
+        if auth.max_flat_fee > max_flat_fee:
+            problems.append("allows a larger flat fee")
         if auth.expiry > latest_expiry or auth.reveal_deadline >= auth.expiry:
             problems.append("stays valid too long")
         if auth.nonce in used_nonces:
             problems.append("reuses a nonce")
-        if len({auth.caller, auth.provider_a, auth.provider_b, auth.trusted_provider}) != 4:
-            problems.append("does not name four distinct parties")
+        parties = [auth.caller, auth.provider_a, auth.provider_b, auth.trusted_provider]
+        if auth.has_mid:
+            parties.append(auth.mid_provider)
+        elif auth.max_price_mid:
+            problems.append("prices a mid provider it does not name")
+        if len(set(parties)) != len(parties):
+            problems.append("does not name distinct parties")
         if problems:
             raise CallerError("the proposed authorization " + ", ".join(problems))
 
@@ -159,16 +169,32 @@ def verify_settlement(auth: JobAuthorization, event: JobSettled, *, answer: str 
     """
     if event.job_key != auth.job_key():
         raise CallerError("the event is for another job")
-    expected = (auth.caller, auth.token, auth.provider_a, auth.provider_b, auth.trusted_provider, auth.task_class, auth.spec_hash)
-    found = (event.caller, event.token, event.provider_a, event.provider_b, event.trusted_provider, event.task_class, event.spec_hash)
+    expected = (
+        auth.caller, auth.token, auth.provider_a, auth.provider_b, auth.mid_provider, auth.trusted_provider,
+        auth.task_class, auth.spec_hash,
+    )  # fmt: skip
+    found = (
+        event.caller, event.token, event.provider_a, event.provider_b, event.mid_provider, event.trusted_provider,
+        event.task_class, event.spec_hash,
+    )  # fmt: skip
     if expected != found:
         raise CallerError("the event does not match the authorization")
     if event.charged > auth.budget:
         raise CallerError("the job was charged more than its budget")
+    if event.flat_fee > auth.max_flat_fee or event.flat_fee > event.fee:
+        raise CallerError("the job was charged a larger flat fee than its authorization allows")
+    if event.outcome is Outcome.UNRESOLVED and event.flat_fee:
+        raise CallerError("an unresolved job must cost nothing")
     if event.outcome is Outcome.UNRESOLVED and (event.charged or event.final_hash != ZERO32):
         raise CallerError("an unresolved job must cost nothing")
     if event.outcome is Outcome.AGREED and event.flags & (FLAG_MATCHED_A | FLAG_MATCHED_B) != (FLAG_MATCHED_A | FLAG_MATCHED_B):
         raise CallerError("an agreed job must have two matching answers")
+    if event.outcome is Outcome.MID_DECIDED:
+        low_cost_matched = event.flags & (FLAG_MATCHED_A | FLAG_MATCHED_B)
+        if not auth.has_mid or event.flags & FLAG_MID_MATCHED == 0 or not low_cost_matched:
+            raise CallerError("a job decided by the mid provider needs its answer and an equal low-cost answer")
+    if event.paid_mid and (not auth.has_mid or event.flags & FLAG_MID_MATCHED == 0):
+        raise CallerError("a mid provider was paid without a matching mid answer")
     if answer is not None and answer_hash(answer) != event.final_hash:
         raise CallerError("the answer given is not the answer that was settled")
 
@@ -179,27 +205,28 @@ def decode_job_settled(log: Mapping[str, Any]) -> JobSettled:
     if len(topics) != 3 or topics[0] != JOB_SETTLED_TOPIC:
         raise CallerError("not a JobSettled log")
     data = from_hex(log["data"])
-    if len(data) != 8 * 32:
+    if len(data) != 11 * 32:
         raise CallerError("unexpected JobSettled data length")
     words = [data[i : i + 32] for i in range(0, len(data), 32)]
 
     try:
-        outcome, flags, paid_a, paid_b, paid_trusted, fee = unpack_result(int.from_bytes(words[7], "big"))
+        outcome, flags, paid_a, paid_b, paid_trusted, fee = unpack_result(int.from_bytes(words[8], "big"))
     except ValueError:
         raise CallerError("unknown outcome in a JobSettled log") from None
     return JobSettled(
         job_key=topics[1], caller=topics[2][12:], token=words[0][12:], provider_a=words[1][12:],
-        provider_b=words[2][12:], trusted_provider=words[3][12:], task_class=words[4], spec_hash=words[5],
-        final_hash=words[6], outcome=outcome, flags=flags, paid_a=paid_a, paid_b=paid_b,
-        paid_trusted=paid_trusted, fee=fee,
+        provider_b=words[2][12:], mid_provider=words[3][12:], trusted_provider=words[4][12:], task_class=words[5],
+        spec_hash=words[6], final_hash=words[7], outcome=outcome, flags=flags, paid_a=paid_a, paid_b=paid_b,
+        paid_mid=int.from_bytes(words[9], "big"), paid_trusted=paid_trusted, fee=fee,
+        flat_fee=int.from_bytes(words[10], "big"),
     )  # fmt: skip
 
 
 def encode_job_settled(event: JobSettled, address: Address) -> dict[str, Any]:
     """The log object `decode_job_settled` reads; for tests and for backends that keep events."""
     values = (
-        event.token, event.provider_a, event.provider_b, event.trusted_provider, event.task_class, event.spec_hash,
-        event.final_hash, pack_result(event),
+        event.token, event.provider_a, event.provider_b, event.mid_provider, event.trusted_provider, event.task_class,
+        event.spec_hash, event.final_hash, pack_result(event), event.paid_mid, event.flat_fee,
     )  # fmt: skip
     return {
         "address": to_hex(address),

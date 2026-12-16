@@ -5,13 +5,18 @@
 
 What it does: starts a relayer and five reference providers on localhost that answer from the recorded
 model calls (three low-cost models, a middle rung, a trusted provider); prepares the chain (the owner
-allowlists the middle and the trusted provider, the caller opens an MPP channel that pays the contract
-and locks its credit, the relayer pulls a first voucher); runs N recorded tasks through the full signed
-protocol with the three-rung ladder; submits the settlements in batches (`pullAndSettleBatch` for the
-batch that carries a voucher, `settleBatch` for the others); reads the `JobSettled` events back; has
-the providers withdraw what they earned and the caller close the channel; and prints the gas of every
-transaction, the gas per job, the outcome counts and a reconciliation of every balance, which must be
-exact.
+puts the middle provider on the contract's mid allowlist with `setMidProvider` and the trusted one on
+its trusted allowlist with `setTrustedProvider`, each only if it is not there yet; the caller opens an
+MPP channel that pays the contract and locks its credit, or keeps a lock it already has; the relayer
+pulls a first voucher); runs N recorded tasks through the full signed protocol, one job per task with
+the contract's three-rung ladder (the pair; else the mid provider; else the trusted provider); submits
+the settlements in batches (`pullAndSettleBatch` for the batch that carries a voucher, `settleBatch`
+for the others), each batch soon enough that no provider's watcher has to act; reads the `JobSettled`
+events back; has the providers withdraw what they earned (all but one unit, which keeps their credit
+slot alive) and the caller close the channel; and prints the gas of every transaction, the gas per
+job, the outcome counts, the watcher alerts and a reconciliation of every balance, which must be exact.
+The caller's credit that is left stays in the contract until its lock ends: that withdrawal is
+deferred, and the report says so.
 
 WITHOUT `--send` NOTHING IS SENT. Every transaction is executed by the node in `eth_simulateV1`, on
 top of the ones simulated before it, so a later step sees what an earlier one did; reads go through
@@ -293,6 +298,8 @@ class Chain:
                 if int(result["status"], 16) != 1:
                     raise self._revert(result)
                 return str(result["gasUsed"])
+        if method in ("eth_blockNumber", "eth_getLogs"):
+            return self._rpc(method, params)  # reads of what is really on the chain
         raise RunError(f"refused: the settlement backend asked the node for {method}")
 
     # -- transactions --
@@ -485,7 +492,7 @@ class Run:
             accounts = ephemeral_accounts()
             self.notes.append(
                 "keys: made up for this process (--ephemeral-keys), so reading and decrypting the Foundry keystores was "
-                "not exercised; the contract owner is impersonated inside the simulation for setTrustedProvider and as "
+                "not exercised; the contract owner is impersonated inside the simulation for the allowlists and as "
                 "the relayer's sender"
             )
         else:
@@ -504,6 +511,7 @@ class Run:
         self.workload = workload if workload is not None else recorded_workload(args.tasks, args.seed)
         self.events: dict[bytes, JobSettled] = {}
         self.alerts: list[tuple[str, WatchAlert]] = []
+        self.alerts_raised: list[dict[str, Any]] = []  # every watcher alert of the run: none in a normal one
         self.evidence_posts: list[dict[str, Any]] = []
         self.servers: list[tuple[Any, Any]] = []
         self.nodes: dict[str, ProviderNode] = {}
@@ -535,11 +543,16 @@ class Run:
         self.trusted_window = self.reader.trusted_window()
         self.treasury = self.chain.read(contract, selector("treasury()"))[12:32]
         owner = self.chain.read(contract, selector("owner()"))[12:32]
-        missing = [role for role in ("middle", "trusted") if not self.reader.is_trusted_provider(self.address[role])]
+        # Two separate allowlists: the middle provider on the mid one, the trusted provider on the trusted one.
+        missing = []
+        if not self.reader.is_mid_provider(self.address["middle"]):
+            missing.append(("middle", "setMidProvider"))
+        if not self.reader.is_trusted_provider(self.address["trusted"]):
+            missing.append(("trusted", "setTrustedProvider"))
         if missing and owner != self.address["owner"]:
             raise RunError(
-                f"{', '.join(missing)} must be allowlisted and the owner account given is not the contract owner "
-                f"({to_hex(owner)})"
+                f"{', '.join(role for role, _ in missing)} must be allowlisted and the owner account given is not the "
+                f"contract owner ({to_hex(owner)})"
             )
         self.to_allowlist = missing
 
@@ -573,7 +586,7 @@ class Run:
         for role, model in models.items():
             node = ProviderNode(
                 signer=self.signers[role], domain=domain, token=self.token, task_classes=classes,
-                roles=("trusted",) if role in ("middle", "trusted") else ("low_cost",), family=work.families[model],
+                roles={"middle": ("mid",), "trusted": ("trusted",)}.get(role, ("low_cost",)), family=work.families[model],
                 access=RecordedAccess(work.answers[model]), bid=StandingBid(self.fee_bps, work.mean_cost[model]),
                 clock=clock, outcome_source=self.events.get, funds_check=JobCheck(self.reader),
                 limits=Limits(new_jobs_per_minute=10_000, max_open_exposure=10**12, max_open_jobs=10**6),
@@ -587,12 +600,23 @@ class Run:
         self.budget: int = int(self.args.budget) or math.ceil(worst * 1.5 / 1000) * 1000
         if self.budget < worst:
             raise RunError(f"--budget {self.budget} is below what a job can cost at the providers' bids ({worst})")
-        # Two jobs can be open per task (the ladder), and a dropped first job stays open until it expires.
-        self.credit_needed = self.budget * (2 * len(work.tasks) + 1)
+        # One job per task, each backed with its whole budget until it settles; one budget to spare.
+        self.credit_needed = self.budget * (len(work.tasks) + 1)
         self.deposit: int = int(self.args.deposit) or self.credit_needed + int(self.args.refund_margin)
         if self.deposit < self.credit_needed:
             raise RunError(f"--deposit {self.deposit} is below the credit this run needs ({self.credit_needed})")
         self.first_voucher = self.credit_needed - min(1000, self.credit_needed // 2)
+        # The contract's caps on money coming in: a voucher that does not fit is refused whole, so the run
+        # is stopped here, before anything is sent, with what would fit.
+        self.flat_fee = self.reader.flat_fee()
+        limits = self.relayer.deposit_limits(self.address["caller"])
+        if limits["room"] is not None and self.credit_needed > limits["room"]:
+            raise RunError(
+                f"this run would bring {units(self.credit_needed)} into the contract for the caller, but its deposit caps "
+                f"leave room for {units(limits['room'])} (per account {limits['max_credit_per_account']}, per token "
+                f"{limits['max_total_per_token']}; the caller holds {units(limits['credit'])}, all accounts "
+                f"{units(limits['total_credit'])}): run fewer --tasks, or have the owner raise the caps (setCaps)"
+            )
 
     def _alert_sink(self, role: str) -> Callable[[WatchAlert], None]:
         def sink(alert: WatchAlert) -> None:
@@ -629,9 +653,9 @@ class Run:
     def allowlist(self) -> None:
         from eth_abi.abi import encode
 
-        for role in self.to_allowlist:
-            data = selector("setTrustedProvider(address,bool)") + encode(["address", "bool"], [to_hex(self.address[role]), True])
-            self.chain.transact("owner", f"owner: allowlist the {role} provider", self.contract, data, function="setTrustedProvider")
+        for role, function in self.to_allowlist:
+            data = selector(f"{function}(address,bool)") + encode(["address", "bool"], [to_hex(self.address[role]), True])
+            self.chain.transact("owner", f"owner: {function} for the {role} provider", self.contract, data, function=function)
 
     def prepare(self) -> None:
         from eth_abi.abi import encode
@@ -660,11 +684,16 @@ class Run:
         self.channel_id = log["topics"][1]
         # The credit must stay put until the last job of this run can no longer be settled.
         needed = chain.now() + self.args.run_seconds + self.args.reveal_window + self.trusted_window + SETTLE_GRACE + 300
+        # A lock left by an earlier run is kept: `lock` can only extend one, and one that already reaches
+        # far enough needs nothing.
         self.locked_until = self.reader.locked_until(self.token, caller)
+        self.lock_found = self.locked_until if self.locked_until > chain.now() else 0
         if self.locked_until < needed:
             data = selector("lock(address,uint256)") + encode(["address", "uint256"], [to_hex(self.token), needed])
             chain.transact("caller", "caller: lock its credit", self.contract, data, function="lock")
             self.locked_until = needed
+        elif self.lock_found:
+            self.say(f"  caller: credit already locked until unix time {self.locked_until} by an earlier run; lock kept")
         self.send_voucher(self.first_voucher, "relayer: pull the first voucher")
 
     def sign_voucher(self, cumulative: int) -> bytes:
@@ -677,7 +706,13 @@ class Run:
         accepted = relayer.accept_voucher(self.descriptor, cumulative, self.sign_voucher(cumulative))
         batch = next(b for b in relayer.db.batches(unsent_only=True) if b["id"] == accepted["batch"])
         record = self.chain.transact("owner", label, self.contract, from_hex(batch["transaction"]["data"]), function="pull")
-        relayer.confirm(batch["id"], self.hash_of(record), lambda auth: None)
+        relayer.confirm(batch["id"], self.hash_of(record), lambda auth: None, pulled=self.did_pull)
+
+    @staticmethod
+    def did_pull(_tx_hash: str, _voucher: Any) -> bool:
+        """The relayer asks whether a voucher was redeemed before it records the batch as sent. Here the
+        `pull` was executed just before, by `Chain.transact`, which raises unless it succeeded."""
+        return True
 
     def hash_of(self, record: TxRecord) -> str:
         """The transaction hash, or for a simulated transaction a stand-in that is no hash of anything
@@ -700,15 +735,16 @@ class Run:
         flushed = relayer.flush(limit)
         for posted in flushed.get("posted", []):
             if posted.get("transaction"):
-                self.post_evidence("owner", "relayer: postTrustedAnswer (trusted window about to end)", self.contract,
-                                   from_hex(posted["transaction"]["data"]), "postTrustedAnswer", posted["batch"])  # fmt: skip
+                function = str(posted.get("function", "postTrustedAnswer"))
+                self.post_evidence("owner", f"relayer: {function} (answer window about to end)", self.contract,
+                                   from_hex(posted["transaction"]["data"]), function, posted["batch"])  # fmt: skip
         transaction = flushed.get("transaction")
         if not transaction:
             if riding is not None:  # no job was due: redeem the voucher on its own
                 batch = next(b for b in relayer.db.batches(unsent_only=True) if b["id"] == riding)
                 record = self.chain.transact("owner", "relayer: pull the second voucher", self.contract,
                                              from_hex(batch["transaction"]["data"]), function="pull")  # fmt: skip
-                relayer.confirm(riding, self.hash_of(record), lambda auth: None)
+                relayer.confirm(riding, self.hash_of(record), lambda auth: None, pulled=self.did_pull)
             if flushed.get("error"):
                 raise RunError(f"the relayer could not build a batch: {flushed['error']}")
             return 0
@@ -747,6 +783,9 @@ class Run:
             entry |= {"ok": True, "gas_used": record.gas_used, "tx_hash": record.tx_hash}
             if batch is not None:
                 relayer.db.set_batch_hash(batch, self.hash_of(record))
+                job_key = next(b for b in relayer.db.batches() if b["id"] == batch)["transaction"].get("job_key")
+                if job_key:
+                    relayer.db.mark_posted(job_key)  # executed just above: on record
         except TxFailed as error:
             entry |= {"ok": False, "error": str(error)}
         self.evidence_posts.append(entry)
@@ -770,13 +809,24 @@ class Run:
         while self.alerts:
             role, alert = self.alerts.pop(0)
             self.say(f"  watcher: {role} asks for {alert.function}, {alert.deadline - alert.raised_at} s before its deadline")
+            self.alerts_raised.append(
+                {"provider": role, "function": alert.function, "job_key": to_hex(alert.job_key),
+                 "seconds_before_deadline": alert.deadline - alert.raised_at}
+            )  # fmt: skip
             self.post_evidence(role, f"{role}: {alert.function} (watcher duty)", alert.to, alert.data, alert.function)
 
     def run_tasks(self) -> None:
         relayer = self.relayer
         assert relayer is not None
-        pending = 0
+        pending, oldest = 0, 0
+        # A provider that revealed asks for postReveal halfway between its reveal and the reveal deadline
+        # (or five minutes before the deadline, if that is later). A batch is therefore submitted when it
+        # is full or when its oldest job has waited a quarter of the reveal window, whichever comes first,
+        # so that in a normal run every job is settled before any watcher has to act.
+        patience = max(1, self.args.reveal_window // 4)
         for index, task in enumerate(self.workload.tasks):
+            if pending == 0:
+                oldest = self.chain.now()
             try:
                 result = relayer.answer_custodial(
                     self.signers["caller"], task.prompt, task.task_class, self.budget, key_id=None, origin="operator"
@@ -786,7 +836,8 @@ class Run:
             except ApiError as error:
                 self.failed_requests.append(f"task {index + 1}: {error.code}: {error.message}")
             self.watchers()
-            if pending >= self.args.batch_size or index + 1 == len(self.workload.tasks):
+            last = index + 1 == len(self.workload.tasks)
+            if pending and (pending >= self.args.batch_size or last or self.chain.now() - oldest >= patience):
                 settled = self.settle_due(2 * self.args.batch_size + 2)
                 self.say(f"  {index + 1}/{len(self.workload.tasks)} tasks run, batch of {settled} jobs submitted")
                 pending = 0
@@ -810,18 +861,33 @@ class Run:
             node.refresh()
 
     def wind_down(self, before: Mapping[str, Mapping[str, int]]) -> dict[str, int]:
-        """Providers withdraw what they earned in this run; the caller closes the channel."""
+        """Providers withdraw what they earned in this run; the caller closes the channel.
+
+        A provider whose credit was zero before the run leaves one unit behind: a credit slot that goes
+        back to zero is a new slot again at its next payment, which on Tempo costs about 250,000 gas.
+        The caller's own leftover credit is not withdrawn here: it is locked (by this run, or by an
+        earlier one whose lock is still running) and `withdraw` fails until the lock ends."""
         from eth_abi.abi import encode
 
         withdrawn = {}
         for role in PROVIDER_ROLES:
             earned = self.credit(self.address[role]) - before[role]["credit"]
+            if earned > 0 and before[role]["credit"] == 0:
+                earned -= 1
             withdrawn[role] = max(earned, 0)
             if earned > 0:
                 data = selector("withdraw(address,uint256,address)") + encode(
                     ["address", "uint256", "address"], [to_hex(self.token), earned, to_hex(self.address[role])]
                 )
                 self.chain.transact(role, f"{role}: withdraw {units(earned)}", self.contract, data, function="withdraw")
+        left = self.credit(self.address["caller"])
+        self.caller_withdrawal = {
+            "status": "deferred", "credit_left": left, "locked_until": self.locked_until,
+            "lock_from_an_earlier_run": bool(self.lock_found and self.lock_found == self.locked_until),
+        }  # fmt: skip
+        self.say(
+            f"  caller: final withdrawal of {units(left)} deferred, its credit is locked until unix time {self.locked_until}"
+        )
         d = self.descriptor
         descriptor = (to_hex(d.payer), to_hex(d.payee), to_hex(d.operator), to_hex(d.token), d.salt,
                       to_hex(d.authorized_signer), d.expiring_nonce_hash)  # fmt: skip
@@ -852,7 +918,10 @@ class Run:
         paid = dict.fromkeys(PROVIDER_ROLES, 0)
         by_address = {self.address[role]: role for role in PROVIDER_ROLES}
         for event in events:
-            for provider, amount in ((event.provider_a, event.paid_a), (event.provider_b, event.paid_b), (event.trusted_provider, event.paid_trusted)):
+            for provider, amount in (
+                (event.provider_a, event.paid_a), (event.provider_b, event.paid_b), (event.mid_provider, event.paid_mid),
+                (event.trusted_provider, event.paid_trusted),
+            ):  # fmt: skip
                 if amount:
                     paid[by_address[provider]] += amount
         fees = self.fees_paid()
@@ -897,11 +966,12 @@ class Run:
             self.parties["treasury"] = self.treasury
         before = self.snapshot(self.parties)
         try:
-            self.allowlist()  # first: the relayer only lists trusted providers the contract allows
+            self.allowlist()  # first: the relayer only uses mid and trusted providers the contract allows
             self.start_market()
             self.say(
                 f"{len(self.workload.tasks)} tasks, budget {units(self.budget)} per job, channel deposit {units(self.deposit)}, "
-                f"credit pulled {units(self.credit_needed)}, fee {self.fee_bps} bps, trusted window {self.trusted_window} s"
+                f"credit pulled {units(self.credit_needed)}, fee {self.fee_bps} bps, flat fee {units(self.flat_fee)} per job, "
+                f"trusted window {self.trusted_window} s"
             )
             before["caller"]["token"] += self.fund_caller()
             self.prepare()
@@ -921,14 +991,13 @@ class Run:
 
     def report(self, before: Mapping[str, Mapping[str, int]], after: Mapping[str, Mapping[str, int]], withdrawn: Mapping[str, int]) -> dict[str, Any]:
         events = list(self.events.values())
-        middle, trusted = self.address["middle"], self.address["trusted"]
         outcomes = {
             "agreed": sum(e.outcome is Outcome.AGREED for e in events),
-            "decided_by_middle": sum(e.outcome is Outcome.ESCALATED and e.trusted_provider == middle for e in events),
-            "decided_by_trusted": sum(e.outcome is Outcome.ESCALATED and e.trusted_provider == trusted for e in events),
+            "decided_by_middle": sum(e.outcome is Outcome.MID_DECIDED for e in events),
+            "decided_by_trusted": sum(e.outcome is Outcome.ESCALATED for e in events),
             "unresolved": sum(e.outcome is Outcome.UNRESOLVED for e in events),
         }
-        attempts = [attempt for _, result in self.results for attempt in result.attempts]
+        attempts = [result.attempt for _, result in self.results]
         settlements = [t for t in self.chain.transactions if t.jobs]
         jobs = sum(t.jobs for t in settlements)
         gas = sum(t.gas_used for t in settlements)
@@ -945,13 +1014,14 @@ class Run:
                 ),
                 (
                     "gas figures are the simulation's gasUsed and include what Tempo charges for every account and "
-                    "storage slot that is new in this run (about 250,000 gas each: credit slots, token balances of "
-                    "accounts never funded, the nonce word), so they are above steady-state figures"
+                    "storage slot that is new in this run (about 250,000 gas each: credit slots of accounts never "
+                    "paid before, token balances of accounts never funded, one nonce word per 256 jobs), so they are "
+                    "above steady-state figures"
                 ),
             ]
             if self.evidence_posts:
                 self.notes.append(
-                    "evidence posts (postReveal, postTrustedAnswer) were each simulated on their own and not carried into "
+                    "evidence posts (postReveal, postMidAnswer, postTrustedAnswer) were each simulated on their own and not carried into "
                     "the later simulated steps, because they stop being valid when their deadline passes"
                 )
         if self.left_queued:
@@ -967,9 +1037,12 @@ class Run:
             "correct_answers": correct,
             "request_status": {s: sum(r.status == s for _, r in self.results) for s in ("agreed", "resolved", "no_answer")},
             "jobs": {
-                "run": len(attempts), "settled": len(events), "superseded": sum(a.status == "superseded" for a in attempts),
+                "run": len(attempts), "settled": len(events),
                 "abandoned": sum(a.status == "abandoned" for a in attempts), "left_queued": len(self.left_queued),
             },
+            "nonces": sorted(a.auth.nonce for a in attempts),
+            "watcher_alerts": self.alerts_raised,
+            "caller_withdrawal": self.caller_withdrawal,
             "outcomes": outcomes,
             "transactions": [t.to_json() for t in self.chain.transactions],
             "transactions_sent": self.chain.raw_sent,
@@ -991,6 +1064,12 @@ def print_report(report: Mapping[str, Any], say: Callable[[str], None]) -> None:
     say(f"requests: {report['request_status']}, {report['correct_answers']} of {report['requests_answered']} answers correct")
     say(f"jobs: {report['jobs']}")
     say(f"outcomes on-chain: {report['outcomes']}")
+    nonces = report["nonces"]
+    if nonces:
+        words = len({n >> 8 for n in nonces})
+        say(f"job nonces: {nonces[0]} to {nonces[-1]}, in {words} word(s) of the contract's nonce bitmap")
+    alerts = report["watcher_alerts"]
+    say(f"watcher alerts: {len(alerts)}" + ("" if not alerts else " (" + ", ".join(f"{a['provider']} {a['function']}" for a in alerts) + ")"))
     r = report["reconciliation"]
     say("")
     say(f"{'party':<10} {'token change':>14} {'expected':>14} {'credit change':>14} {'expected':>14}  exact")
@@ -1003,9 +1082,11 @@ def print_report(report: Mapping[str, Any], say: Callable[[str], None]) -> None:
         f"charged to the caller {r['charged_to_caller']} = paid to providers {r['paid_to_providers']} + fee {r['fee_to_treasury']}: "
         f"{'yes' if r['conservation'] else 'NO'}"
     )
+    w = report["caller_withdrawal"]
     say(
         f"caller credit left in the contract: {r['caller_credit_left_in_contract']} units, locked until unix time "
-        f"{r['caller_credit_locked_until']}; after that the caller can withdraw it"
+        f"{r['caller_credit_locked_until']}" + (" (a lock from an earlier run)" if w["lock_from_an_earlier_run"] else "")
+        + "; the caller's final withdrawal is deferred until then"
     )
     say(f"RECONCILIATION {'EXACT' if r['exact'] else 'FAILED'}")
     if report["requests_failed"]:
@@ -1040,7 +1121,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--budget", type=int, default=0, help="token units a job may cost at most (default: 1.5 x the worst case)")
     p.add_argument("--deposit", type=int, default=0, help="token units put into the channel (default: what the run needs)")
     p.add_argument("--refund-margin", type=int, default=50_000, help="deposit above the credit needed; refunded at close")
-    p.add_argument("--reveal-window", type=int, default=600, help="seconds from a job's proposal to its reveal deadline")
+    p.add_argument("--reveal-window", type=int, default=60, help="seconds from a job's proposal to its reveal deadline")
     p.add_argument("--run-seconds", type=int, default=1800, help="how long the run may take; the caller's lock covers it")
     p.add_argument("--max-wait", type=int, default=900, help="longest wait for a reveal deadline before leaving a job queued")
     p.add_argument("--rpc", default=DEFAULT_RPC)

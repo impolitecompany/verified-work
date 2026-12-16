@@ -3,7 +3,7 @@
 Everything that depends on the exact EIP-712 types, field order, commitment preimage, fee split or
 event layout of `settlement/src/WorkSettlement.sol` lives in this module, so a change to the
 contract is a change here. It was written against the contract source as it stood on 2026-12-15
-(domain name "WorkSettlement", version "1"); `ASSUMPTIONS` lists what was taken from it.
+(domain name "WorkSettlement", version "2": the ladder with a mid provider inside one job); `ASSUMPTIONS` lists what was taken from it.
 
 Addresses and hashes are raw bytes. Amounts are integers in the token's base units.
 Signing needs the `eth-account` package (extra `market`); hashing does not.
@@ -11,7 +11,7 @@ Signing needs the `eth-account` package (extra `market`); hashing does not.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields
 from enum import IntEnum
 from typing import Any
@@ -20,8 +20,8 @@ from .canonical import keccak256
 from .model import Address
 
 ASSUMPTIONS = (
-    "EIP-712 domain: name 'WorkSettlement', version '1', chainId, verifyingContract = the proxy address.",
-    "jobKey is the struct hash of JobAuthorization (fifteen static words after the type hash), not the digest.",
+    "EIP-712 domain: name 'WorkSettlement', version '3', chainId, verifyingContract = the proxy address.",
+    "jobKey is the struct hash of JobAuthorization (eighteen static words after the type hash), not the digest.",
     "commitment = keccak256(abi.encodePacked(jobKey, provider, answerHash, salt)): 32 + 20 + 32 + 32 bytes.",
     (
         "A provider that revealed is checked by its ProviderReveal signature only; one that did not, by its "
@@ -29,43 +29,68 @@ ASSUMPTIONS = (
         "committed cannot be settled at all."
     ),
     (
-        "TrustedAnswer(jobKey, price, commitmentA, commitmentB, answerHash) does not name the signer; the signer "
-        "must be auth.trustedProvider and on the contract's trusted allowlist. It signs the two commitments used in "
-        "the settlement, so the trusted provider must hold both signed ProviderCommit messages before it answers."
+        "One job carries the whole ladder: two low-cost providers, optionally a mid provider (zero address and "
+        "zero maxPriceMid: none), and a trusted provider. The highest rung present decides: both reveals equal -> "
+        "Agreed (no mid or trusted answer may be carried); else a trusted answer -> Escalated; else a mid answer "
+        "equal to a revealed answer -> MidDecided; else, from T on, Unresolved."
     ),
     (
-        "Fee: half = price * feeBps / 20000 (floor). The provider receives price - half, the caller is charged "
-        "price + half, the treasury receives 2 * half. Only providers whose answer equals the final hash are paid; "
-        "the trusted provider is paid whenever its answer decides the job."
+        "MidAnswer and TrustedAnswer(jobKey, price, commitmentA, commitmentB, answerHash) have the same fields "
+        "under different type hashes and do not name the signer; the signer must be auth.midProvider / "
+        "auth.trustedProvider and on the contract's mid / trusted allowlist (two separate lists, read only when "
+        "an answer is used). Each signs the two commitments used in the settlement, so a mid or trusted provider "
+        "must hold both signed ProviderCommit messages before it answers. The trusted answer does not sign the "
+        "mid answer."
+    ),
+    (
+        "Fee: half = price * feeBps / 20000 (floor). A payee receives price - half, the caller is charged "
+        "price + half, the treasury receives 2 * half. Paid: the provider that decided, and every other of A, B "
+        "and mid whose carried answer equals the final hash. The sum of the charges must not exceed budget."
     ),
     (
         "Signatures are 65 bytes r || s || v with v in {27, 28} and low s (64-byte EIP-2098 also accepted). "
         "Contract signers (EIP-1271) and Tempo's signature precompile are not modelled here."
     ),
-    "Nonces are a bitmap per caller: any unused uint256 works, consumed only by a successful settlement.",
     (
-        "Time and evidence: T = revealDeadline + trustedWindow. A trusted answer settles before T; from T on only "
-        "if its struct hash was recorded with postTrustedAnswer before T (else TrustedAnswerLate). Unresolved "
-        "settles only from T on and only if no trusted answer is on record (else TrustedAnswerPosted). postReveal "
-        "(before revealDeadline, by the provider itself, with its own ProviderCommit signature and the "
+        "Nonces are a bitmap per caller, one storage word per 256 consecutive nonces (word index nonce >> 8): any "
+        "unused uint256 works, consumed only by a successful settlement; consecutive nonces share a word."
+    ),
+    (
+        "Time and evidence: T = revealDeadline + trustedWindow, one window for the mid and the trusted answer. In "
+        "every settlement that is not Agreed, for each of the two: the answer carried and the answer on record "
+        "(postMidAnswer / postTrustedAnswer, before T) must be the same, except that before T an answer may be "
+        "carried while none is on record (else MidAnswerPosted / TrustedAnswerPosted when another is on record, "
+        "MidAnswerLate / TrustedAnswerLate when none is and T has passed). Unresolved settles only from T on. "
+        "postReveal (before revealDeadline, by the provider itself, with its own ProviderCommit signature and the "
         "counterparty's) records the commitment the reveal opens; a settlement that claims that provider did not "
         "reveal that same commitment is rejected (EvidenceContradicts). Evidence is not cleared by settlement."
     ),
-    "JobSettled flags: bit 0 A revealed, bit 1 B revealed, bit 2 A matched the final hash, bit 3 B matched.",
+    (
+        "JobSettled flags: bit 0 A revealed, bit 1 B revealed, bit 2 A matched the final hash, bit 3 B matched, "
+        "bit 4 a mid answer was carried, bit 5 the mid answer equals the final hash."
+    ),
     (
         "JobSettled(bytes32 indexed jobKey, address indexed caller, address token, address providerA, address "
-        "providerB, address trustedProvider, bytes32 taskClass, bytes32 specHash, bytes32 finalHash, uint256 result) "
-        "with result = outcome | flags << 8 | paidA << 16 | paidB << 76 | paidTrusted << 136 | fee << 196; a price "
-        "is at most 2^56 - 1."
+        "providerB, address midProvider, address trustedProvider, bytes32 taskClass, bytes32 specHash, bytes32 "
+        "finalHash, uint256 result, uint256 paidMid, uint256 flatFee) with result = outcome | flags << 8 | "
+        "paidA << 16 | paidB << 76 | paidTrusted << 136 | fee << 196; a price is at most 2^56 - 1."
     ),
     (
-        "The trusted allowlist is read only when a trusted answer is used; the token allowlist only when money "
-        "comes in (pull, deposit)."
+        "Flat fee: the contract's flatFee() (owner-set, at most 10,000 units) is charged to the caller once and "
+        "credited to the treasury on every outcome but Unresolved; it counts toward the budget and is part of the "
+        "event's `fee`. A job whose maxFlatFee is below it is rejected (FlatFeeAboveMax), before the outcome."
     ),
+    (
+        "Deposit caps (setCaps): an inflow (pull, deposit) that would take an account's credit above "
+        "maxCreditPerAccount or a token's total credit above maxTotalPerToken reverts; zero means no cap. In a "
+        "non-strict pullAndSettleBatch a refused pull is skipped (PullRejected) and the rest goes on."
+    ),
+    "The token allowlist is read only when money comes in (pull, deposit).",
 )
 
 DOMAIN_NAME = "WorkSettlement"
-DOMAIN_VERSION = "1"
+DOMAIN_VERSION = "3"
+MAX_FLAT_FEE = 10_000  # token units: the most the owner can set as the flat per-job fee
 MAX_FEE_BPS = 2000
 MAX_PRICE = 2**56 - 1  # type(uint56).max: what fits the packed JobSettled result word
 MIN_TRUSTED_WINDOW = 5 * 60
@@ -77,14 +102,16 @@ _HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
 
 JOB_AUTHORIZATION_TYPE = (
     "JobAuthorization(address caller,uint256 nonce,address token,address providerA,address providerB,"
-    "address trustedProvider,bytes32 taskClass,bytes32 specHash,uint256 maxPriceA,uint256 maxPriceB,"
-    "uint256 maxPriceTrusted,uint256 maxFeeBps,uint256 budget,uint256 revealDeadline,uint256 expiry)"
+    "address midProvider,address trustedProvider,bytes32 taskClass,bytes32 specHash,uint256 maxPriceA,"
+    "uint256 maxPriceB,uint256 maxPriceMid,uint256 maxPriceTrusted,uint256 maxFeeBps,uint256 maxFlatFee,uint256 budget,"
+    "uint256 revealDeadline,uint256 expiry)"
 )
 PROVIDER_COMMIT_TYPE = "ProviderCommit(bytes32 jobKey,address provider,uint256 price,bytes32 commitment)"
 PROVIDER_REVEAL_TYPE = (
     "ProviderReveal(bytes32 jobKey,address provider,uint256 price,bytes32 answerHash,bytes32 salt,"
     "bytes32 counterpartyCommitment)"
 )
+MID_ANSWER_TYPE = "MidAnswer(bytes32 jobKey,uint256 price,bytes32 commitmentA,bytes32 commitmentB,bytes32 answerHash)"
 TRUSTED_ANSWER_TYPE = (
     "TrustedAnswer(bytes32 jobKey,uint256 price,bytes32 commitmentA,bytes32 commitmentB,bytes32 answerHash)"
 )
@@ -93,6 +120,7 @@ DOMAIN_TYPE = "EIP712Domain(string name,string version,uint256 chainId,address v
 JOB_AUTHORIZATION_TYPEHASH = keccak256(JOB_AUTHORIZATION_TYPE.encode())
 PROVIDER_COMMIT_TYPEHASH = keccak256(PROVIDER_COMMIT_TYPE.encode())
 PROVIDER_REVEAL_TYPEHASH = keccak256(PROVIDER_REVEAL_TYPE.encode())
+MID_ANSWER_TYPEHASH = keccak256(MID_ANSWER_TYPE.encode())
 TRUSTED_ANSWER_TYPEHASH = keccak256(TRUSTED_ANSWER_TYPE.encode())
 DOMAIN_TYPEHASH = keccak256(DOMAIN_TYPE.encode())
 
@@ -101,6 +129,7 @@ class Outcome(IntEnum):
     AGREED = 0
     ESCALATED = 1
     UNRESOLVED = 2
+    MID_DECIDED = 3
 
 
 class Reason(IntEnum):
@@ -126,9 +155,17 @@ class Reason(IntEnum):
     EVIDENCE_CONTRADICTS = 17
     TRUSTED_ANSWER_LATE = 18
     TRUSTED_ANSWER_POSTED = 19
+    UNNEEDED_MID_ANSWER = 20
+    NO_MID_PROVIDER = 21
+    MID_PROVIDER_NOT_ALLOWED = 22
+    BAD_MID_SIGNATURE = 23
+    MID_ANSWER_LATE = 24
+    MID_ANSWER_POSTED = 25
+    FLAT_FEE_ABOVE_MAX = 26
 
 
 FLAG_REVEALED_A, FLAG_REVEALED_B, FLAG_MATCHED_A, FLAG_MATCHED_B = 1, 2, 4, 8
+FLAG_MID_ANSWERED, FLAG_MID_MATCHED = 16, 32
 
 
 # ---- words -----------------------------------------------------------------------------------
@@ -196,16 +233,23 @@ class JobAuthorization:
     token: Address
     provider_a: Address
     provider_b: Address
+    mid_provider: Address  # zero: the job has no middle rung
     trusted_provider: Address
     task_class: bytes
     spec_hash: bytes
     max_price_a: int
     max_price_b: int
+    max_price_mid: int
     max_price_trusted: int
     max_fee_bps: int
+    max_flat_fee: int  # the most the caller accepts as the contract's flat per-job fee, in token units
     budget: int
     reveal_deadline: int
     expiry: int
+
+    @property
+    def has_mid(self) -> bool:
+        return self.mid_provider != ZERO_ADDRESS
 
     def values(self) -> tuple[int | bytes, ...]:
         return tuple(getattr(self, f.name) for f in fields(self))
@@ -307,6 +351,14 @@ def trusted_hash(job_key: bytes, price: int, commitment_a: bytes, commitment_b: 
     )
 
 
+def mid_hash(job_key: bytes, price: int, commitment_a: bytes, commitment_b: bytes, answer_hash: bytes) -> bytes:
+    """The mid provider signs the same fields as the trusted provider under another type hash, so that
+    neither answer can stand in for the other."""
+    return keccak256(
+        MID_ANSWER_TYPEHASH + word(job_key) + word(price) + word(commitment_a) + word(commitment_b) + word(answer_hash)
+    )
+
+
 def half_fee(price: int, fee_bps: int) -> int:
     return price * fee_bps // 20000
 
@@ -314,6 +366,13 @@ def half_fee(price: int, fee_bps: int) -> int:
 def charge_for(price: int, fee_bps: int) -> int:
     """What the caller is charged when a provider with this price is paid."""
     return price + half_fee(price, fee_bps)
+
+
+def budget_for(prices: Iterable[int], fee_bps: int, flat_fee: int = 0) -> int:
+    """The most a job can charge its caller when every provider with one of these prices is paid: each
+    price with the caller's half of the percentage fee, and the contract's flat per-job fee once. The one
+    place, with `expected_event`, that says what a job costs beyond its providers' prices."""
+    return sum(charge_for(price, fee_bps) for price in prices) + flat_fee
 
 
 # ---- signatures ------------------------------------------------------------------------------
@@ -377,12 +436,24 @@ class Settlement:
     answer_hash_b: bytes = ZERO32
     salt_b: bytes = ZERO32
     commitment_b: bytes = ZERO32
+    price_mid: int = 0
+    mid_hash: bytes = ZERO32
     price_trusted: int = 0
     trusted_hash: bytes = ZERO32
     caller_sig: bytes = b""
     sig_a: bytes = b""
     sig_b: bytes = b""
+    mid_sig: bytes = b""
     trusted_sig: bytes = b""
+
+    def commitments(self) -> tuple[bytes, bytes]:
+        """The commitment the contract uses for A and for B: recomputed from the opening of a provider
+        that revealed, the carried one otherwise."""
+        a, key = self.auth, self.auth.job_key()
+        return (
+            commitment_of(key, a.provider_a, self.answer_hash_a, self.salt_a) if self.answer_hash_a != ZERO32 else self.commitment_a,
+            commitment_of(key, a.provider_b, self.answer_hash_b, self.salt_b) if self.answer_hash_b != ZERO32 else self.commitment_b,
+        )  # fmt: skip
 
     def to_json(self) -> dict[str, Any]:
         out: dict[str, Any] = {"auth": self.auth.to_json()}
@@ -404,12 +475,12 @@ class Settlement:
 
 
 AUTHORIZATION_ABI_TYPE = (
-    "(address,uint256,address,address,address,address,bytes32,bytes32,uint256,uint256,uint256,uint256,uint256,"
-    "uint256,uint256)"
+    "(address,uint256,address,address,address,address,address,bytes32,bytes32,uint256,uint256,uint256,uint256,"
+    "uint256,uint256,uint256,uint256,uint256)"
 )
 SETTLEMENT_ABI_TYPE = (
     f"({AUTHORIZATION_ABI_TYPE},uint256,bytes32,bytes32,bytes32,uint256,bytes32,bytes32,bytes32,uint256,bytes32,"
-    "bytes,bytes,bytes,bytes)"
+    "uint256,bytes32,bytes,bytes,bytes,bytes,bytes)"
 )
 
 
@@ -422,6 +493,7 @@ class JobSettled:
     token: Address
     provider_a: Address
     provider_b: Address
+    mid_provider: Address
     trusted_provider: Address
     task_class: bytes
     spec_hash: bytes
@@ -430,17 +502,31 @@ class JobSettled:
     flags: int
     paid_a: int
     paid_b: int
+    paid_mid: int
     paid_trusted: int
-    fee: int
+    fee: int  # everything the treasury got: the percentage fees and the flat fee
+    flat_fee: int = 0  # the flat per-job fee, which is part of `fee`
 
     @property
     def charged(self) -> int:
-        return self.paid_a + self.paid_b + self.paid_trusted + self.fee
+        return self.paid_a + self.paid_b + self.paid_mid + self.paid_trusted + self.fee
 
     def paid(self, provider: Address) -> int:
-        return {self.provider_a: self.paid_a, self.provider_b: self.paid_b, self.trusted_provider: self.paid_trusted}[
-            provider
-        ]
+        """What the event credits to an address; zero for one that is not a party of the job."""
+        parties = {
+            self.provider_a: self.paid_a, self.provider_b: self.paid_b, self.trusted_provider: self.paid_trusted,
+        }  # fmt: skip
+        if self.mid_provider != ZERO_ADDRESS:
+            parties[self.mid_provider] = self.paid_mid
+        return parties.get(provider, 0)
+
+    @property
+    def decided_by(self) -> str:
+        """Which rung decided: `low_cost` (the pair agreed), `mid`, `trusted`, or `nobody`."""
+        return {
+            Outcome.AGREED: "low_cost", Outcome.MID_DECIDED: "mid", Outcome.ESCALATED: "trusted",
+            Outcome.UNRESOLVED: "nobody",
+        }[self.outcome]  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -449,36 +535,52 @@ class JobRejected:
     reason: Reason
 
 
-def expected_event(s: Settlement, fee_bps: int) -> JobSettled:
-    """The event a valid settlement produces: who is paid what. Mirrors step 3 of `_settleOne`.
+def expected_event(s: Settlement, fee_bps: int, flat_fee: int = 0) -> JobSettled:
+    """The event a valid settlement produces: who is paid what. Mirrors steps 1 and 3 of `_settleOne`.
+    `flat_fee` is the contract's `flatFee()`: charged once on every outcome but Unresolved.
 
     It does not check anything; `MemorySettlement` does. Use it to know a job's charge in advance.
     """
     a = s.auth
     revealed_a, revealed_b = s.answer_hash_a != ZERO32, s.answer_hash_b != ZERO32
-    answered = s.trusted_hash != ZERO32
-    flags = (FLAG_REVEALED_A if revealed_a else 0) | (FLAG_REVEALED_B if revealed_b else 0)
-    paid_a = paid_b = paid_trusted = fee = 0
+    mid_answered, answered = s.mid_hash != ZERO32, s.trusted_hash != ZERO32
+    flags = (
+        (FLAG_REVEALED_A if revealed_a else 0) | (FLAG_REVEALED_B if revealed_b else 0)
+        | (FLAG_MID_ANSWERED if mid_answered else 0)
+    )  # fmt: skip
+    paid = {"a": 0, "b": 0, "mid": 0, "trusted": 0}
+    fee = 0
     final = ZERO32
+
+    def pay(who: str, price: int) -> None:
+        nonlocal fee
+        half = half_fee(price, fee_bps)
+        paid[who], fee = price - half, fee + 2 * half
+
     if revealed_a and revealed_b and s.answer_hash_a == s.answer_hash_b:
-        outcome = Outcome.AGREED
-        final = s.answer_hash_a
+        outcome, final = Outcome.AGREED, s.answer_hash_a
     elif answered:
-        outcome = Outcome.ESCALATED
-        final = s.trusted_hash
-        half = half_fee(s.price_trusted, fee_bps)
-        paid_trusted, fee = s.price_trusted - half, 2 * half
+        outcome, final = Outcome.ESCALATED, s.trusted_hash
+        pay("trusted", s.price_trusted)
+    elif mid_answered and s.mid_hash in (s.answer_hash_a, s.answer_hash_b):
+        outcome, final = Outcome.MID_DECIDED, s.mid_hash
     else:
         outcome = Outcome.UNRESOLVED
     if outcome is not Outcome.UNRESOLVED:
+        fee += flat_fee
         if s.answer_hash_a == final:
-            half = half_fee(s.price_a, fee_bps)
-            paid_a, fee, flags = s.price_a - half, fee + 2 * half, flags | FLAG_MATCHED_A
+            pay("a", s.price_a)
+            flags |= FLAG_MATCHED_A
         if s.answer_hash_b == final:
-            half = half_fee(s.price_b, fee_bps)
-            paid_b, fee, flags = s.price_b - half, fee + 2 * half, flags | FLAG_MATCHED_B
+            pay("b", s.price_b)
+            flags |= FLAG_MATCHED_B
+        if s.mid_hash == final:
+            pay("mid", s.price_mid)
+            flags |= FLAG_MID_MATCHED
     return JobSettled(
         job_key=a.job_key(), caller=a.caller, token=a.token, provider_a=a.provider_a, provider_b=a.provider_b,
-        trusted_provider=a.trusted_provider, task_class=a.task_class, spec_hash=a.spec_hash, final_hash=final,
-        outcome=outcome, flags=flags, paid_a=paid_a, paid_b=paid_b, paid_trusted=paid_trusted, fee=fee,
+        mid_provider=a.mid_provider, trusted_provider=a.trusted_provider, task_class=a.task_class,
+        spec_hash=a.spec_hash, final_hash=final, outcome=outcome, flags=flags, paid_a=paid["a"], paid_b=paid["b"],
+        paid_mid=paid["mid"], paid_trusted=paid["trusted"], fee=fee,
+        flat_fee=flat_fee if outcome is not Outcome.UNRESOLVED else 0,
     )  # fmt: skip

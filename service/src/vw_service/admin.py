@@ -7,8 +7,9 @@
 
 Market mode (the provider market):
 
-    python -m vw_service.admin list-providers
+    python -m vw_service.admin list-providers               # ends each line with the registration's issued_at
     python -m vw_service.admin set-provider --address 0x.. [--status approved|pending|suspended] [--kind wrapped|independent]
+                                            [--issued-at N]    # required with --status approved: what was reviewed
     python -m vw_service.admin list-batches [--all]         # unsigned transactions waiting for an operator
     python -m vw_service.admin show-batch --id N            # the unsigned transaction, as JSON
     python -m vw_service.admin flush                        # simulate and store the next settlement batch
@@ -53,6 +54,10 @@ def main(argv: list[str]) -> int:
     provider.add_argument("--address", required=True)
     provider.add_argument("--status", default=None)
     provider.add_argument("--kind", default=None)
+    provider.add_argument(
+        "--issued-at", type=int, default=None,
+        help="the issued_at list-providers showed for the registration you reviewed; required to approve",
+    )  # fmt: skip
     batches = commands.add_parser("list-batches")
     batches.add_argument("--all", action="store_true")
     show = commands.add_parser("show-batch")
@@ -106,10 +111,13 @@ def market_command(args: argparse.Namespace, store: Store) -> int:
     market = MarketStore(store.database)
     if args.command == "list-providers":
         for row in market.providers(with_tokens=False):
-            print(f"{row.address}\t{row.status}\t{row.kind}\t{row.family}\t{','.join(row.roles)}\t{row.endpoint}")
+            print(
+                f"{row.address}\t{row.status}\t{row.kind}\t{row.family}\t{','.join(row.roles)}\t{row.endpoint}"
+                f"\t{','.join(row.task_classes)}\tissued_at={row.issued_at}"
+            )
     elif args.command == "set-provider":
         try:
-            found = market.set_provider(args.address.lower(), status=args.status, kind=args.kind)
+            found = market.set_provider(args.address.lower(), status=args.status, kind=args.kind, issued_at=args.issued_at)
         except ValueError as error:
             print(f"error: {error}", file=sys.stderr)
             return 2

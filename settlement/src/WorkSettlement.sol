@@ -27,6 +27,14 @@ import {ITIP20ChannelReserve} from "./interfaces/ITIP20ChannelReserve.sol";
  *        4. The caller closes the channel with `closeChannel` (immediate) or with the reserve's own
  *           `requestClose` + `withdraw` (900 s grace, needs nobody's cooperation).
  *
+ *      DEPOSIT CAPS
+ *        The owner can limit money coming in (`setCaps`): the credit of one account and the sum of all
+ *        credits of one token (`totalCredit`, kept exact where tokens enter and leave). An inflow that
+ *        would exceed a cap is refused whole: `pull`, `deposit` and a capturing `closeChannel` revert,
+ *        and a non-strict `pullAndSettleBatch` skips that pull and goes on. A voucher is cumulative and
+ *        cannot be pulled in part: the payer signs a smaller one. The caps never apply to settlement
+ *        or to `withdraw`, so lowering a cap below what is held only stops new inflows.
+ *
  *      HOW VOUCHER AND JOB AUTHORIZATION COMBINE
  *        A voucher moves money from the channel into the caller's credit. A JobAuthorization lets a job
  *        spend at most `budget` of that credit. A job settles only against credit that is already in this
@@ -39,12 +47,36 @@ import {ITIP20ChannelReserve} from "./interfaces/ITIP20ChannelReserve.sol";
  *        thing the contract does not enforce is that budgets of concurrent jobs do not add up to more
  *        than the credit (that would need a storage slot per job): the relayer accounts for that.
  *
- *      MESSAGES (EIP-712, domain name "WorkSettlement", version "1", chainId, verifyingContract = proxy)
+ *      MESSAGES (EIP-712, domain name "WorkSettlement", version "3", chainId, verifyingContract = proxy)
  *        JobAuthorization by the caller; `jobKey` is its struct hash.
  *        ProviderCommit by each low-cost provider: price and commitment, where
  *          commitment = keccak256(abi.encodePacked(jobKey, provider, answerHash, salt)).
  *        ProviderReveal by each low-cost provider: price, the opening and the counterparty's commitment.
- *        TrustedAnswer by the trusted provider: price, answer and BOTH low-cost commitments.
+ *        MidAnswer by the mid provider: price, answer and BOTH low-cost commitments.
+ *        TrustedAnswer by the trusted provider: the same fields under another type hash, so that
+ *          neither answer can ever be used as the other.
+ *
+ *      THE LADDER: WHO DECIDES AND WHO IS PAID
+ *        A job names two low-cost providers (A, B), optionally a mid provider, and a trusted provider.
+ *        The settlement presents what exists; the highest rung present decides:
+ *          1. Both reveals present and equal                          -> Agreed. A and B are paid.
+ *             A mid or trusted answer must not be presented.
+ *          2. Otherwise, a trusted answer is presented               -> Escalated. Final = trusted answer.
+ *          3. Otherwise, a mid answer is presented and equals the
+ *             revealed answer of A or of B                            -> MidDecided. Final = mid answer.
+ *          4. Otherwise (from T on, see below)                        -> Unresolved. Nobody is paid.
+ *        Paid: the provider that decided, and every other provider (A, B, mid) whose presented answer
+ *        equals the final one. A mid provider never decides alone: its answer counts only when a
+ *        low-cost provider committed to the same answer before seeing it. A trusted answer overrides a
+ *        mid answer presented with it; the mid provider is then paid only if the two are equal.
+ *        Each payee costs the caller price + half fee and nets price - half fee. A job that pays
+ *        anybody (every outcome but Unresolved) also costs the caller the flat fee, `flatFee` token
+ *        units, once, credited to the treasury. The contract's percentage fee and flat fee must not
+ *        exceed the `maxFeeBps` and `maxFlatFee` the caller signed, and the sum of all charges of a
+ *        job, the flat fee included, never exceeds `budget`. A job whose `midProvider` is zero has no
+ *        rung 3.
+ *        Mid and trusted providers are on two separate owner-managed allowlists, checked when an answer
+ *        is used. They are separate because the powers differ: a trusted provider decides alone.
  *
  *      WHICH SIGNATURES ARE VERIFIED
  *        For a provider that revealed, only its ProviderReveal signature is verified: it carries the
@@ -56,32 +88,61 @@ import {ITIP20ChannelReserve} from "./interfaces/ITIP20ChannelReserve.sol";
  *        settlement, so nobody can swap in a commitment made after seeing an answer. The reveal signature
  *        cannot be dropped: an opening is a bearer secret, and only a signature made after seeing the
  *        counterparty's commitment can tie it to that commitment.
- *        The TrustedAnswer signs both low-cost commitments used in the settlement. A signature has no
- *        timestamp, so this is what orders things on the escalated path: both commitments existed when
- *        the trusted provider answered, and a provider is paid only for an opening of exactly the
- *        commitment the trusted provider signed. A reveal (or a commit) made after seeing the trusted
- *        answer has a different commitment and the settlement is rejected. Off-chain rule: the trusted
- *        provider answers only after it holds both signed ProviderCommit messages.
+ *        A MidAnswer and a TrustedAnswer each sign both low-cost commitments used in the settlement. A
+ *        signature has no timestamp, so this is what orders things: both commitments existed when the
+ *        answer was made, and a low-cost provider is paid only for an opening of exactly the commitment
+ *        that the deciding provider signed. A reveal (or a commit) made after seeing a mid or trusted
+ *        answer has a different commitment and the settlement is rejected. Off-chain rule: a mid or
+ *        trusted provider answers only after it holds both signed ProviderCommit messages.
+ *        The TrustedAnswer does not sign the mid answer. It does not need to: the trusted answer wins
+ *        whenever it is presented, so there is no order between the two that a settler could exploit.
  *
  *      TIME AND EVIDENCE
- *        T = revealDeadline + trustedWindow is the end of the trusted window. For one job:
- *          - Agreed (both reveals, same answer): any time before `expiry`.
- *          - A reveal may be claimed missing only from `revealDeadline` on.
- *          - A trusted answer is accepted in a settlement before T. From T on it is accepted only if it
- *            was put on record with `postTrustedAnswer` before T, and then until `expiry`.
- *          - Unresolved: only from T on and only if no trusted answer is on record for the job.
- *          - Nothing settles and nothing is recorded from `expiry` on.
- *        So at T exactly one of "this trusted answer" and "unresolved" stays possible, and which one
- *        was decided before T, on-chain; there is no instant at which a settler can choose between them.
- *        `postReveal` (before `revealDeadline`) does the same for a reveal: a settlement that claims the
- *        provider did not reveal the commitment it posted is rejected. Evidence is keyed by commitment,
- *        so it never affects a settlement that uses another commitment for that provider.
+ *        One window for both answers: it ends at T = revealDeadline + trustedWindow. "On record" means
+ *        posted before T with `postMidAnswer` / `postTrustedAnswer`. For one job:
+ *
+ *          what a settlement does                    | allowed when
+ *          ------------------------------------------+------------------------------------------------
+ *          settles as Agreed                         | any time before `expiry`; records are ignored
+ *          claims a reveal is missing                | from `revealDeadline`, and not if that reveal
+ *                                                    | of that commitment is on record (`postReveal`)
+ *          presents a mid / trusted answer           | before T: always. From T: only the one on record
+ *          presents another answer than on record    | never
+ *          leaves out a mid / trusted answer         | only if none is on record
+ *          settles as MidDecided                     | no trusted answer on record (follows from above)
+ *          settles as Unresolved                     | from T; no trusted answer on record; the mid
+ *                                                    | answer on record, if any, is presented and equals
+ *                                                    | no revealed answer
+ *          anything                                  | never from `expiry` on
+ *
+ *        The middle rows are one rule, applied to the mid answer and to the trusted answer alike, in
+ *        every settlement that is not Agreed (`_checkEvidence`): the answer the settlement presents and
+ *        the answer on record must be the same, except that before T an answer may be presented while
+ *        none is on record. Consequences:
+ *          - An answer on record is always presented. So a posted trusted answer decides, a posted mid
+ *            answer decides unless a trusted answer does, and a posted mid provider is paid exactly
+ *            when its answer equals the final one. Unresolved is impossible while an answer that
+ *            decides is on record.
+ *          - At T what is on record is final. There is no instant at which a settler can choose
+ *            between an answer first shown after T and "no answer".
+ *          - An answer that is not on record can be left out. Leaving out a mid answer that would have
+ *            decided sends the job to the trusted provider: the caller pays more, the mid provider is
+ *            not paid. Leaving out a trusted answer lets a mid answer decide or, from T, nothing.
+ *            The contract cannot tell an answer that was withheld from one that was never made;
+ *            whoever answered protects itself by posting (below).
+ *          - The record is per job, not per pair of commitments: a posted answer over commitments that
+ *            no settlement can use blocks every outcome except Agreed, and the job expires unsettled
+ *            (nobody is charged). Only the job's allowlisted mid or trusted provider can do that.
+ *        `postReveal` (before `revealDeadline`) does the same for a reveal. That evidence is keyed by
+ *        commitment, so it never affects a settlement that uses another commitment for the provider.
  *        WATCHER DUTY. Signatures carry no time, so the contract can only honour what reached the chain.
  *        A provider that revealed and sees no JobSettled should call `postReveal` with enough margin
- *        before `revealDeadline`; a trusted provider that answered and sees no JobSettled should call
- *        `postTrustedAnswer` with enough margin before T. Margin: the time to get one transaction
- *        included under load; at least a minute, and a few percent of the window, is a sane default.
- *        A party that did neither can be settled around: unpaid, with the caller keeping the answer.
+ *        before `revealDeadline`; a mid or trusted provider that answered and sees no JobSettled should
+ *        call `postMidAnswer` / `postTrustedAnswer` with enough margin before T. Margin: the time to get
+ *        one transaction included under load; at least a minute, and a few percent of the window, is a
+ *        sane default. A party that did not can be settled around: unpaid, with the caller keeping the
+ *        answer. A mid provider is paid only together with a low-cost provider, so it also depends on
+ *        that provider's reveal being presented or on record.
  *        Settlement as Unresolved is open to anyone, the caller included. Restricting it to the
  *        providers would not help (an unresolved job and an expired one move the same money, and a
  *        caller needs only one colluding provider), and it would stop the relayer from recording
@@ -107,13 +168,16 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         address token;
         address providerA;
         address providerB;
+        address midProvider; // zero: the job has no middle rung
         address trustedProvider;
         bytes32 taskClass;
         bytes32 specHash;
         uint256 maxPriceA;
         uint256 maxPriceB;
+        uint256 maxPriceMid;
         uint256 maxPriceTrusted;
         uint256 maxFeeBps;
+        uint256 maxFlatFee; // the most the caller accepts as the flat per-job fee, in token units
         uint256 budget;
         uint256 revealDeadline;
         uint256 expiry;
@@ -127,7 +191,10 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
      *          is ignored; X's commitment is recomputed from the opening.
      *        answerHashX == 0: X did not reveal. `sigX` is X's ProviderCommit signature over
      *          (jobKey, X, priceX, commitmentX). `saltX` is ignored.
-     *      trustedHash != 0: the trusted provider answered; `trustedSig` is its TrustedAnswer signature.
+     *      midHash != 0: the mid provider answered; `midSig` is its MidAnswer signature over
+     *        (jobKey, priceMid, commitment of A, commitment of B, midHash).
+     *      trustedHash != 0: the trusted provider answered; `trustedSig` is its TrustedAnswer signature
+     *        over (jobKey, priceTrusted, commitment of A, commitment of B, trustedHash).
      *      A signature is 65 bytes (r, s, v), 64 bytes (EIP-2098), or anything an EIP-1271 contract
      *      signer or Tempo's signature verifier precompile accepts.
      */
@@ -141,11 +208,14 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         bytes32 answerHashB;
         bytes32 saltB;
         bytes32 commitmentB;
+        uint256 priceMid;
+        bytes32 midHash;
         uint256 priceTrusted;
         bytes32 trustedHash;
         bytes callerSig;
         bytes sigA;
         bytes sigB;
+        bytes midSig;
         bytes trustedSig;
     }
 
@@ -156,15 +226,21 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         bytes signature;
     }
 
-    /// @notice Agreed: both low-cost answers equal. Escalated: the trusted answer decided.
-    ///         Unresolved: no trusted answer used or put on record by the end of its window; nobody paid.
+    /// @notice Which rung decided a job.
+    ///         Agreed: both low-cost answers are equal.
+    ///         Escalated: the trusted provider's answer decided.
+    ///         Unresolved: nothing decided by the end of the window; nobody is paid.
+    ///         MidDecided: the mid provider's answer, equal to one revealed low-cost answer, decided.
+    /// @dev Numeric values are part of the `JobSettled` event; append only.
     enum Outcome {
         Agreed,
         Escalated,
-        Unresolved
+        Unresolved,
+        MidDecided
     }
 
     /// @notice Why a job was not settled.
+    /// @dev Numeric values are part of `SettlementRejected` and `JobRejected`; append only.
     enum Reason {
         None,
         Expired,
@@ -185,7 +261,14 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         InsufficientCredit,
         EvidenceContradicts,
         TrustedAnswerLate,
-        TrustedAnswerPosted
+        TrustedAnswerPosted,
+        UnneededMidAnswer,
+        NoMidProvider,
+        MidProviderNotAllowed,
+        BadMidSignature,
+        MidAnswerLate,
+        MidAnswerPosted,
+        FlatFeeAboveMax
     }
 
     /// @dev One slot. `lockedUntil` is the account's own promise not to withdraw before that time.
@@ -200,6 +283,13 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         uint16 feeBps;
         uint32 trustedWindow;
         bool paused;
+        uint16 flatFee; // token units per settled job that pays somebody; at most MAX_FLAT_FEE
+    }
+
+    /// @dev Limits on money coming in, in token units. Zero: no limit. One slot.
+    struct Caps {
+        uint128 maxCreditPerAccount;
+        uint128 maxTotalPerToken;
     }
 
     /// @custom:storage-location erc7201:verifiedwork.storage.WorkSettlement
@@ -211,10 +301,16 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         mapping(address provider => bool) trustedAllowed;
         // Unused since the evidence rework; kept so that the layout stays append-only.
         mapping(bytes32 jobKey => uint256 flags) deprecatedEvidence;
-        // jobKey => role => what was posted on-chain in time. Roles 0 and 1 (providers A and B): the
-        // commitment that the reveal posted with `postReveal` opens. Role 2 (trusted provider): the
-        // EIP-712 struct hash of the TrustedAnswer posted with `postTrustedAnswer`.
+        // jobKey => role => what is on record for the job. Roles 0 and 1 (providers A and B): the
+        // commitment that the reveal posted with `postReveal` opens. Role 2 (trusted provider) and
+        // role 3 (mid provider): the EIP-712 struct hash of the answer posted with `postTrustedAnswer`
+        // or `postMidAnswer`.
         mapping(bytes32 jobKey => mapping(uint256 role => bytes32 value)) posted;
+        mapping(address provider => bool) midAllowed;
+        // The sum of all credits of a token. Changed only where tokens enter or leave the contract
+        // (`_creditInflow`, `withdraw`); settlement moves credit between accounts and never touches it.
+        mapping(address token => uint256 total) totalCredit;
+        Caps caps;
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -228,6 +324,8 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     address public constant SIGNATURE_VERIFIER = 0x5165300000000000000000000000000000000000;
 
     uint256 public constant MAX_FEE_BPS = 2000;
+    /// @notice Upper bound of the flat per-job fee, in token units: 0.01 of a 6-decimal dollar token.
+    uint256 public constant MAX_FLAT_FEE = 10_000;
     uint256 public constant MIN_TRUSTED_WINDOW = 5 minutes;
     uint256 public constant MAX_TRUSTED_WINDOW = 7 days;
     /// @notice Longest self-imposed withdrawal lock, measured from the time `lock` is called.
@@ -239,13 +337,15 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     uint256 public constant SIGNATURE_CALL_GAS = 250_000;
 
     bytes32 public constant JOB_AUTHORIZATION_TYPEHASH = keccak256(
-        "JobAuthorization(address caller,uint256 nonce,address token,address providerA,address providerB,address trustedProvider,bytes32 taskClass,bytes32 specHash,uint256 maxPriceA,uint256 maxPriceB,uint256 maxPriceTrusted,uint256 maxFeeBps,uint256 budget,uint256 revealDeadline,uint256 expiry)"
+        "JobAuthorization(address caller,uint256 nonce,address token,address providerA,address providerB,address midProvider,address trustedProvider,bytes32 taskClass,bytes32 specHash,uint256 maxPriceA,uint256 maxPriceB,uint256 maxPriceMid,uint256 maxPriceTrusted,uint256 maxFeeBps,uint256 maxFlatFee,uint256 budget,uint256 revealDeadline,uint256 expiry)"
     );
     bytes32 public constant PROVIDER_COMMIT_TYPEHASH =
         keccak256("ProviderCommit(bytes32 jobKey,address provider,uint256 price,bytes32 commitment)");
     bytes32 public constant PROVIDER_REVEAL_TYPEHASH = keccak256(
         "ProviderReveal(bytes32 jobKey,address provider,uint256 price,bytes32 answerHash,bytes32 salt,bytes32 counterpartyCommitment)"
     );
+    bytes32 public constant MID_ANSWER_TYPEHASH =
+        keccak256("MidAnswer(bytes32 jobKey,uint256 price,bytes32 commitmentA,bytes32 commitmentB,bytes32 answerHash)");
     bytes32 public constant TRUSTED_ANSWER_TYPEHASH = keccak256(
         "TrustedAnswer(bytes32 jobKey,uint256 price,bytes32 commitmentA,bytes32 commitmentB,bytes32 answerHash)"
     );
@@ -253,7 +353,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     bytes32 private constant _DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 private constant _NAME_HASH = keccak256("WorkSettlement");
-    bytes32 private constant _VERSION_HASH = keccak256("1");
+    bytes32 private constant _VERSION_HASH = keccak256("3");
 
     // keccak256(abi.encode(uint256(keccak256("verifiedwork.storage.WorkSettlement")) - 1)) & ~bytes32(uint256(0xff))
     bytes32 internal constant STORAGE_LOCATION = 0x8e0b2be745d3d755b86f928c47e651356f2b7a54d0c9f17d1e4c1d7bd349e000;
@@ -264,10 +364,13 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     uint256 private constant _FLAG_REVEALED_B = 2;
     uint256 private constant _FLAG_MATCHED_A = 4;
     uint256 private constant _FLAG_MATCHED_B = 8;
+    uint256 private constant _FLAG_MID_ANSWERED = 16;
+    uint256 private constant _FLAG_MID_MATCHED = 32;
 
     uint256 private constant _ROLE_A = 0;
     uint256 private constant _ROLE_B = 1;
     uint256 private constant _ROLE_TRUSTED = 2;
+    uint256 private constant _ROLE_MID = 3;
 
     // ---------------------------------------------------------------------------------------------
     // Events and errors
@@ -275,20 +378,31 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
 
     /**
      * @notice A job was settled. The only per-job record there is.
-     * @param result  Six values packed into one word to keep the event small (least significant first):
-     *                  bits   0..7    outcome (the `Outcome` enum)
+     * @param result  Six values packed into one word (least significant first):
+     *                  bits   0..7    outcome (the `Outcome` enum): which rung decided
      *                  bits   8..15   flags: bit 0 A revealed, bit 1 B revealed,
-     *                                 bit 2 A's answer equals `finalHash`, bit 3 B's answer equals it
+     *                                 bit 2 A's answer equals `finalHash`, bit 3 B's answer equals it,
+     *                                 bit 4 the settlement carried a mid answer,
+     *                                 bit 5 the mid answer equals `finalHash`
      *                  bits  16..75   paidA: net amount credited to provider A (price minus its half fee)
      *                  bits  76..135  paidB
      *                  bits 136..195  paidTrusted
-     *                  bits 196..255  fee: total credited to the treasury
-     *                The caller was charged paidA + paidB + paidTrusted + fee. `decodeResult` unpacks it.
-     * @dev Reputation records `(provider, taskClass, paid, matchedFinal)` follow from one event:
-     *      Agreed: A and B (true, true). Escalated: the trusted provider (true, true); A and B
-     *      (matched, matched), where a provider that did not reveal has matched = false. Unresolved: the
-     *      trusted provider (false, false); a low-cost provider that did not reveal (false, false); a
-     *      low-cost provider that revealed gets no record, because nobody could judge its answer.
+     *                  bits 196..255  fee: total credited to the treasury, the flat fee included
+     *                `decodeResult` unpacks it.
+     * @param paidMid Net amount credited to the mid provider.
+     * @param flatFee The flat per-job fee charged; it is part of `fee`, so the percentage fees of the
+     *                job are `fee - flatFee`. Zero for an Unresolved job.
+     * @dev The caller was charged paidA + paidB + paidMid + paidTrusted + fee. A party is paid exactly
+     *      when its answer equals `finalHash` (and, for the trusted provider, when it decided).
+     *      Reputation records `(provider, taskClass, paid, matchedFinal)` follow from one event:
+     *        Agreed: A and B (true, true).
+     *        MidDecided: the mid provider (true, true); A and B (matched, matched).
+     *        Escalated: the trusted provider (true, true); A and B (matched, matched); the mid provider
+     *          (matched, matched) if bit 4 is set, and no record if it is not (the chain does not know
+     *          whether it answered).
+     *        Unresolved: the trusted provider (false, false); a low-cost provider that did not reveal
+     *          (false, false); a party that answered gets no record, because nobody judged its answer.
+     *      A low-cost provider that did not reveal has matched = false everywhere.
      */
     event JobSettled(
         bytes32 indexed jobKey,
@@ -296,11 +410,14 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         address token,
         address providerA,
         address providerB,
+        address midProvider,
         address trustedProvider,
         bytes32 taskClass,
         bytes32 specHash,
         bytes32 finalHash,
-        uint256 result
+        uint256 result,
+        uint256 paidMid,
+        uint256 flatFee
     );
     event JobRejected(bytes32 indexed jobKey, Reason reason);
     event Pulled(address indexed payer, address indexed token, uint256 cumulativeAmount, uint256 received);
@@ -327,16 +444,32 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         bytes32 answerHash,
         bytes signature
     );
+    event MidAnswerPosted(
+        bytes32 indexed jobKey,
+        address indexed midProvider,
+        uint256 price,
+        bytes32 commitmentA,
+        bytes32 commitmentB,
+        bytes32 answerHash,
+        bytes signature
+    );
     event TreasuryUpdated(address indexed previousTreasury, address indexed newTreasury);
     event FeeUpdated(uint256 previousFeeBps, uint256 newFeeBps);
+    event FlatFeeUpdated(uint256 previousFlatFee, uint256 newFlatFee);
+    event CapsUpdated(uint256 maxCreditPerAccount, uint256 maxTotalPerToken);
     event TokenAllowed(address indexed token, bool allowed);
     event TrustedProviderAllowed(address indexed provider, bool allowed);
+    event MidProviderAllowed(address indexed provider, bool allowed);
     event PausedSet(bool paused);
 
     error SettlementRejected(bytes32 jobKey, Reason reason);
     error SettlementsPaused();
     error ZeroAddress();
     error FeeTooHigh();
+    error FlatFeeTooHigh();
+    error AccountCapExceeded(uint256 cap, uint256 credit);
+    error TotalCapExceeded(uint256 cap, uint256 total);
+    error OnlySelf();
     error TrustedWindowOutOfRange();
     error TokenNotAllowed(address token);
     error NotPayee();
@@ -363,7 +496,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     /// @param owner_         Owner: upgrades, fee, treasury, allowlists, pause.
     /// @param treasury_      Account credited with fees.
     /// @param feeBps_        Total fee in basis points, 0..2000, split between caller and provider.
-    /// @param trustedWindow_ Seconds after `revealDeadline` the trusted provider has to answer.
+    /// @param trustedWindow_ Seconds after `revealDeadline` the mid and trusted providers have to answer.
     function initialize(address owner_, address treasury_, uint256 feeBps_, uint256 trustedWindow_)
         external
         initializer
@@ -400,6 +533,51 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         c.feeBps = uint16(feeBps_);
     }
 
+    /// @notice The flat fee, in token units, charged to the caller and credited to the treasury once for
+    ///         every job that settles and pays somebody (not for an Unresolved job), on top of the
+    ///         percentage fee. Applies to every job settled afterwards whose caller signed `maxFlatFee`
+    ///         at or above it. One value for all tokens: the allowed tokens are 6-decimal dollar tokens.
+    function setFlatFee(uint256 flatFee_) external onlyOwner {
+        if (flatFee_ > MAX_FLAT_FEE) revert FlatFeeTooHigh();
+        Config storage c = _s().config;
+        emit FlatFeeUpdated(c.flatFee, flatFee_);
+        c.flatFee = uint16(flatFee_);
+    }
+
+    /**
+     * @notice Limits on money coming in, in token units; zero means no limit.
+     *         `maxCreditPerAccount_`: an inflow is refused if it would take the credit of the account
+     *         it is for above this. `maxTotalPerToken_`: an inflow is refused if it would take the sum
+     *         of all credits of that token above this.
+     * @dev Checked only where tokens enter (`pull`, `pullAndSettleBatch`, `deposit`, the capture of
+     *      `closeChannel`), and only for an inflow that is not zero. Never checked in settlement or in
+     *      `withdraw`: credit that exists stays usable and withdrawable when a cap is lowered below it,
+     *      and what a provider earns is not limited.
+     */
+    function setCaps(uint256 maxCreditPerAccount_, uint256 maxTotalPerToken_) external onlyOwner {
+        if (maxCreditPerAccount_ > type(uint128).max || maxTotalPerToken_ > type(uint128).max) {
+            revert AmountTooLarge();
+        }
+        _s().caps = Caps(uint128(maxCreditPerAccount_), uint128(maxTotalPerToken_));
+        emit CapsUpdated(maxCreditPerAccount_, maxTotalPerToken_);
+    }
+
+    /**
+     * @notice One-time step of the upgrade from a version that did not keep `totalCredit`: sets the
+     *         total of each listed token to the contract's balance of it. Must be the call data of the
+     *         `upgradeToAndCall` that installs this version (script/Upgrade.s.sol does that), with every
+     *         token that holds credit; until it has run for a token, a withdrawal of that token fails.
+     * @dev The balance equals the sum of credits unless tokens were ever sent to the contract directly;
+     *      then the total starts that much above the sum, which only makes the total cap bind earlier.
+     *      A proxy deployed with this version never needs this: its totals are exact from the start.
+     */
+    function initializeTotals(address[] calldata tokens) external onlyOwner reinitializer(2) {
+        SettlementStorage storage $ = _s();
+        for (uint256 i; i < tokens.length; ++i) {
+            $.totalCredit[tokens[i]] = IERC20(tokens[i]).balanceOf(address(this));
+        }
+    }
+
     /// @notice Gates `pull` and `deposit`. Credit that already exists keeps settling and withdrawing.
     function setTokenAllowed(address token, bool allowed) external onlyOwner {
         if (token == address(0)) revert ZeroAddress();
@@ -414,8 +592,18 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         emit TrustedProviderAllowed(provider, allowed);
     }
 
+    /// @notice Only an allowed mid provider can decide a job or be paid for a mid answer. A separate list
+    ///         from the trusted providers: a mid provider decides only together with one low-cost
+    ///         provider, a trusted provider decides alone, so being accepted as the first must not make
+    ///         an address acceptable as the second.
+    function setMidProvider(address provider, bool allowed) external onlyOwner {
+        if (provider == address(0)) revert ZeroAddress();
+        _s().midAllowed[provider] = allowed;
+        emit MidProviderAllowed(provider, allowed);
+    }
+
     /// @notice Stops `settle`, `settleBatch`, `pull` and `deposit`. Never stops `withdraw`,
-    ///         `closeChannel`, `lock`, `postReveal` or `postTrustedAnswer`.
+    ///         `closeChannel`, `lock`, `postReveal`, `postMidAnswer` or `postTrustedAnswer`.
     function setPaused(bool paused_) external onlyOwner {
         _s().config.paused = paused_;
         emit PausedSet(paused_);
@@ -428,6 +616,9 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     /**
      * @notice Redeems a voucher of a channel whose payee is this contract and credits what arrives to
      *         the channel's payer. Anyone may call; the voucher is the authorization.
+     * @dev Reverts, and so leaves the channel untouched, if the amount would exceed a cap (`setCaps`).
+     *      A voucher is cumulative and is redeemed whole: a payer whose voucher does not fit signs one
+     *      for a smaller cumulative amount; the larger one stays valid for later.
      * @return received Tokens that actually arrived (balance after minus balance before).
      */
     function pull(
@@ -437,12 +628,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     ) external nonReentrant returns (uint256 received) {
         SettlementStorage storage $ = _s();
         if ($.config.paused) revert SettlementsPaused();
-        _checkChannel($, descriptor);
-        uint256 balanceBefore = IERC20(descriptor.token).balanceOf(address(this));
-        RESERVE.settle(descriptor, cumulativeAmount, signature);
-        received = IERC20(descriptor.token).balanceOf(address(this)) - balanceBefore;
-        _credit($, descriptor.token, descriptor.payer, received);
-        emit Pulled(descriptor.payer, descriptor.token, cumulativeAmount, received);
+        return _pull($, descriptor, cumulativeAmount, signature);
     }
 
     /**
@@ -450,6 +636,8 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
      *         payer's credit (needs a voucher when above what is already settled), and the reserve
      *         refunds the rest of the deposit to the payer. Only the payer may call, so nobody else can
      *         close a channel under it. Never paused.
+     * @dev A capture above what is already settled is an inflow and the caps apply to it. A close that
+     *      captures nothing new (`captureAmount` equal to the settled amount) is never refused.
      */
     function closeChannel(
         ITIP20ChannelReserve.ChannelDescriptor calldata descriptor,
@@ -465,7 +653,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         received = IERC20(descriptor.token).balanceOf(address(this)) - balanceBefore;
         if (received != 0) {
             if (!$.tokenAllowed[descriptor.token]) revert TokenNotAllowed(descriptor.token);
-            _credit($, descriptor.token, descriptor.payer, received);
+            _creditInflow($, descriptor.token, descriptor.payer, received);
         }
         emit ChannelClosed(descriptor.payer, descriptor.token, captureAmount, received);
     }
@@ -478,7 +666,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         uint256 balanceBefore = IERC20(token).balanceOf(address(this));
         IERC20(token).safeTransferFrom(msg.sender, address(this), amount);
         received = IERC20(token).balanceOf(address(this)) - balanceBefore;
-        _credit($, token, msg.sender, received);
+        _creditInflow($, token, msg.sender, received);
         emit Deposited(msg.sender, token, received);
     }
 
@@ -491,7 +679,8 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     /// @dev Leaving one unit behind keeps the storage slot alive and the next credit cheap on Tempo.
     function withdraw(address token, uint256 amount, address to) external nonReentrant {
         if (to == address(0)) revert ZeroAddress();
-        Account storage acct = _s().accounts[token][msg.sender];
+        SettlementStorage storage $ = _s();
+        Account storage acct = $.accounts[token][msg.sender];
         uint256 until = acct.lockedUntil;
         if (block.timestamp < until) revert CreditIsLocked(until);
         uint256 balance = acct.balance;
@@ -499,6 +688,8 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         unchecked {
             acct.balance = uint208(balance - amount);
         }
+        // Checked: a credit is never larger than the total of its token.
+        $.totalCredit[token] -= amount;
         IERC20(token).safeTransfer(to, amount);
         emit Withdrawn(msg.sender, token, to, amount);
     }
@@ -535,7 +726,8 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     }
 
     /// @notice `pull` for each voucher, then `settleBatch`, in one transaction. With `strict` a failing
-    ///         pull reverts; without it a failing pull emits `PullRejected` and is skipped.
+    ///         pull reverts; without it a failing pull, one refused by a cap included, changes nothing,
+    ///         emits `PullRejected` and is skipped, and the other pulls and the jobs go on.
     function pullAndSettleBatch(PullRequest[] calldata pulls, Settlement[] calldata jobs, bool strict)
         external
         nonReentrant
@@ -545,31 +737,29 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         if (cfg.paused) revert SettlementsPaused();
         for (uint256 i; i < pulls.length; ++i) {
             PullRequest calldata p = pulls[i];
-            ITIP20ChannelReserve.ChannelDescriptor calldata d = p.descriptor;
-            if (strict) _checkChannel($, d);
-            bool ok = d.payee == address(this) && d.operator == address(0) && $.tokenAllowed[d.token];
-            uint256 received;
-            if (ok) {
-                uint256 balanceBefore = IERC20(d.token).balanceOf(address(this));
-                bytes memory ret;
-                (ok, ret) = address(RESERVE)
-                    .call(abi.encodeCall(ITIP20ChannelReserve.settle, (d, p.cumulativeAmount, p.signature)));
-                if (ok) {
-                    received = IERC20(d.token).balanceOf(address(this)) - balanceBefore;
-                } else if (strict) {
-                    assembly ("memory-safe") {
-                        revert(add(ret, 0x20), mload(ret))
-                    }
-                }
-            }
-            if (ok) {
-                _credit($, d.token, d.payer, received);
-                emit Pulled(d.payer, d.token, p.cumulativeAmount, received);
+            if (strict) {
+                _pull($, p.descriptor, p.cumulativeAmount, p.signature);
             } else {
-                emit PullRejected(d.payer, d.token, p.cumulativeAmount);
+                // In a call frame of its own, so that a failure at any point, after the reserve has
+                // moved the tokens included, undoes the whole pull and nothing else.
+                try this.pullForBatch(p.descriptor, p.cumulativeAmount, p.signature) {}
+                catch {
+                    emit PullRejected(p.descriptor.payer, p.descriptor.token, p.cumulativeAmount);
+                }
             }
         }
         _settleMany($, jobs, cfg, strict);
+    }
+
+    /// @dev One pull of a non-strict `pullAndSettleBatch`. Callable only by this contract on itself,
+    ///      inside that function's reentrancy guard and after its pause check.
+    function pullForBatch(
+        ITIP20ChannelReserve.ChannelDescriptor calldata descriptor,
+        uint96 cumulativeAmount,
+        bytes calldata signature
+    ) external {
+        if (msg.sender != address(this)) revert OnlySelf();
+        _pull(_s(), descriptor, cumulativeAmount, signature);
     }
 
     /**
@@ -637,17 +827,17 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     }
 
     /**
-     * @notice Puts a trusted answer on record before the trusted window ends. Anyone holding the signed
-     *         answer may call this; the trusted provider should, whenever the job is not settled shortly
-     *         before `revealDeadline + trustedWindow`.
-     * @dev Two effects. (1) The job can no longer be settled as Unresolved, whatever commitments the
-     *      settler presents, so the answer cannot be made worthless by leaving it out. (2) The posted
-     *      answer, and only it, stays usable in a settlement after the window (until `expiry`).
-     *      A trusted answer that was neither used in a settlement nor posted before the window ended is
-     *      worthless afterwards. Blocking Unresolved costs nobody anything: an unresolved job and an
-     *      expired job move the same money (none).
-     *      A later valid post replaces an earlier one while the window is open; a trusted provider that
-     *      signs two answers for one job lets whoever holds them choose.
+     * @notice Puts a trusted answer on record before the window ends (T = revealDeadline + trustedWindow).
+     *         Anyone holding the signed answer may call this; the trusted provider should, whenever the
+     *         job is not settled shortly before T.
+     * @dev An answer on record (1) must be carried by every settlement of the job that is not Agreed,
+     *      whatever commitments that settlement presents, so it cannot be left out; and (2) stays
+     *      usable from T until `expiry`, when an answer that is not on record is no longer accepted.
+     *      A later valid post replaces an earlier one while the window is open; a provider that signs
+     *      two answers for one job lets whoever holds them choose.
+     *      An answer over commitments that no settlement can use blocks every settlement of the job
+     *      except Agreed. That moves no money (the job expires instead) and only an allowlisted
+     *      provider can do it.
      */
     function postTrustedAnswer(
         JobAuthorization calldata auth,
@@ -657,27 +847,61 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         bytes32 answerHash,
         bytes calldata trustedSig
     ) external {
-        if (block.timestamp >= auth.expiry || _trustedWindowOver(auth.revealDeadline, _s().config.trustedWindow)) {
-            revert TrustedWindowPassed();
-        }
-        if (
-            answerHash == bytes32(0) || commitmentA == bytes32(0) || commitmentB == bytes32(0)
-                || price > auth.maxPriceTrusted || price > MAX_PRICE
-        ) revert InvalidEvidence();
-        SettlementStorage storage $ = _s();
-        if (!$.trustedAllowed[auth.trustedProvider]) revert InvalidEvidence();
-        bytes32 jobKey = _hashAuthorization(auth);
-        bytes32 structHash = _trustedHash(jobKey, price, commitmentA, commitmentB, answerHash);
-        if (!_validSignature(auth.trustedProvider, _typedHash(_domainSeparator(), structHash), trustedSig)) {
+        address provider = auth.trustedProvider;
+        if (!_s().trustedAllowed[provider]) revert InvalidEvidence();
+        if (commitmentA == bytes32(0) || commitmentB == bytes32(0) || answerHash == bytes32(0)) {
             revert InvalidEvidence();
         }
-        if (_nonceUsed($, auth.caller, auth.nonce)) revert SettlementRejected(jobKey, Reason.NonceUsed);
-        $.posted[jobKey][_ROLE_TRUSTED] = structHash;
-        emit TrustedAnswerPosted(jobKey, auth.trustedProvider, price, commitmentA, commitmentB, answerHash, trustedSig);
+        bytes32 jobKey = _hashAuthorization(auth);
+        bytes32 answer = _answerHash(TRUSTED_ANSWER_TYPEHASH, jobKey, price, commitmentA, commitmentB, answerHash);
+        _recordAnswer(auth, jobKey, _ROLE_TRUSTED, provider, auth.maxPriceTrusted, price, answer, trustedSig);
+        emit TrustedAnswerPosted(jobKey, provider, price, commitmentA, commitmentB, answerHash, trustedSig);
     }
 
-    /// @notice Frees the evidence slots of a job whose nonce is used. Settlement never clears them, to
-    ///         keep it cheap.
+    /// @notice Puts a mid answer on record before the window ends. Same rules and effects as
+    ///         `postTrustedAnswer`, for the job's mid provider.
+    function postMidAnswer(
+        JobAuthorization calldata auth,
+        uint256 price,
+        bytes32 commitmentA,
+        bytes32 commitmentB,
+        bytes32 answerHash,
+        bytes calldata midSig
+    ) external {
+        address provider = auth.midProvider;
+        if (provider == address(0) || !_s().midAllowed[provider]) revert InvalidEvidence();
+        if (commitmentA == bytes32(0) || commitmentB == bytes32(0) || answerHash == bytes32(0)) {
+            revert InvalidEvidence();
+        }
+        bytes32 jobKey = _hashAuthorization(auth);
+        bytes32 answer = _answerHash(MID_ANSWER_TYPEHASH, jobKey, price, commitmentA, commitmentB, answerHash);
+        _recordAnswer(auth, jobKey, _ROLE_MID, provider, auth.maxPriceMid, price, answer, midSig);
+        emit MidAnswerPosted(jobKey, provider, price, commitmentA, commitmentB, answerHash, midSig);
+    }
+
+    /// @dev The common part of `postTrustedAnswer` and `postMidAnswer`: time, price, signature and
+    ///      nonce checks, then the write. `answer` is the EIP-712 struct hash of the answer.
+    function _recordAnswer(
+        JobAuthorization calldata auth,
+        bytes32 jobKey,
+        uint256 role,
+        address provider,
+        uint256 maxPrice,
+        uint256 price,
+        bytes32 answer,
+        bytes calldata signature
+    ) private {
+        SettlementStorage storage $ = _s();
+        if (block.timestamp >= auth.expiry || _windowOver(auth.revealDeadline, $.config.trustedWindow)) {
+            revert TrustedWindowPassed();
+        }
+        if (price > maxPrice || price > MAX_PRICE) revert InvalidEvidence();
+        if (!_validSignature(provider, _typedHash(_domainSeparator(), answer), signature)) revert InvalidEvidence();
+        if (_nonceUsed($, auth.caller, auth.nonce)) revert SettlementRejected(jobKey, Reason.NonceUsed);
+        $.posted[jobKey][role] = answer;
+    }
+
+    /// @notice Frees the evidence slots of a job whose nonce is used. Settlement never clears them.
     function clearEvidence(JobAuthorization calldata auth) external {
         SettlementStorage storage $ = _s();
         if (!_nonceUsed($, auth.caller, auth.nonce)) revert InvalidEvidence();
@@ -686,6 +910,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         delete posted[_ROLE_A];
         delete posted[_ROLE_B];
         delete posted[_ROLE_TRUSTED];
+        delete posted[_ROLE_MID];
         delete $.deprecatedEvidence[jobKey];
     }
 
@@ -709,19 +934,36 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         return _s().nonceBitmap[caller][word];
     }
 
-    /// @notice What was posted on-chain for a job: the commitment opened by each provider's posted reveal
-    ///         and the struct hash of the posted trusted answer (zero where nothing was posted).
+    /// @notice What is on record for a job: the commitment opened by each provider's posted reveal and
+    ///         the struct hashes of the posted mid and trusted answers (zero where nothing was posted).
     function postedEvidence(bytes32 jobKey)
         external
         view
-        returns (bytes32 commitmentA, bytes32 commitmentB, bytes32 trustedAnswer)
+        returns (bytes32 commitmentA, bytes32 commitmentB, bytes32 midAnswer, bytes32 trustedAnswer)
     {
         mapping(uint256 => bytes32) storage posted = _s().posted[jobKey];
-        return (posted[_ROLE_A], posted[_ROLE_B], posted[_ROLE_TRUSTED]);
+        return (posted[_ROLE_A], posted[_ROLE_B], posted[_ROLE_MID], posted[_ROLE_TRUSTED]);
     }
 
     function treasury() external view returns (address) {
         return _s().config.treasury;
+    }
+
+    function flatFee() external view returns (uint256) {
+        return _s().config.flatFee;
+    }
+
+    function maxCreditPerAccount() external view returns (uint256) {
+        return _s().caps.maxCreditPerAccount;
+    }
+
+    function maxTotalPerToken() external view returns (uint256) {
+        return _s().caps.maxTotalPerToken;
+    }
+
+    /// @notice The sum of all credits of `token`. At most the contract's balance of it.
+    function totalCredit(address token) external view returns (uint256) {
+        return _s().totalCredit[token];
     }
 
     function feeBps() external view returns (uint256) {
@@ -744,7 +986,12 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         return _s().trustedAllowed[provider];
     }
 
-    /// @notice Unpacks the `result` word of a `JobSettled` event.
+    function isMidProvider(address provider) external view returns (bool) {
+        return _s().midAllowed[provider];
+    }
+
+    /// @notice Unpacks the `result` word of a `JobSettled` event. The amount paid to the mid provider is
+    ///         not in the word; it is the event's `paidMid` field. Flags: see `JobSettled`.
     function decodeResult(uint256 result)
         external
         pure
@@ -804,13 +1051,27 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         );
     }
 
+    /// @notice Digest the mid provider signs.
+    function midDigest(bytes32 jobKey, uint256 price, bytes32 commitmentA, bytes32 commitmentB, bytes32 answerHash)
+        external
+        view
+        returns (bytes32)
+    {
+        return _typedHash(
+            _domainSeparator(), _answerHash(MID_ANSWER_TYPEHASH, jobKey, price, commitmentA, commitmentB, answerHash)
+        );
+    }
+
     /// @notice Digest the trusted provider signs.
     function trustedDigest(bytes32 jobKey, uint256 price, bytes32 commitmentA, bytes32 commitmentB, bytes32 answerHash)
         external
         view
         returns (bytes32)
     {
-        return _typedHash(_domainSeparator(), _trustedHash(jobKey, price, commitmentA, commitmentB, answerHash));
+        return _typedHash(
+            _domainSeparator(),
+            _answerHash(TRUSTED_ANSWER_TYPEHASH, jobKey, price, commitmentA, commitmentB, answerHash)
+        );
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -843,14 +1104,19 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
     struct Work {
         bytes32 commitmentA;
         bytes32 commitmentB;
+        bytes32 midAnswer; // struct hash of the mid answer carried, zero if none
+        bytes32 trustedAnswer; // struct hash of the trusted answer carried, zero if none
         bytes32 finalHash;
         uint256 flags;
         uint256 paidA;
         uint256 paidB;
+        uint256 paidMid;
         uint256 paidTrusted;
-        uint256 fee;
+        uint256 fee; // everything credited to the treasury, the flat fee included
+        uint256 flatFee;
         uint256 charge;
         Outcome outcome;
+        bool windowOver;
     }
 
     /// @dev Checks everything, then writes. Returns a reason instead of reverting so that a batch can
@@ -863,41 +1129,43 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         jobKey = _hashAuthorization(a);
         Work memory w;
 
-        // 1. Checks that need no signature and no storage.
+        // 1. Checks that need no signature and no storage, and the outcome.
         if (block.timestamp >= a.expiry) return (jobKey, Reason.Expired);
-        {
-            address caller = a.caller;
-            address pa = a.providerA;
-            address pb = a.providerB;
-            address tp = a.trustedProvider;
-            if (caller == pa || caller == pb || caller == tp || pa == pb || pa == tp || pb == tp) {
-                return (jobKey, Reason.PartiesNotDistinct);
-            }
-        }
+        if (!_partiesDistinct(a)) return (jobKey, Reason.PartiesNotDistinct);
         if (cfg.feeBps > a.maxFeeBps) return (jobKey, Reason.FeeAboveMax);
+        if (cfg.flatFee > a.maxFlatFee) return (jobKey, Reason.FlatFeeAboveMax);
 
+        // A zero answer hash means "absent": that provider did not reveal, or did not answer.
         bool revealedA = s.answerHashA != bytes32(0);
         bool revealedB = s.answerHashB != bytes32(0);
+        bool midAnswered = s.midHash != bytes32(0);
         bool answered = s.trustedHash != bytes32(0);
         if (revealedA && revealedB && s.answerHashA == s.answerHashB) {
+            if (midAnswered) return (jobKey, Reason.UnneededMidAnswer);
             if (answered) return (jobKey, Reason.UnneededTrustedAnswer);
             w.outcome = Outcome.Agreed;
         } else {
             if (!(revealedA && revealedB) && block.timestamp < a.revealDeadline) {
                 return (jobKey, Reason.RevealDeadlineNotReached);
             }
+            if (midAnswered && a.midProvider == address(0)) return (jobKey, Reason.NoMidProvider);
+            w.windowOver = _windowOver(a.revealDeadline, cfg.trustedWindow);
             if (answered) {
+                // The highest rung present decides.
                 w.outcome = Outcome.Escalated;
+            } else if (midAnswered && (s.midHash == s.answerHashA || s.midHash == s.answerHashB)) {
+                // A mid answer decides only by agreeing with a revealed answer (midHash is not zero
+                // here, so it never equals the hash of a provider that did not reveal).
+                w.outcome = Outcome.MidDecided;
             } else {
-                if (!_trustedWindowOver(a.revealDeadline, cfg.trustedWindow)) {
-                    return (jobKey, Reason.TrustedWindowNotOver);
-                }
+                if (!w.windowOver) return (jobKey, Reason.TrustedWindowNotOver);
                 w.outcome = Outcome.Unresolved;
             }
         }
         if (
             (revealedA && (s.priceA > a.maxPriceA || s.priceA > MAX_PRICE))
                 || (revealedB && (s.priceB > a.maxPriceB || s.priceB > MAX_PRICE))
+                || (midAnswered && (s.priceMid > a.maxPriceMid || s.priceMid > MAX_PRICE))
                 || (answered && (s.priceTrusted > a.maxPriceTrusted || s.priceTrusted > MAX_PRICE))
         ) return (jobKey, Reason.PriceAboveMax);
 
@@ -928,46 +1196,51 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
                 ),
                 s.sigB
             )) return (jobKey, Reason.BadSignatureB);
+        if (midAnswered) {
+            if (!$.midAllowed[a.midProvider]) return (jobKey, Reason.MidProviderNotAllowed);
+            w.midAnswer = _answerHash(MID_ANSWER_TYPEHASH, jobKey, s.priceMid, w.commitmentA, w.commitmentB, s.midHash);
+            if (!_validSignature(a.midProvider, _typedHash(separator, w.midAnswer), s.midSig)) {
+                return (jobKey, Reason.BadMidSignature);
+            }
+        }
         if (answered) {
             if (!$.trustedAllowed[a.trustedProvider]) return (jobKey, Reason.TrustedProviderNotAllowed);
-            bytes32 structHash = _trustedHash(jobKey, s.priceTrusted, w.commitmentA, w.commitmentB, s.trustedHash);
-            if (!_validSignature(a.trustedProvider, _typedHash(separator, structHash), s.trustedSig)) {
+            w.trustedAnswer = _answerHash(
+                TRUSTED_ANSWER_TYPEHASH, jobKey, s.priceTrusted, w.commitmentA, w.commitmentB, s.trustedHash
+            );
+            if (!_validSignature(a.trustedProvider, _typedHash(separator, w.trustedAnswer), s.trustedSig)) {
                 return (jobKey, Reason.BadTrustedSignature);
             }
-            // After its window a trusted answer counts only if it was put on record in time.
-            if (
-                _trustedWindowOver(a.revealDeadline, cfg.trustedWindow) && $.posted[jobKey][_ROLE_TRUSTED] != structHash
-            ) return (jobKey, Reason.TrustedAnswerLate);
         }
 
-        // 3. Who is paid what. Prices are below 2^56 and feeBps at most 2000: no overflow.
-        unchecked {
-            uint256 halfBps = cfg.feeBps;
-            w.flags = (revealedA ? _FLAG_REVEALED_A : 0) | (revealedB ? _FLAG_REVEALED_B : 0);
-            if (w.outcome != Outcome.Unresolved) {
-                if (w.outcome == Outcome.Agreed) {
-                    w.finalHash = s.answerHashA;
-                } else {
-                    w.finalHash = s.trustedHash;
-                    uint256 half = s.priceTrusted * halfBps / 20000;
-                    w.paidTrusted = s.priceTrusted - half;
-                    w.fee = 2 * half;
-                    w.charge = s.priceTrusted + half;
-                }
-                if (s.answerHashA == w.finalHash) {
-                    uint256 half = s.priceA * halfBps / 20000;
-                    w.paidA = s.priceA - half;
-                    w.fee += 2 * half;
-                    w.charge += s.priceA + half;
-                    w.flags |= _FLAG_MATCHED_A;
-                }
-                if (s.answerHashB == w.finalHash) {
-                    uint256 half = s.priceB * halfBps / 20000;
-                    w.paidB = s.priceB - half;
-                    w.fee += 2 * half;
-                    w.charge += s.priceB + half;
-                    w.flags |= _FLAG_MATCHED_B;
-                }
+        // 3. Who is paid what: the deciding provider, and every other provider whose answer equals the
+        //    final hash. The final hash is not zero, so an absent answer never equals it. Every outcome
+        //    but Unresolved pays at least one provider, and the flat fee is charged once for it.
+        w.flags = (revealedA ? _FLAG_REVEALED_A : 0) | (revealedB ? _FLAG_REVEALED_B : 0)
+            | (midAnswered ? _FLAG_MID_ANSWERED : 0);
+        if (w.outcome != Outcome.Unresolved) {
+            w.flatFee = cfg.flatFee;
+            w.fee = w.flatFee;
+            w.charge = w.flatFee;
+            if (w.outcome == Outcome.Agreed) {
+                w.finalHash = s.answerHashA;
+            } else if (w.outcome == Outcome.MidDecided) {
+                w.finalHash = s.midHash;
+            } else {
+                w.finalHash = s.trustedHash;
+                w.paidTrusted = _charge(w, s.priceTrusted, cfg.feeBps);
+            }
+            if (s.answerHashA == w.finalHash) {
+                w.paidA = _charge(w, s.priceA, cfg.feeBps);
+                w.flags |= _FLAG_MATCHED_A;
+            }
+            if (s.answerHashB == w.finalHash) {
+                w.paidB = _charge(w, s.priceB, cfg.feeBps);
+                w.flags |= _FLAG_MATCHED_B;
+            }
+            if (s.midHash == w.finalHash) {
+                w.paidMid = _charge(w, s.priceMid, cfg.feeBps);
+                w.flags |= _FLAG_MID_MATCHED;
             }
         }
         if (w.charge > a.budget) return (jobKey, Reason.OverBudget);
@@ -977,18 +1250,9 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         uint256 word = bitmap[a.nonce >> 8];
         uint256 bit = 1 << (a.nonce & 0xff);
         if (word & bit != 0) return (jobKey, Reason.NonceUsed);
-        if (w.flags & (_FLAG_REVEALED_A | _FLAG_REVEALED_B) != (_FLAG_REVEALED_A | _FLAG_REVEALED_B)) {
-            // A reveal is claimed missing: reject if that provider published, with `postReveal`, the
-            // reveal of the very commitment this settlement uses for it.
-            mapping(uint256 => bytes32) storage posted = $.posted[jobKey];
-            if (
-                (w.flags & _FLAG_REVEALED_A == 0 && posted[_ROLE_A] == w.commitmentA)
-                    || (w.flags & _FLAG_REVEALED_B == 0 && posted[_ROLE_B] == w.commitmentB)
-            ) return (jobKey, Reason.EvidenceContradicts);
-        }
-        // A trusted answer on record: the job is not unresolved, whatever this settlement presents.
-        if (w.outcome == Outcome.Unresolved && $.posted[jobKey][_ROLE_TRUSTED] != bytes32(0)) {
-            return (jobKey, Reason.TrustedAnswerPosted);
+        if (w.outcome != Outcome.Agreed) {
+            Reason evidence = _checkEvidence($.posted[jobKey], a.midProvider != address(0), w);
+            if (evidence != Reason.None) return (jobKey, evidence);
         }
         if (w.charge != 0) {
             mapping(address => Account) storage accounts = $.accounts[a.token];
@@ -1001,6 +1265,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
                 payer.balance = uint208(balance - w.charge);
                 if (w.paidA != 0) accounts[a.providerA].balance += uint208(w.paidA);
                 if (w.paidB != 0) accounts[a.providerB].balance += uint208(w.paidB);
+                if (w.paidMid != 0) accounts[a.midProvider].balance += uint208(w.paidMid);
                 if (w.paidTrusted != 0) accounts[a.trustedProvider].balance += uint208(w.paidTrusted);
                 if (w.fee != 0) accounts[cfg.treasury].balance += uint208(w.fee);
             }
@@ -1011,13 +1276,71 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         return (jobKey, Reason.None);
     }
 
-    /// @dev True from `revealDeadline + trustedWindow` on; written without the sum so it cannot overflow.
-    function _trustedWindowOver(uint256 revealDeadline, uint256 window) private view returns (bool) {
+    /// @dev Caller, both low-cost providers and the trusted provider are four different addresses, and
+    ///      the mid provider, if the job has one, is a fifth.
+    function _partiesDistinct(JobAuthorization calldata a) private pure returns (bool) {
+        address caller = a.caller;
+        address pa = a.providerA;
+        address pb = a.providerB;
+        address mid = a.midProvider;
+        address tp = a.trustedProvider;
+        if (caller == pa || caller == pb || caller == tp || pa == pb || pa == tp || pb == tp) return false;
+        return mid == address(0) || (mid != caller && mid != pa && mid != pb && mid != tp);
+    }
+
+    /// @dev Adds one payee to the settlement: the caller is charged `price + half`, the treasury gets
+    ///      `2 * half`, the payee gets the returned `price - half`, with half = floor(price * bps / 20000).
+    ///      A price is below 2^56 and the fee at most 2000 bps, so nothing here overflows.
+    function _charge(Work memory w, uint256 price, uint256 bps) private pure returns (uint256 net) {
+        unchecked {
+            uint256 half = price * bps / 20000;
+            w.fee += 2 * half;
+            w.charge += price + half;
+            net = price - half;
+        }
+    }
+
+    /// @dev The evidence rules for a settlement that is not Agreed. `posted` is the job's record.
+    function _checkEvidence(mapping(uint256 => bytes32) storage posted, bool hasMid, Work memory w)
+        private
+        view
+        returns (Reason)
+    {
+        // A reveal is claimed missing: reject if that provider published, with `postReveal`, the reveal
+        // of the very commitment this settlement uses for it.
+        if (
+            (w.flags & _FLAG_REVEALED_A == 0 && posted[_ROLE_A] == w.commitmentA)
+                || (w.flags & _FLAG_REVEALED_B == 0 && posted[_ROLE_B] == w.commitmentB)
+        ) return Reason.EvidenceContradicts;
+        // Mid and trusted answer, the same rule for each: the answer this settlement carries (zero for
+        // none) must be the one on record (zero for none), except that before the window ends an
+        // answer may be carried while nothing is on record.
+        bytes32 onRecord;
+        if (hasMid) {
+            onRecord = posted[_ROLE_MID];
+            if (onRecord != w.midAnswer) {
+                if (onRecord != bytes32(0)) return Reason.MidAnswerPosted;
+                if (w.windowOver) return Reason.MidAnswerLate;
+            }
+        }
+        onRecord = posted[_ROLE_TRUSTED];
+        if (onRecord != w.trustedAnswer) {
+            if (onRecord != bytes32(0)) return Reason.TrustedAnswerPosted;
+            if (w.windowOver) return Reason.TrustedAnswerLate;
+        }
+        return Reason.None;
+    }
+
+    /// @dev True from T = revealDeadline + window on; written without the sum so it cannot overflow.
+    function _windowOver(uint256 revealDeadline, uint256 window) private view returns (bool) {
         return block.timestamp >= revealDeadline && block.timestamp - revealDeadline >= window;
     }
 
     function _emitSettled(bytes32 jobKey, JobAuthorization calldata a, Work memory w) private {
-        // Each amount is below 2^60: a price is at most 2^56 - 1 and the fee at most 3 * 10% of that.
+        // Each amount is below 2^60: a price is at most 2^56 - 1, and the fee is at most 20% of each of
+        // at most three prices (two different answers cannot both equal the final one, so the payees
+        // are at most the trusted provider, the mid provider and one low-cost provider) plus the flat
+        // fee of at most MAX_FLAT_FEE.
         uint256 result = uint256(w.outcome) | (w.flags << 8) | (w.paidA << 16) | (w.paidB << 76)
             | (w.paidTrusted << 136) | (w.fee << 196);
         emit JobSettled(
@@ -1026,11 +1349,14 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
             a.token,
             a.providerA,
             a.providerB,
+            a.midProvider,
             a.trustedProvider,
             a.taskClass,
             a.specHash,
             w.finalHash,
-            result
+            result,
+            w.paidMid,
+            w.flatFee
         );
     }
 
@@ -1049,12 +1375,39 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         if (!$.tokenAllowed[d.token]) revert TokenNotAllowed(d.token);
     }
 
-    function _credit(SettlementStorage storage $, address token, address account, uint256 amount) private {
+    /// @dev `pull` without the pause check and the reentrancy guard.
+    function _pull(
+        SettlementStorage storage $,
+        ITIP20ChannelReserve.ChannelDescriptor calldata descriptor,
+        uint96 cumulativeAmount,
+        bytes calldata signature
+    ) private returns (uint256 received) {
+        _checkChannel($, descriptor);
+        uint256 balanceBefore = IERC20(descriptor.token).balanceOf(address(this));
+        RESERVE.settle(descriptor, cumulativeAmount, signature);
+        received = IERC20(descriptor.token).balanceOf(address(this)) - balanceBefore;
+        _creditInflow($, descriptor.token, descriptor.payer, received);
+        emit Pulled(descriptor.payer, descriptor.token, cumulativeAmount, received);
+    }
+
+    /// @dev Credits tokens that have just arrived to `account` and adds them to the token's total.
+    ///      The only place where credit is created, and the only place where the caps are checked.
+    ///      Reverts if a cap would be exceeded; the caller's revert then undoes the transfer.
+    function _creditInflow(SettlementStorage storage $, address token, address account, uint256 amount) private {
         if (amount == 0) return;
+        Caps memory caps = $.caps;
         Account storage acct = $.accounts[token][account];
         uint256 balance = uint256(acct.balance) + amount;
+        uint256 total = $.totalCredit[token] + amount;
+        if (caps.maxCreditPerAccount != 0 && balance > caps.maxCreditPerAccount) {
+            revert AccountCapExceeded(caps.maxCreditPerAccount, balance);
+        }
+        if (caps.maxTotalPerToken != 0 && total > caps.maxTotalPerToken) {
+            revert TotalCapExceeded(caps.maxTotalPerToken, total);
+        }
         if (balance > type(uint208).max) revert AmountTooLarge();
         acct.balance = uint208(balance);
+        $.totalCredit[token] = total;
     }
 
     function _nonceUsed(SettlementStorage storage $, address caller, uint256 nonce) private view returns (bool) {
@@ -1081,7 +1434,7 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         }
     }
 
-    /// @dev keccak256(abi.encode(JOB_AUTHORIZATION_TYPEHASH, auth)): the struct is fifteen static words,
+    /// @dev keccak256(abi.encode(JOB_AUTHORIZATION_TYPEHASH, auth)): the struct is eighteen static words,
     ///      copied straight from calldata. A dirty address word makes the hash differ from what the
     ///      caller signed, and the typed accessors revert on it.
     function _hashAuthorization(JobAuthorization calldata auth) private pure returns (bytes32 h) {
@@ -1089,8 +1442,8 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         assembly ("memory-safe") {
             let m := mload(0x40)
             mstore(m, typeHash)
-            calldatacopy(add(m, 0x20), auth, 0x1e0)
-            h := keccak256(m, 0x200)
+            calldatacopy(add(m, 0x20), auth, 0x240)
+            h := keccak256(m, 0x260)
         }
     }
 
@@ -1123,12 +1476,17 @@ contract WorkSettlement is Initializable, Ownable2StepUpgradeable, UUPSUpgradeab
         );
     }
 
-    function _trustedHash(bytes32 jobKey, uint256 price, bytes32 commitmentA, bytes32 commitmentB, bytes32 answerHash)
-        private
-        pure
-        returns (bytes32)
-    {
-        return keccak256(abi.encode(TRUSTED_ANSWER_TYPEHASH, jobKey, price, commitmentA, commitmentB, answerHash));
+    /// @dev Struct hash of a MidAnswer or a TrustedAnswer: same fields, different type hash, so one can
+    ///      never stand in for the other.
+    function _answerHash(
+        bytes32 typeHash,
+        bytes32 jobKey,
+        uint256 price,
+        bytes32 commitmentA,
+        bytes32 commitmentB,
+        bytes32 answerHash
+    ) private pure returns (bytes32) {
+        return keccak256(abi.encode(typeHash, jobKey, price, commitmentA, commitmentB, answerHash));
     }
 
     /**

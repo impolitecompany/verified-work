@@ -1,21 +1,31 @@
-No files changed, compilation skipped
 Ran 1 test for test/Gas.t.sol:GasTest
-[PASS] test_GasReport() (gas: 7347044)
+[PASS] test_GasReport() (gas: 9862790)
 Logs:
-  89899  pull (credit slot exists)
-  158079  settle, agreed, first job of fresh parties
-  89681  settle, agreed, steady state
-  115276  settle, escalated, first for the trusted provider
-  98256  settle, escalated, steady state
-  90711  settleBatch, 1 agreed job
-  412821  settleBatch, 10 agreed jobs
-  1851611  settleBatch, 50 agreed jobs
-  35969  batch marginal per agreed job
-  479881  settleBatch, 10 escalated jobs
-  469601  pullAndSettleBatch, 1 voucher + 10 agreed jobs
-  79156  withdraw (recipient holds no tokens yet)
-  62056  withdraw (recipient holds tokens)
-  92748  closeChannel
-  33936  lock
-Suite result: ok. 1 passed; 0 failed; 0 skipped; finished in 32.97ms (30.89ms CPU time)
-Ran 1 test suite in 33.70ms (32.97ms CPU time): 1 tests passed, 0 failed, 0 skipped (1 total tests)
+  97883  pull (credit slot exists)
+  160305  settle, agreed, first job of fresh parties
+  91905  settle, agreed, steady state
+  120363  settle, escalated, first for the trusted provider
+  103241  settle, escalated, steady state
+  93028  settleBatch, 1 agreed job
+  438237  settleBatch, 10 agreed jobs
+  1981523  settleBatch, 50 agreed jobs
+  38582  batch marginal per agreed job
+  533026  settleBatch, 10 escalated jobs
+  501797  pullAndSettleBatch, 1 voucher + 10 agreed jobs
+  84391  withdraw (recipient holds no tokens yet)
+  67291  withdraw (recipient holds tokens)
+  92789  closeChannel
+  34041  lock
+  92405  settle, agreed, steady state, job that names a mid provider
+  123308  settle, mid-decided, first for the mid provider
+  106218  settle, mid-decided, steady state
+  114488  settle, full escalation (mid matches neither, trusted matches A), steady state
+  119930  settle, full escalation, mid, trusted and A equal (three payees), steady state
+  91917  settle, agreed, steady state, flat fee 2500
+  91929  settle, agreed, steady state, caps set below the credits
+  67291  withdraw, caps set below the credits
+  78668  deposit, both caps set and not binding
+
+Suite result: ok. 1 passed; 0 failed; 0 skipped; finished in 29.00ms (20.54ms CPU time)
+
+Ran 1 test suite in 32.96ms (29.00ms CPU time): 1 tests passed, 0 failed, 0 skipped (1 total tests)

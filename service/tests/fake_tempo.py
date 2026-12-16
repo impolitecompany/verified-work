@@ -18,6 +18,7 @@ from vw_client.settlement_backend import (
     COMPUTE_CHANNEL_ID,
     DESCRIPTOR_ABI_TYPE,
     GET_VOUCHER_DIGEST,
+    POST_MID_ANSWER,
     POST_REVEAL,
     POST_REVEAL_TYPES,
     POST_TRUSTED_ANSWER,
@@ -42,12 +43,13 @@ from vw_service.testnet_run import FEE_MANAGER, OPENED_TOPIC, PATH_USD, RESERVE,
 CONTRACT = bytes.fromhex("109dfe04aadf891c3f3445c5395b5577c0b58aad")
 OUSD = bytes.fromhex("20c0000000000000000000006a37da5c996874be")
 AUTH_FIELDS = (
-    "caller", "nonce", "token", "provider_a", "provider_b", "trusted_provider", "task_class", "spec_hash",
-    "max_price_a", "max_price_b", "max_price_trusted", "max_fee_bps", "budget", "reveal_deadline", "expiry",
+    "caller", "nonce", "token", "provider_a", "provider_b", "mid_provider", "trusted_provider", "task_class",
+    "spec_hash", "max_price_a", "max_price_b", "max_price_mid", "max_price_trusted", "max_fee_bps", "max_flat_fee", "budget",
+    "reveal_deadline", "expiry",
 )  # fmt: skip
 SETTLEMENT_FIELDS = (
     "price_a", "answer_hash_a", "salt_a", "commitment_a", "price_b", "answer_hash_b", "salt_b", "commitment_b",
-    "price_trusted", "trusted_hash", "caller_sig", "sig_a", "sig_b", "trusted_sig",
+    "price_mid", "mid_hash", "price_trusted", "trusted_hash", "caller_sig", "sig_a", "sig_b", "mid_sig", "trusted_sig",
 )  # fmt: skip
 
 
@@ -140,6 +142,10 @@ class FakeTempo:
                 raise Revert("unknown token function")
             views = {
                 selector("feeBps()"): lambda: mirror.fee_bps(),
+                selector("flatFee()"): lambda: mirror.flat_fee(),
+                selector("maxCreditPerAccount()"): lambda: mirror.max_credit_per_account(),
+                selector("maxTotalPerToken()"): lambda: mirror.max_total_per_token(),
+                selector("totalCredit(address)"): lambda: mirror.total_credit(body[12:32]),
                 selector("trustedWindow()"): lambda: mirror.trusted_window(),
                 selector("paused()"): lambda: int(mirror.paused),
                 selector("owner()"): lambda: self.owner,
@@ -149,15 +155,17 @@ class FakeTempo:
                 selector("lockedUntil(address,address)"): lambda: mirror.locked_until(body[12:32], body[44:64]),
                 selector("isNonceUsed(address,uint256)"): lambda: int(mirror.is_nonce_used(body[12:32], int.from_bytes(body[32:64], "big"))),
                 selector("isTrustedProvider(address)"): lambda: int(mirror.is_trusted_provider(body[12:32])),
+                selector("isMidProvider(address)"): lambda: int(mirror.is_mid_provider(body[12:32])),
             }
             if head in views:
                 return word(views[head]()), [], 25_000
             if head == selector("postedEvidence(bytes32)"):
                 return b"".join(mirror.posted_evidence(body[:32])), [], 26_000
-            if head == selector("setTrustedProvider(address,bool)"):
+            if head in (selector("setTrustedProvider(address,bool)"), selector("setMidProvider(address,bool)")):
                 if sender != self.owner:
                     raise Revert("OwnableUnauthorizedAccount", selector("OwnableUnauthorizedAccount(address)") + word(sender))
-                mirror.set_trusted_provider(body[12:32], bool(body[63]))
+                mid = head == selector("setMidProvider(address,bool)")
+                (mirror.set_mid_provider if mid else mirror.set_trusted_provider)(body[12:32], bool(body[63]))
                 return b"", [], 41_000
             if head == selector("lock(address,uint256)"):
                 mirror.lock(sender, body[12:32], int.from_bytes(body[32:64], "big"))
@@ -190,9 +198,9 @@ class FakeTempo:
                 raw, *rest = decode(POST_REVEAL_TYPES, body)
                 mirror.post_reveal(sender, auth_from(raw), *rest)
                 return b"", [], 95_000
-            if head == POST_TRUSTED_ANSWER:
+            if head in (POST_TRUSTED_ANSWER, POST_MID_ANSWER):
                 raw, *rest = decode(POST_TRUSTED_TYPES, body)
-                mirror.post_trusted_answer(auth_from(raw), *rest)
+                (mirror.post_mid_answer if head == POST_MID_ANSWER else mirror.post_trusted_answer)(auth_from(raw), *rest)
                 return b"", [], 90_000
         except SettlementRejected as rejected:
             data = REJECTED_SELECTOR + encode(["bytes32", "uint8"], [rejected.job_key, int(rejected.reason)])

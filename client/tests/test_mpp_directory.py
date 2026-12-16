@@ -183,7 +183,7 @@ class Rpc:
         assert method == "eth_call", method  # a provider never asks the node to send anything
         head = bytes.fromhex(params[0]["data"][2:10])
         values = {
-            selector("feeBps()"): self.fee_bps, selector("creditOf(address,address)"): self.credit,
+            selector("feeBps()"): self.fee_bps, selector("flatFee()"): 0, selector("creditOf(address,address)"): self.credit,
             selector("lockedUntil(address,address)"): self.locked_until,
             selector("isNonceUsed(address,uint256)"): int(self.nonce_used),
             selector("isTrustedProvider(address)"): int(self.trusted),
@@ -243,8 +243,8 @@ def test_the_cli_built_provider_reads_the_contract_before_any_model_call(reason:
     node.access = Upstream()
     caller = Signer("0x" + "22" * 32)
     auth = JobAuthorization(
-        caller.address, 1, node.token, node.address, b"\x0b" * 20, b"\x0c" * 20, task_class_id("arith"),
-        keccak256(b"q"), 1_000, 1_000, 1_000, 200, 5_000, 2**33, 2**33 + 600,
+        caller.address, 1, node.token, node.address, b"\x0b" * 20, bytes(20), b"\x0c" * 20, task_class_id("arith"),
+        keccak256(b"q"), 1_000, 1_000, 0, 1_000, 200, 0, 5_000, 2**33, 2**33 + 600,
     )  # fmt: skip
     signature = caller.sign_digest(node.domain.digest(auth.job_key()))
     spoil(rpc)

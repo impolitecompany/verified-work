@@ -13,7 +13,8 @@ The config names environment variables; it never holds a secret itself:
       "token": "0x20c0000000000000000000006a37da5c996874be",
       "fee_bps": 200,                            the contract's fee, to gross bids up
       "task_classes": ["arith", "string", "trace"],
-      "roles": ["low_cost"],                     or ["trusted"]
+      "roles": ["low_cost"],                     or ["mid"] or ["trusted"]: those two need the contract owner to
+                                                 put the address on the mid or the trusted allowlist
       "family": "openai",                        the vendor family of the model
       "listen": {"host": "127.0.0.1", "port": 8101},
       "public_endpoint": "https://provider.example.com",
@@ -36,8 +37,9 @@ The config names environment variables; it never holds a secret itself:
 
 Before any model call the provider reads the settlement contract through that RPC URL (`eth_call`
 only) and refuses a job unless the caller's signed authorization is valid, the caller's credit covers
-the budget and is locked until the job's expiry, the trusted provider is on the contract's allowlist,
-the fee is within the job's maximum and the nonce is unused. Without an RPC URL it refuses to start;
+the budget and is locked until the job's expiry, the trusted provider is on the contract's allowlist
+(and, when this provider is the job's mid provider, that it is on the contract's mid allowlist), the
+fee is within the job's maximum and the nonce is unused. Without an RPC URL it refuses to start;
 `"allow_unfunded_jobs": true` skips the check and is for tests and recorded answers only. Requests are
 accepted only with the access token the provider put into its signed registration, so only relayers it
 registered with can give it work; set `"access_token_env"` to keep the token across restarts.

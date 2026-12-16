@@ -48,11 +48,14 @@ contract WorkSettlementTest is SettlementTest {
             address(token),
             pa,
             pb,
+            address(0),
             tp,
             s.auth.taskClass,
             s.auth.specHash,
             ANSWER,
-            _result(WorkSettlement.Outcome.Agreed, 15, NET_A, NET_B, 0, 200 + 246)
+            _result(WorkSettlement.Outcome.Agreed, 15, NET_A, NET_B, 0, 200 + 246),
+            0,
+            0
         );
         vm.prank(stranger); // permissionless
         ws.settle(s);
@@ -130,11 +133,14 @@ contract WorkSettlementTest is SettlementTest {
             address(token),
             pa,
             pb,
+            address(0),
             tp,
             s.auth.taskClass,
             s.auth.specHash,
             hT,
-            _result(WorkSettlement.Outcome.Escalated, flags, payA ? NET_A : 0, payB ? NET_B : 0, NET_T, fee)
+            _result(WorkSettlement.Outcome.Escalated, flags, payA ? NET_A : 0, payB ? NET_B : 0, NET_T, fee),
+            0,
+            0
         );
         ws.settle(s);
         assertEq(_credit(caller), FUNDING - CHARGE_T - (payA ? CHARGE_A : 0) - (payB ? CHARGE_B : 0));
@@ -155,11 +161,14 @@ contract WorkSettlementTest is SettlementTest {
             address(token),
             pa,
             pb,
+            address(0),
             tp,
             s.auth.taskClass,
             s.auth.specHash,
             bytes32(0),
-            _result(WorkSettlement.Outcome.Unresolved, 3, 0, 0, 0, 0)
+            _result(WorkSettlement.Outcome.Unresolved, 3, 0, 0, 0, 0),
+            0,
+            0
         );
         ws.settle(s);
         assertEq(_credit(caller), FUNDING);
@@ -172,8 +181,10 @@ contract WorkSettlementTest is SettlementTest {
         vm.recordLogs();
         ws.settle(_build(_auth(3), ANSWER, 0, 0));
         Vm.Log[] memory logs = vm.getRecordedLogs();
-        (,,,,,,, uint256 result) =
-            abi.decode(logs[0].data, (address, address, address, address, bytes32, bytes32, bytes32, uint256));
+        (,,,,,,,, uint256 result,,) = abi.decode(
+            logs[0].data,
+            (address, address, address, address, address, bytes32, bytes32, bytes32, uint256, uint256, uint256)
+        );
         (WorkSettlement.Outcome outcome, uint8 flags, uint256 paidA, uint256 paidB, uint256 paidT, uint256 fee) =
             ws.decodeResult(result);
         assertEq(paidA + paidB + paidT + fee, 0);
@@ -345,8 +356,7 @@ contract WorkSettlementTest is SettlementTest {
         ws.settle(s);
         _expectReject(s, WorkSettlement.Reason.NonceUsed);
         _expectReject(_build(_auth(5), ANSWER, ANSWER, 0), WorkSettlement.Reason.NonceUsed);
-        // A trusted answer produced now is late before it is a replay.
-        _expectReject(_build(_auth(5), ANSWER, OTHER, ANSWER), WorkSettlement.Reason.TrustedAnswerLate);
+        _expectReject(_build(_auth(5), ANSWER, OTHER, ANSWER), WorkSettlement.Reason.NonceUsed);
     }
 
     function test_Replay_BitmapWords() public {
@@ -378,7 +388,7 @@ contract WorkSettlementTest is SettlementTest {
     }
 
     function test_Auth_EveryTamperedFieldRejected() public {
-        for (uint256 field; field < 15; ++field) {
+        for (uint256 field; field < 18; ++field) {
             WorkSettlement.Settlement memory s = _build(_auth(0), ANSWER, ANSWER, 0);
             if (field == 0) s.auth.caller = stranger;
             if (field == 1) s.auth.nonce = 1;
@@ -395,6 +405,9 @@ contract WorkSettlementTest is SettlementTest {
             if (field == 12) s.auth.budget += 1;
             if (field == 13) s.auth.revealDeadline += 1;
             if (field == 14) s.auth.expiry += 1;
+            if (field == 15) s.auth.midProvider = stranger;
+            if (field == 16) s.auth.maxPriceMid += 1;
+            if (field == 17) s.auth.maxFlatFee += 1;
             _expectReject(s, WorkSettlement.Reason.BadCallerSignature);
         }
         assertEq(_credit(caller), FUNDING);
@@ -1259,7 +1272,7 @@ contract WorkSettlementTest is SettlementTest {
         WorkSettlement.JobAuthorization memory a = _auth(0);
         bytes32 jobKey = _postRevealB(a, ANSWER);
         bytes32 cB = _commitment(jobKey, pb, ANSWER, _saltB(jobKey));
-        (bytes32 postedA, bytes32 postedB, bytes32 postedT) = ws.postedEvidence(jobKey);
+        (bytes32 postedA, bytes32 postedB,, bytes32 postedT) = ws.postedEvidence(jobKey);
         assertEq(postedA, bytes32(0));
         assertEq(postedB, cB);
         assertEq(postedT, bytes32(0));
@@ -1285,7 +1298,7 @@ contract WorkSettlementTest is SettlementTest {
         assertEq(_credit(pb), NET_B);
         // The slots can be freed afterwards by anyone.
         ws.clearEvidence(a);
-        (, postedB,) = ws.postedEvidence(jobKey);
+        (, postedB,,) = ws.postedEvidence(jobKey);
         assertEq(postedB, bytes32(0));
     }
 
@@ -1377,13 +1390,21 @@ contract WorkSettlementTest is SettlementTest {
 
     function test_Encoding_ConfigAndAccountAreOneSlotEach() public {
         bytes32 base = 0x8e0b2be745d3d755b86f928c47e651356f2b7a54d0c9f17d1e4c1d7bd349e000;
-        vm.prank(owner);
+        vm.startPrank(owner);
         ws.setPaused(true);
+        ws.setFlatFee(9_999);
+        ws.setCaps(7, 11);
+        vm.stopPrank();
         uint256 cfg = uint256(vm.load(address(ws), base));
         assertEq(address(uint160(cfg)), treasury);
         assertEq(uint16(cfg >> 160), FEE_BPS);
         assertEq(uint32(cfg >> 176), TRUSTED_WINDOW);
         assertEq(uint8(cfg >> 208), 1);
+        assertEq(uint16(cfg >> 216), 9_999);
+        assertEq(cfg >> 232, 0);
+        // Appended: the total of credits per token (slot 8) and the caps (slot 9, two uint128).
+        assertEq(uint256(vm.load(address(ws), keccak256(abi.encode(address(token), uint256(base) + 8)))), FUNDING);
+        assertEq(uint256(vm.load(address(ws), bytes32(uint256(base) + 9))), 7 | (uint256(11) << 128));
         vm.prank(caller);
         ws.lock(address(token), expiry);
         bytes32 slot = keccak256(abi.encode(caller, keccak256(abi.encode(address(token), uint256(base) + 1))));

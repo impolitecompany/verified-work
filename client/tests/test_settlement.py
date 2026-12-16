@@ -7,6 +7,7 @@ transactions.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -34,9 +35,12 @@ from vw_client.settlement import (
     Settlement,
     Signer,
     authorization_typed_data,
+    budget_for,
     commit_hash,
     commitment_of,
     expected_event,
+    from_hex,
+    mid_hash,
     reveal_hash,
     to_hex,
     trusted_hash,
@@ -44,6 +48,8 @@ from vw_client.settlement import (
     word,
 )
 from vw_client.settlement_backend import (
+    MID_ANSWER_POSTED_TOPIC,
+    POST_MID_ANSWER,
     POST_REVEAL,
     POST_REVEAL_TYPES,
     POST_TRUSTED_ANSWER,
@@ -55,9 +61,12 @@ from vw_client.settlement_backend import (
     SETTLE,
     ChainSettlement,
     MemorySettlement,
+    PostedAnswer,
     RpcError,
     SettlementError,
     SettlementRejected,
+    encode_answer_posted,
+    post_mid_answer_calldata,
     post_reveal_calldata,
     post_trusted_answer_calldata,
     selector,
@@ -65,7 +74,7 @@ from vw_client.settlement_backend import (
 )
 
 TOKEN = bytes.fromhex("20c0000000000000000000006a37da5c996874be")
-KEYS = {name: Signer(keccak256(f"test-{name}".encode())) for name in ("caller", "a", "b", "trusted", "treasury", "other")}
+KEYS = {name: Signer(keccak256(f"test-{name}".encode())) for name in ("caller", "a", "b", "mid", "trusted", "treasury", "other")}
 ADDRESS = {name: signer.address for name, signer in KEYS.items()}
 WINDOW = 300
 
@@ -82,20 +91,27 @@ def market(clock: Clock | None = None, credit: int = 1_000_000) -> MemorySettlem
     backend = MemorySettlement(treasury=ADDRESS["treasury"], fee_bps=200, trusted_window=WINDOW, clock=clock or Clock())
     backend.set_token_allowed(TOKEN)
     backend.set_trusted_provider(ADDRESS["trusted"])
+    backend.set_mid_provider(ADDRESS["mid"])
     if credit:
         backend.deposit(ADDRESS["caller"], TOKEN, credit)
     return backend
 
 
 def authorization(**changes: Any) -> JobAuthorization:
+    """A job without a middle rung; `with_mid()` is the same job with one."""
     values: dict[str, Any] = {
         "caller": ADDRESS["caller"], "nonce": 1, "token": TOKEN, "provider_a": ADDRESS["a"],
-        "provider_b": ADDRESS["b"], "trusted_provider": ADDRESS["trusted"], "task_class": task_class_id("arith"),
-        "spec_hash": keccak256(b"2+2"), "max_price_a": 1_000, "max_price_b": 1_000, "max_price_trusted": 20_000,
-        "max_fee_bps": 200, "budget": 25_000, "reveal_deadline": 1_300, "expiry": 2_000,
+        "provider_b": ADDRESS["b"], "mid_provider": bytes(20), "trusted_provider": ADDRESS["trusted"],
+        "task_class": task_class_id("arith"), "spec_hash": keccak256(b"2+2"), "max_price_a": 1_000,
+        "max_price_b": 1_000, "max_price_mid": 0, "max_price_trusted": 20_000,
+        "max_fee_bps": 200, "max_flat_fee": 0, "budget": 25_000, "reveal_deadline": 1_300, "expiry": 2_000,
     }  # fmt: skip
     values.update(changes)
     return JobAuthorization(**values)
+
+
+def with_mid(**changes: Any) -> JobAuthorization:
+    return authorization(**{"mid_provider": ADDRESS["mid"], "max_price_mid": 5_000, "budget": 30_000, **changes})
 
 
 def build(
@@ -105,8 +121,10 @@ def build(
     a: str | None = "4",
     b: str | None = "4",
     trusted: str | None = None,
+    mid: str | None = None,
     price: int = 1_000,
     trusted_price: int = 20_000,
+    mid_price: int = 5_000,
     withhold: tuple[str, ...] = (),
 ) -> Settlement:
     """A fully signed settlement. `a`/`b` None: that provider committed but did not reveal. `withhold`:
@@ -126,6 +144,10 @@ def build(
             fields[f"salt_{side}"] = salts[side]
         fields[f"price_{side}"] = price
         fields[f"sig_{side}"] = KEYS[side].sign_digest(domain.digest(struct))
+    if mid is not None:
+        digest = answer_hash(mid)
+        struct = mid_hash(job_key, mid_price, commitments["a"], commitments["b"], digest)
+        fields |= {"price_mid": mid_price, "mid_hash": digest, "mid_sig": KEYS["mid"].sign_digest(domain.digest(struct))}
     if trusted is not None:
         digest = answer_hash(trusted)
         struct = trusted_hash(job_key, trusted_price, commitments["a"], commitments["b"], digest)
@@ -174,6 +196,10 @@ def test_json_round_trips() -> None:
     backend = market()
     settlement = build(backend.domain, authorization(), a="4", b="5", trusted="4")
     assert Settlement.from_json(settlement.to_json()) == settlement
+    laddered = build(backend.domain, with_mid(), a="4", b="5", mid="7", trusted="4")
+    assert Settlement.from_json(laddered.to_json()) == laddered
+    with pytest.raises(KeyError):  # a settlement stored for the contract before the mid rung is not this format
+        Settlement.from_json({k: v for k, v in settlement.to_json().items() if k not in ("price_mid", "mid_hash", "mid_sig")})
     assert JobAuthorization.from_json(authorization().to_json()) == authorization()
     with pytest.raises(ValueError):
         JobAuthorization.from_json(authorization().to_json() | {"nonce": "-1"})
@@ -196,6 +222,112 @@ def test_agreement_pays_both_providers_and_the_fee() -> None:
     assert backend.total_credit(TOKEN) == 1_000_000
     assert backend.is_nonce_used(ADDRESS["caller"], 1)
     assert backend.settled_event(authorization().job_key()) == event
+
+
+def test_the_flat_fee_is_charged_once_on_every_outcome_that_pays_and_never_above_what_the_caller_signed() -> None:
+    clock = Clock()
+    backend = market(clock)
+    backend.set_flat_fee(2_500)
+    with pytest.raises(SettlementError, match="FlatFeeTooHigh"):
+        backend.set_flat_fee(10_001)
+    # The caller signed for less: rejected before anything else about the outcome is looked at.
+    refused = backend.submit([build(backend.domain, authorization(max_flat_fee=2_499))]).rejected[0]
+    assert refused.reason is Reason.FLAT_FEE_ABOVE_MAX and int(refused.reason) == 26
+    (event,) = backend.submit([build(backend.domain, authorization(max_flat_fee=2_500))]).settled
+    assert (event.paid_a, event.paid_b, event.fee, event.flat_fee, event.charged) == (990, 990, 2_540, 2_500, 4_520)
+    assert backend.credit_of(TOKEN, ADDRESS["treasury"]) == 2_540
+    assert budget_for([1_000, 1_000], 200, 2_500) == 4_520 == event.charged
+    verify_settlement(authorization(max_flat_fee=2_500), event)
+    with pytest.raises(CallerError, match="flat fee"):
+        verify_settlement(authorization(max_flat_fee=2_500), replace(event, flat_fee=2_501))
+    assert decode_job_settled(encode_job_settled(event, backend.address)) == event
+    # It counts toward the budget.
+    tight = authorization(nonce=2, max_flat_fee=2_500, budget=4_519)
+    assert backend.submit([build(backend.domain, tight)]).rejected[0].reason is Reason.OVER_BUDGET
+    # Once per job, whoever is paid: here the trusted provider and A.
+    escalated = authorization(nonce=3, max_flat_fee=9_999, budget=30_000)
+    (event,) = backend.submit([build(backend.domain, escalated, a="4", b="5", trusted="4")]).settled
+    assert (event.fee, event.flat_fee) == (420 + 2_500, 2_500)
+    # An unresolved job pays nobody and costs nothing, flat fee included.
+    nobody = authorization(nonce=4, max_flat_fee=2_500)
+    clock.now = 1_300 + WINDOW
+    (event,) = backend.submit([build(backend.domain, nobody, a="4", b="5")]).settled
+    assert event.outcome is Outcome.UNRESOLVED and (event.charged, event.flat_fee) == (0, 0)
+    # A caller refuses to sign for a larger flat fee than it allowed.
+    caller = CallerAccount(KEYS["caller"], backend.domain)
+    asked = {"prompt": "2+2", "task_class": "arith", "token": TOKEN, "budget": 25_000, "max_fee_bps": 200, "latest_expiry": 2_000}
+    caller.check(authorization(max_flat_fee=2_500), max_flat_fee=2_500, **asked)
+    with pytest.raises(CallerError, match="larger flat fee"):
+        caller.check(authorization(max_flat_fee=2_501), max_flat_fee=2_500, **asked)
+
+
+def test_deposit_caps_refuse_money_coming_in_and_nothing_else() -> None:
+    backend = market()  # the caller already holds 1,000,000
+    assert (backend.max_credit_per_account(), backend.max_total_per_token()) == (0, 0)  # zero: no cap
+    backend.set_caps(1_000_500, 1_002_000)
+    backend.deposit(ADDRESS["caller"], TOKEN, 500)
+    with pytest.raises(SettlementError, match="AccountCapExceeded"):
+        backend.deposit(ADDRESS["caller"], TOKEN, 1)
+    backend.deposit(b"\x5a" * 20, TOKEN, 1_500)
+    with pytest.raises(SettlementError, match="TotalCapExceeded"):
+        backend.deposit(b"\x5a" * 20, TOKEN, 1)
+    assert backend.total_credit(TOKEN) == 1_002_000
+    # A voucher that does not fit is refused whole and stays redeemable: the channel is untouched.
+    descriptor = backend.open_channel(ADDRESS["mid"], TOKEN, 10_000)
+    channel_id = descriptor.channel_id(backend.chain_id)
+
+    def voucher(amount: int) -> bytes:
+        return KEYS["mid"].sign_digest(voucher_digest(channel_id, amount, backend.chain_id))
+
+    with pytest.raises(SettlementError, match="TotalCapExceeded"):
+        backend.pull(descriptor, 100, voucher(100))
+    backend.set_caps(1_000_500, 0)
+    assert backend.pull(descriptor, 100, voucher(100)) == 100 and backend.credit_of(TOKEN, ADDRESS["mid"]) == 100
+    # Settlements move credit that is already inside: caps do not apply to them.
+    backend.set_caps(1, 1)
+    (event,) = backend.submit([build(backend.domain, authorization())]).settled
+    assert event.outcome is Outcome.AGREED and backend.total_credit(TOKEN) == 1_002_100
+    # The chain backend reads the same views.
+    chain = ChainSettlement(Node(31337, backend), backend.address)
+    assert (chain.max_credit_per_account(), chain.max_total_per_token(), chain.total_credit(TOKEN)) == (1, 1, 1_002_100)
+    assert chain.flat_fee() == 0
+
+
+def test_a_posted_answer_is_read_back_whole_from_its_event() -> None:
+    backend = market()
+    auth = with_mid()
+    settlement = build(backend.domain, auth, a="4", b="5", mid="6", trusted="4")
+    a, b = settlement.commitments()
+    assert backend.posted_answer(auth.job_key(), "mid") is None
+    backend.post_mid_answer(auth, settlement.price_mid, a, b, settlement.mid_hash, settlement.mid_sig)
+    backend.post_trusted_answer(auth, settlement.price_trusted, a, b, settlement.trusted_hash, settlement.trusted_sig)
+    mid = backend.posted_answer(auth.job_key(), "mid")
+    trusted = backend.posted_answer(auth.job_key(), "trusted")
+    assert mid == PostedAnswer(settlement.price_mid, a, b, settlement.mid_hash, settlement.mid_sig)
+    assert trusted == PostedAnswer(settlement.price_trusted, a, b, settlement.trusted_hash, settlement.trusted_sig)
+    assert mid_hash(auth.job_key(), *mid[:4]) == backend.posted_evidence(auth.job_key()).mid_answer
+    # The chain backend finds it with one eth_getLogs on the event's topic and the job key.
+    asked: list[Any] = []
+
+    def rpc(method: str, params: list[Any]) -> Any:
+        if method == "eth_chainId":
+            return hex(42431)
+        if method == "eth_blockNumber":
+            return hex(1_000_000)
+        assert method == "eth_getLogs", method
+        asked.append(params[0])
+        role = "mid" if params[0]["topics"][0] == to_hex(MID_ANSWER_POSTED_TOPIC) else "trusted"
+        found = backend.posted_answer(from_hex(params[0]["topics"][1], 32), role)
+        stray = {"address": "0x" + "99" * 20, "topics": params[0]["topics"], "data": "0x00"}
+        return [stray] if found is None else [
+            encode_answer_posted(role, auth.job_key(), ADDRESS[role], found) | {"address": params[0]["address"]}, stray,
+        ]  # fmt: skip
+
+    chain = ChainSettlement(rpc, backend.address)
+    assert chain.posted_answer(auth.job_key(), "mid") == mid and chain.posted_answer(auth.job_key(), "trusted") == trusted
+    assert chain.posted_answer(keccak256(b"another job"), "mid") is None
+    assert asked[0]["fromBlock"] == hex(800_000) and asked[0]["toBlock"] == hex(1_000_000)
+    assert asked[0]["topics"] == [to_hex(MID_ANSWER_POSTED_TOPIC), to_hex(auth.job_key())]
 
 
 def test_disagreement_pays_the_trusted_provider_and_only_the_matching_provider() -> None:
@@ -334,7 +466,7 @@ def test_posted_reveal_blocks_a_settlement_that_claims_that_commitment_missing()
     with pytest.raises(SettlementError, match="InvalidEvidence"):
         backend.post_reveal(ADDRESS["a"], *post, commit_a, commit_a)
     backend.post_reveal(ADDRESS["a"], *post, commit_a, commit_b)
-    assert backend.posted_evidence(job_key) == (commitment_a, bytes(32), bytes(32))
+    assert backend.posted_evidence(job_key) == (commitment_a, bytes(32), bytes(32), bytes(32))
 
     clock.now = 1_300
     hiding = build(backend.domain, auth, a="4", b="5", trusted="5", withhold=("a",))
@@ -351,7 +483,7 @@ def test_posted_reveal_blocks_a_settlement_that_claims_that_commitment_missing()
     assert len(backend.submit([full]).settled) == 1
     assert backend.posted_evidence(job_key)[0] == commitment_a  # settlement does not clear it
     backend.clear_evidence(auth)
-    assert backend.posted_evidence(job_key) == (bytes(32), bytes(32), bytes(32))
+    assert backend.posted_evidence(job_key) == (bytes(32), bytes(32), bytes(32), bytes(32))
 
     late = market(clock)
     with pytest.raises(SettlementError, match="RevealDeadlinePassed"):
@@ -393,16 +525,126 @@ def test_a_trusted_answer_counts_after_its_window_only_if_it_was_posted_in_time(
         backend.post_trusted_answer(*post)
     backend.set_trusted_provider(ADDRESS["trusted"])
     backend.post_trusted_answer(*post)
-    assert backend.posted_evidence(auth.job_key())[2] == trusted_hash(auth.job_key(), 20_000, commitment_a, commitment_b, answered.trusted_hash)
+    assert backend.posted_evidence(auth.job_key()).trusted_answer == trusted_hash(auth.job_key(), 20_000, commitment_a, commitment_b, answered.trusted_hash)
     clock.now = 1_700
     assert backend.submit([unresolved]).rejected[0].reason is Reason.TRUSTED_ANSWER_POSTED
     another = build(backend.domain, auth, a="4", b="5", trusted="4")  # a second answer the provider signed: not the posted one
-    assert backend.submit([another]).rejected[0].reason is Reason.TRUSTED_ANSWER_LATE
+    assert backend.submit([another]).rejected[0].reason is Reason.TRUSTED_ANSWER_POSTED
     (event,) = backend.submit([answered]).settled
     assert event.outcome is Outcome.ESCALATED and event.paid_trusted == 19_800
     with pytest.raises(SettlementRejected):
         backend.post_trusted_answer(*post) if clock.now < 1_600 else backend.settle(answered)
     assert [int(Reason.TRUSTED_ANSWER_LATE), int(Reason.TRUSTED_ANSWER_POSTED)] == [18, 19]
+
+
+def test_the_mid_provider_decides_when_it_sides_with_a_revealed_answer() -> None:
+    backend = market()
+    auth = with_mid()
+    (event,) = backend.submit([build(backend.domain, auth, a="4", b="5", mid="5")]).settled
+    assert event.outcome is Outcome.MID_DECIDED and int(event.outcome) == 3 and event.decided_by == "mid"
+    assert event.flags == 0b110011 | 0b1000 and event.final_hash == answer_hash("5")  # both revealed, B and mid match
+    assert (event.paid_a, event.paid_b, event.paid_mid, event.paid_trusted, event.fee) == (0, 990, 4_950, 0, 120)
+    assert event.charged == 6_060 and event.mid_provider == ADDRESS["mid"]
+    assert backend.credit_of(TOKEN, ADDRESS["mid"]) == 4_950 and backend.credit_of(TOKEN, ADDRESS["trusted"]) == 0
+    assert backend.total_credit(TOKEN) == 1_000_000
+    verify_settlement(auth, event, answer="5")
+    assert decode_job_settled(encode_job_settled(event, backend.address)) == event
+    with pytest.raises(CallerError):  # a mid payment the event's flags do not back
+        verify_settlement(auth, JobSettled(**{**event.__dict__, "flags": event.flags & ~32}))
+
+
+def test_a_mid_answer_that_matches_neither_goes_to_the_trusted_provider_and_is_carried() -> None:
+    clock = Clock()
+    backend = market(clock)
+    auth = with_mid()
+    alone = build(backend.domain, auth, a="4", b="5", mid="7")
+    # Matching neither, the mid answer decides nothing: without a trusted answer the job is unresolved, later.
+    assert backend.submit([alone]).rejected[0].reason is Reason.TRUSTED_WINDOW_NOT_OVER
+    both = build(backend.domain, auth, a="4", b="5", mid="7", trusted="4")
+    (event,) = backend.submit([both]).settled
+    assert event.outcome is Outcome.ESCALATED and event.decided_by == "trusted" and event.flags == 0b010111
+    assert (event.paid_a, event.paid_b, event.paid_mid, event.paid_trusted) == (990, 0, 0, 19_800)
+
+    # A mid answer equal to the trusted one is paid too, though it matched no low-cost answer.
+    backend = market(clock)
+    (event,) = backend.submit([build(backend.domain, auth, a="4", b="5", mid="7", trusted="7")]).settled
+    assert event.outcome is Outcome.ESCALATED and event.flags == 0b110011
+    assert (event.paid_a, event.paid_b, event.paid_mid, event.paid_trusted) == (0, 0, 4_950, 19_800)
+
+    # A trusted answer wins over a mid answer that would have decided.
+    backend = market(clock)
+    (event,) = backend.submit([build(backend.domain, auth, a="4", b="5", mid="5", trusted="4")]).settled
+    assert event.outcome is Outcome.ESCALATED and event.final_hash == answer_hash("4") and event.paid_mid == 0
+
+
+def test_mid_rejections() -> None:
+    backend = market()
+    domain = backend.domain
+    reasons = {
+        Reason.UNNEEDED_MID_ANSWER: build(domain, with_mid(), mid="4"),
+        Reason.NO_MID_PROVIDER: build(domain, authorization(), a="4", b="5", mid="4"),
+        Reason.PRICE_ABOVE_MAX: build(domain, with_mid(max_price_mid=4_999), a="4", b="5", mid="4"),
+        Reason.PARTIES_NOT_DISTINCT: build(domain, with_mid(mid_provider=ADDRESS["trusted"]), a="4", b="5", trusted="4"),
+        Reason.BAD_MID_SIGNATURE: Settlement(
+            **{**build(domain, with_mid(), a="4", b="5", mid="4").__dict__, "price_mid": 4_999}
+        ),
+    }
+    for reason, settlement in reasons.items():
+        assert backend.submit([settlement]).rejected[0].reason is reason, reason
+    backend.set_mid_provider(ADDRESS["mid"], False)
+    good = build(domain, with_mid(), a="4", b="5", mid="4")
+    assert backend.submit([good]).rejected[0].reason is Reason.MID_PROVIDER_NOT_ALLOWED
+    # The two allowlists are separate: being a trusted provider does not make one a mid provider.
+    backend.set_trusted_provider(ADDRESS["mid"])
+    assert backend.submit([good]).rejected[0].reason is Reason.MID_PROVIDER_NOT_ALLOWED
+    assert [int(r) for r in (
+        Reason.UNNEEDED_MID_ANSWER, Reason.NO_MID_PROVIDER, Reason.MID_PROVIDER_NOT_ALLOWED, Reason.BAD_MID_SIGNATURE,
+        Reason.MID_ANSWER_LATE, Reason.MID_ANSWER_POSTED,
+    )] == [20, 21, 22, 23, 24, 25]  # fmt: skip
+
+
+def test_a_mid_answer_on_record_must_be_carried_and_counts_after_the_window_only_if_posted() -> None:
+    clock = Clock()
+    backend = market(clock)
+    auth = with_mid()  # reveal deadline 1300, window 300: T = 1600
+    decided = build(backend.domain, auth, a="4", b="5", mid="4")
+    without = build(backend.domain, auth, a="4", b="5", trusted="5")
+    a, b = decided.commitments()
+    post = (auth, 5_000, a, b, decided.mid_hash, decided.mid_sig)
+
+    clock.now = 1_600  # at T, not posted: the mid answer is late
+    assert backend.submit([decided]).rejected[0].reason is Reason.MID_ANSWER_LATE
+    with pytest.raises(SettlementError, match="TrustedWindowPassed"):
+        backend.post_mid_answer(*post)
+
+    clock.now = 1_500
+    with pytest.raises(SettlementError, match="InvalidEvidence"):  # not the mid provider's signature
+        backend.post_mid_answer(auth, 5_000, a, b, decided.mid_hash, decided.sig_a)
+    with pytest.raises(SettlementError, match="InvalidEvidence"):  # a job without a mid provider
+        backend.post_mid_answer(authorization(), 5_000, a, b, decided.mid_hash, decided.mid_sig)
+    backend.post_mid_answer(*post)
+    on_record = backend.posted_evidence(auth.job_key())
+    assert on_record.mid_answer == mid_hash(auth.job_key(), 5_000, a, b, decided.mid_hash)
+    assert on_record.trusted_answer == bytes(32)
+    # Nobody can settle around it: a settlement that leaves the mid answer out is refused, before and after T.
+    assert backend.submit([without]).rejected[0].reason is Reason.MID_ANSWER_POSTED
+    other_mid = build(backend.domain, auth, a="4", b="5", mid="5")
+    assert backend.submit([other_mid]).rejected[0].reason is Reason.MID_ANSWER_POSTED
+    clock.now = 1_700
+    assert backend.submit([build(backend.domain, auth, a="4", b="5")]).rejected[0].reason is Reason.MID_ANSWER_POSTED
+    (event,) = backend.submit([decided]).settled
+    assert event.outcome is Outcome.MID_DECIDED and event.paid_mid == 4_950
+
+
+def test_caller_refuses_a_mid_provider_that_is_a_party_or_priced_without_a_name() -> None:
+    account = CallerAccount(KEYS["caller"], Domain(31337, bytes.fromhex("22" * 20)))
+    asked = {"prompt": "2+2", "task_class": "arith", "token": TOKEN, "budget": 30_000, "max_fee_bps": 200, "latest_expiry": 2_000}
+    account.check(with_mid(), **asked)
+    for change in ({"mid_provider": ADDRESS["a"]}, {"mid_provider": ADDRESS["trusted"]}, {"mid_provider": ADDRESS["caller"]}):
+        with pytest.raises(CallerError):
+            account.check(with_mid(**change), **asked)
+    with pytest.raises(CallerError):
+        account.check(authorization(max_price_mid=1), **asked)
 
 
 def test_channel_pull_credits_only_what_is_new_and_checks_the_voucher() -> None:
@@ -500,19 +742,32 @@ class Node:
         head, body = data[:4], data[4:]
         if head == selector("feeBps()"):
             return to_hex(word(self.backend.fee_bps()))
+        views = {
+            selector("flatFee()"): self.backend.flat_fee, selector("maxCreditPerAccount()"): self.backend.max_credit_per_account,
+            selector("maxTotalPerToken()"): self.backend.max_total_per_token,
+        }  # fmt: skip
+        if head in views:
+            return to_hex(word(views[head]()))
+        if head == selector("totalCredit(address)"):
+            return to_hex(word(self.backend.total_credit(body[12:32])))
         if head == selector("creditOf(address,address)"):
             return to_hex(word(self.backend.credit_of(body[12:32], body[44:64])))
         if head == selector("isNonceUsed(address,uint256)"):
             return to_hex(word(int(self.backend.is_nonce_used(body[12:32], int.from_bytes(body[32:], "big")))))
         if head == POSTED_EVIDENCE:
             return to_hex(b"".join(self.backend.posted_evidence(body[:32])))
-        if head in (POST_REVEAL, POST_TRUSTED_ANSWER):
+        if head in (selector("isMidProvider(address)"), selector("isTrustedProvider(address)")):
+            listed = self.backend.is_mid_provider if head == selector("isMidProvider(address)") else self.backend.is_trusted_provider
+            return to_hex(word(int(listed(body[12:32]))))
+        if head in (POST_REVEAL, POST_TRUSTED_ANSWER, POST_MID_ANSWER):
             raw, *rest = decode(POST_REVEAL_TYPES if head == POST_REVEAL else POST_TRUSTED_TYPES, body)
-            auth = _from_tuple((raw, *[0] * 14)).auth
+            auth = _from_tuple((raw, *[0] * 17)).auth
             snapshot = self.backend._snapshot()
             try:
                 if head == POST_REVEAL:
                     self.backend.post_reveal(bytes.fromhex(params[0]["from"][2:]), auth, *rest)
+                elif head == POST_MID_ANSWER:
+                    self.backend.post_mid_answer(auth, *rest)
                 else:
                     self.backend.post_trusted_answer(auth, *rest)
             except SettlementError as error:
@@ -542,9 +797,10 @@ class Node:
 def _from_tuple(raw: Any) -> Settlement:
     auth = JobAuthorization(*raw[0])
     names = ("price_a", "answer_hash_a", "salt_a", "commitment_a", "price_b", "answer_hash_b", "salt_b",
-             "commitment_b", "price_trusted", "trusted_hash", "caller_sig", "sig_a", "sig_b", "trusted_sig")  # fmt: skip
+             "commitment_b", "price_mid", "mid_hash", "price_trusted", "trusted_hash", "caller_sig", "sig_a", "sig_b",
+             "mid_sig", "trusted_sig")  # fmt: skip
     values = dict(zip(names, raw[1:], strict=True))
-    for name in ("caller", "token", "provider_a", "provider_b", "trusted_provider"):
+    for name in ("caller", "token", "provider_a", "provider_b", "mid_provider", "trusted_provider"):
         auth = JobAuthorization(**{**auth.__dict__, name: bytes.fromhex(getattr(auth, name)[2:])})
     return Settlement(auth, **values)
 
@@ -598,7 +854,9 @@ def test_chain_backend_builds_evidence_posts_unsigned_and_reads_what_is_on_recor
     full = build(memory.domain, auth, a="4", b="5", trusted="5")
     commitment_a, commit_a = signed_commit(memory, auth, "a", "4")
     commitment_b, commit_b = signed_commit(memory, auth, "b", "5")
-    assert chain.posted_evidence(auth.job_key()) == (bytes(32), bytes(32), bytes(32))
+    assert chain.posted_evidence(auth.job_key()) == (bytes(32), bytes(32), bytes(32), bytes(32))
+    assert chain.is_trusted_provider(ADDRESS["trusted"]) and not chain.is_trusted_provider(ADDRESS["mid"])
+    assert chain.is_mid_provider(ADDRESS["mid"]) and not chain.is_mid_provider(ADDRESS["trusted"])
 
     posted = chain.post_trusted_answer(auth, 20_000, commitment_a, commitment_b, full.trusted_hash, full.trusted_sig)
     assert posted.chain_id == 42431 and posted.to == to_hex(memory.address) and posted.gas == 210_000
@@ -618,12 +876,28 @@ def test_chain_backend_builds_evidence_posts_unsigned_and_reads_what_is_on_recor
         chain.unsent(reveal, ADDRESS["a"])
 
     # Simulations left nothing behind; once the calls are really made the chain view shows them.
-    assert memory.posted_evidence(auth.job_key()) == (bytes(32), bytes(32), bytes(32))
+    assert memory.posted_evidence(auth.job_key()) == (bytes(32), bytes(32), bytes(32), bytes(32))
     clock.now = 1_000
     memory.post_reveal(ADDRESS["a"], auth, 1_000, full.answer_hash_a, full.salt_a, 1_000, commitment_b, full.sig_a, commit_a, commit_b)
     memory.post_trusted_answer(auth, 20_000, commitment_a, commitment_b, full.trusted_hash, full.trusted_sig)
     on_record = chain.posted_evidence(auth.job_key())
-    assert on_record[0] == commitment_a and on_record[1] == bytes(32) and on_record[2] != bytes(32)
+    assert on_record.commitment_a == commitment_a and on_record.commitment_b == bytes(32)
+    assert on_record.mid_answer == bytes(32) and on_record.trusted_answer != bytes(32)
+
+    # The mid answer of a job with a middle rung: built unsigned the same way, read back in its own field.
+    laddered = with_mid(nonce=2)
+    carried = build(memory.domain, laddered, a="4", b="5", mid="4")
+    a2, b2 = carried.commitments()
+    mid_post = chain.post_mid_answer(laddered, 5_000, a2, b2, carried.mid_hash, carried.mid_sig)
+    data = bytes.fromhex(mid_post.data[2:])
+    assert data[:4] == POST_MID_ANSWER != POST_TRUSTED_ANSWER
+    assert data == post_mid_answer_calldata(laddered, 5_000, a2, b2, carried.mid_hash, carried.mid_sig)
+    with pytest.raises(SettlementError, match="would revert"):  # a job without a mid provider takes no mid answer
+        chain.post_mid_answer(auth, 5_000, commitment_a, commitment_b, carried.mid_hash, carried.mid_sig)
+    memory.post_mid_answer(laddered, 5_000, a2, b2, carried.mid_hash, carried.mid_sig)
+    on_record = chain.posted_evidence(laddered.job_key())
+    assert on_record.mid_answer == mid_hash(laddered.job_key(), 5_000, a2, b2, carried.mid_hash)
+    assert on_record.trusted_answer == bytes(32)
     assert set(node.methods) <= {"eth_chainId", "eth_call", "eth_estimateGas", "eth_getBlockByNumber"}
 
 
@@ -632,65 +906,118 @@ def test_chain_backend_builds_evidence_posts_unsigned_and_reads_what_is_on_recor
 
 def test_messages_match_the_contracts_published_vectors() -> None:
     """`settlement/vectors.json` is checked against the contract by its own test suite; this checks this
-    package against the same file, so both sides sign and hash the same bytes."""
+    package against the same file, so both sides sign and hash the same bytes. Four jobs: decided by the
+    mid provider, escalated past it, a job without a mid provider, and an agreed job that pays the flat fee."""
     import json
     from pathlib import Path
 
     from vw_client.caller import pack_result, unpack_result
-    from vw_client.settlement import from_hex
-    from vw_client.settlement_backend import ZERO32
+    from vw_client.settlement import (
+        DOMAIN_VERSION,
+        JOB_AUTHORIZATION_TYPEHASH,
+        MID_ANSWER_TYPEHASH,
+        PROVIDER_COMMIT_TYPEHASH,
+        PROVIDER_REVEAL_TYPEHASH,
+        TRUSTED_ANSWER_TYPEHASH,
+        from_hex,
+    )
 
     path = Path(__file__).resolve().parents[2] / "settlement" / "vectors.json"
     if not path.exists():
         pytest.skip("settlement/vectors.json is not present")
     v = json.loads(path.read_text())
     domain = Domain(v["chainId"], from_hex(v["verifyingContract"], 20))
+    assert v["domain"]["version"] == DOMAIN_VERSION == "3"
     assert domain.separator() == from_hex(v["domainSeparator"], 32)
-    message = v["authorization"]["typedData"]["message"]
-    snake = {"providerA": "provider_a", "providerB": "provider_b", "trustedProvider": "trusted_provider",
-             "taskClass": "task_class", "specHash": "spec_hash", "maxPriceA": "max_price_a", "maxPriceB": "max_price_b",
-             "maxPriceTrusted": "max_price_trusted", "maxFeeBps": "max_fee_bps", "revealDeadline": "reveal_deadline"}  # fmt: skip
-    auth = JobAuthorization.from_json({snake.get(key, key): value for key, value in message.items()})
-    job_key = auth.job_key()
-    assert job_key == from_hex(v["jobKey"], 32)
-    assert domain.digest(job_key) == from_hex(v["authorization"]["digest"], 32)
-    ours, theirs = authorization_typed_data(domain, auth), v["authorization"]["typedData"]
-    assert ours["primaryType"] == theirs["primaryType"] and ours["types"]["JobAuthorization"] == theirs["types"]["JobAuthorization"]
-    a, b, trusted = (from_hex(v["accounts"][name], 20) for name in ("providerA", "providerB", "trusted"))
-    hash_a, hash_b, final = (from_hex(v[name], 32) for name in ("answerHashA", "answerHashB", "answerHashTrusted"))
-    salt_a, salt_b = from_hex(v["saltA"], 32), from_hex(v["saltB"], 32)
-    commitment_a, commitment_b = commitment_of(job_key, a, hash_a, salt_a), commitment_of(job_key, b, hash_b, salt_b)
-    assert (commitment_a, commitment_b) == (from_hex(v["commitmentA"], 32), from_hex(v["commitmentB"], 32))
-    digests = {
-        "commitA": commit_hash(job_key, a, v["priceA"], commitment_a),
-        "commitB": commit_hash(job_key, b, v["priceB"], commitment_b),
-        "revealA": reveal_hash(job_key, a, v["priceA"], hash_a, salt_a, commitment_b),
-        "revealB": reveal_hash(job_key, b, v["priceB"], hash_b, salt_b, commitment_a),
-        "trustedAnswer": trusted_hash(job_key, v["priceTrusted"], commitment_a, commitment_b, final),
-    }
-    for name, struct_hash in digests.items():
-        assert domain.digest(struct_hash) == from_hex(v[name]["digest"], 32), name
-    for name in ("authorization", *digests):
-        signer = from_hex(v[name]["signer"], 20)
-        assert valid_signature(signer, from_hex(v[name]["digest"], 32), from_hex(v[name]["signature"])), name
-
-    # The same job through the in-memory mirror gives the contract's expected result.
+    ours_hashes = {
+        "JobAuthorization": JOB_AUTHORIZATION_TYPEHASH, "ProviderCommit": PROVIDER_COMMIT_TYPEHASH,
+        "ProviderReveal": PROVIDER_REVEAL_TYPEHASH, "MidAnswer": MID_ANSWER_TYPEHASH, "TrustedAnswer": TRUSTED_ANSWER_TYPEHASH,
+    }  # fmt: skip
+    assert {name: to_hex(value) for name, value in ours_hashes.items()} == {k: h.lower() for k, h in v["typeHashes"].items()}
+    assert set(v["jobs"]) == {"midDecided", "escalatedPastMid", "noMidProvider", "agreedWithFlatFee"}
+    snake = {"providerA": "provider_a", "providerB": "provider_b", "midProvider": "mid_provider",
+             "trustedProvider": "trusted_provider", "taskClass": "task_class", "specHash": "spec_hash",
+             "maxPriceA": "max_price_a", "maxPriceB": "max_price_b", "maxPriceMid": "max_price_mid",
+             "maxPriceTrusted": "max_price_trusted", "maxFeeBps": "max_fee_bps", "maxFlatFee": "max_flat_fee", "revealDeadline": "reveal_deadline"}  # fmt: skip
+    a, b, mid, trusted = (from_hex(v["accounts"][name], 20) for name in ("providerA", "providerB", "mid", "trusted"))
     backend = MemorySettlement(
-        chain_id=v["chainId"], address=from_hex(v["verifyingContract"], 20), treasury=b"\xfe" * 20, fee_bps=200,
+        chain_id=v["chainId"], address=from_hex(v["verifyingContract"], 20), treasury=b"\xfe" * 20, fee_bps=v["feeBps"],
         clock=lambda: 2_000_000_000 - 10,
     )
     backend.set_trusted_provider(trusted)
-    backend.set_token_allowed(auth.token)
-    backend.deposit(auth.caller, auth.token, 1_000_000)
-    settlement = Settlement(
-        auth, v["priceA"], hash_a, salt_a, ZERO32, v["priceB"], hash_b, salt_b, ZERO32, v["priceTrusted"], final,
-        from_hex(v["authorization"]["signature"]), from_hex(v["revealA"]["signature"]),
-        from_hex(v["revealB"]["signature"]), from_hex(v["trustedAnswer"]["signature"]),
-    )  # fmt: skip
-    (event,) = backend.submit([settlement]).settled
-    expected = v["expected"]
-    assert event.outcome.name.lower() == expected["outcome"].lower() and event.flags == expected["flags"]
-    assert (event.paid_a, event.paid_b, event.paid_trusted, event.fee, event.charged) == (
-        expected["paidA"], expected["paidB"], expected["paidTrusted"], expected["fee"], expected["callerCharged"],
-    )  # fmt: skip
-    assert unpack_result(pack_result(event)) == (event.outcome, event.flags, 9900, 0, 99000, 2200)
+    backend.set_mid_provider(mid)
+    outcomes = {}
+    for name, job in v["jobs"].items():
+        message = job["authorization"]["typedData"]["message"]
+        auth = JobAuthorization.from_json({snake.get(key, key): value for key, value in message.items()})
+        job_key = auth.job_key()
+        assert job_key == from_hex(job["jobKey"], 32), name
+        assert domain.digest(job_key) == from_hex(job["authorization"]["digest"], 32), name
+        ours, theirs = authorization_typed_data(domain, auth), job["authorization"]["typedData"]
+        assert ours["primaryType"] == theirs["primaryType"], name
+        assert ours["types"]["JobAuthorization"] == theirs["types"]["JobAuthorization"], name
+        assert ours["domain"] == theirs["domain"] | {"verifyingContract": theirs["domain"]["verifyingContract"].lower()}
+        assert auth.has_mid == (name != "noMidProvider")
+        hash_a, hash_b = from_hex(job["answerHashA"], 32), from_hex(job["answerHashB"], 32)
+        salt_a, salt_b = from_hex(job["saltA"], 32), from_hex(job["saltB"], 32)
+        commitment_a, commitment_b = commitment_of(job_key, a, hash_a, salt_a), commitment_of(job_key, b, hash_b, salt_b)
+        assert (commitment_a, commitment_b) == (from_hex(job["commitmentA"], 32), from_hex(job["commitmentB"], 32)), name
+        digests = {
+            "commitA": commit_hash(job_key, a, job["priceA"], commitment_a),
+            "commitB": commit_hash(job_key, b, job["priceB"], commitment_b),
+            "revealA": reveal_hash(job_key, a, job["priceA"], hash_a, salt_a, commitment_b),
+            "revealB": reveal_hash(job_key, b, job["priceB"], hash_b, salt_b, commitment_a),
+        }
+        fields: dict[str, Any] = {}
+        if job["hasMidAnswer"]:
+            final_mid = from_hex(job["answerHashMid"], 32)
+            digests["midAnswer"] = mid_hash(job_key, job["priceMid"], commitment_a, commitment_b, final_mid)
+            fields |= {"price_mid": job["priceMid"], "mid_hash": final_mid, "mid_sig": from_hex(job["midAnswer"]["signature"])}
+            assert from_hex(job["midAnswer"]["signer"], 20) == mid
+        if job["hasTrustedAnswer"]:
+            final = from_hex(job["answerHashTrusted"], 32)
+            digests["trustedAnswer"] = trusted_hash(job_key, job["priceTrusted"], commitment_a, commitment_b, final)
+            fields |= {
+                "price_trusted": job["priceTrusted"], "trusted_hash": final,
+                "trusted_sig": from_hex(job["trustedAnswer"]["signature"]),
+            }  # fmt: skip
+        assert job["hasMidAnswer"] == ("midAnswer" in job) and job["hasTrustedAnswer"] == ("trustedAnswer" in job)
+        for part, struct_hash in digests.items():
+            assert domain.digest(struct_hash) == from_hex(job[part]["digest"], 32), (name, part)
+        for part in ("authorization", *digests):
+            signer = from_hex(job[part]["signer"], 20)
+            assert valid_signature(signer, from_hex(job[part]["digest"], 32), from_hex(job[part]["signature"])), (name, part)
+
+        # The same job through the in-memory mirror gives the contract's expected result.
+        backend.set_token_allowed(auth.token)
+        backend.deposit(auth.caller, auth.token, 1_000_000)
+        settlement = Settlement(
+            auth, price_a=job["priceA"], answer_hash_a=hash_a, salt_a=salt_a, price_b=job["priceB"], answer_hash_b=hash_b,
+            salt_b=salt_b, caller_sig=from_hex(job["authorization"]["signature"]),
+            sig_a=from_hex(job["revealA"]["signature"]), sig_b=from_hex(job["revealB"]["signature"]), **fields,
+        )  # fmt: skip
+        flat_fee = job.get("contractFlatFee", 0)
+        backend.set_flat_fee(flat_fee)
+        assert expected_event(settlement, v["feeBps"], flat_fee) == backend.submit([settlement]).settled[0]
+        event = backend.settled_event(job_key)
+        assert event is not None
+        expected = job["expected"]
+        assert (int(event.outcome), event.flags) == (expected["outcome"], expected["flags"]), name
+        assert (event.paid_a, event.paid_b, event.paid_mid, event.paid_trusted, event.fee, event.charged) == (
+            expected["paidA"], expected["paidB"], expected["paidMid"], expected["paidTrusted"], expected["fee"],
+            expected["callerCharged"],
+        ), name  # fmt: skip
+        assert event.flat_fee == expected.get("flatFee", 0) == (flat_fee if name == "agreedWithFlatFee" else event.flat_fee)
+        assert unpack_result(pack_result(event)) == (
+            event.outcome, event.flags, expected["paidA"], expected["paidB"], expected["paidTrusted"], expected["fee"]
+        )  # fmt: skip
+        assert decode_job_settled(encode_job_settled(event, backend.address)) == event
+        verify_settlement(auth, event)
+        outcomes[name] = (event.outcome, event.decided_by)
+    assert outcomes == {
+        "midDecided": (Outcome.MID_DECIDED, "mid"),
+        "escalatedPastMid": (Outcome.ESCALATED, "trusted"),
+        "noMidProvider": (Outcome.ESCALATED, "trusted"),
+        "agreedWithFlatFee": (Outcome.AGREED, "low_cost"),
+    }
+    assert backend.settled_event(from_hex(v["jobs"]["agreedWithFlatFee"]["jobKey"], 32)).flat_fee == 2_500  # type: ignore[union-attr]

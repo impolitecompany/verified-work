@@ -20,6 +20,9 @@ script's read-backs and assertions after each real transaction.
 
 Usage (from settlement/, after `forge build`): python tools/e2e_verify.py [testnet] [--batch N]
 With `--batch N` the script's batch mode (N + 3 agreed jobs, see e2e.sh) is checked the same way.
+Without it, the outcome, flags, mid payment and flat fee of the two JobSettled events are checked as well:
+job 1 mid-decided, job 2 escalated past a mid answer that matched neither low-cost answer. The simulated
+contract has a flat fee set, so the script's expected amounts include it.
 """
 import json
 import os
@@ -35,9 +38,9 @@ from eth_account.messages import encode_typed_data
 from eth_utils import keccak, to_checksum_address
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tempo_sim import CALLER, FEE_BPS, HOLDER, NETWORKS, OUSD, OWNER, PA, PB, RESERVE, ROOT, TP, ZERO_ADDR, Rpc, call_data, sel  # noqa: E402
+from tempo_sim import CALLER, FEE_BPS, FLAT_FEE, HOLDER, MP, NETWORKS, OUSD, OWNER, PA, PB, RESERVE, ROOT, TP, ZERO_ADDR, Rpc, call_data, sel  # noqa: E402
 
-ROLES = {"OWNER": OWNER, "CALLER": CALLER, "A": PA, "B": PB, "TRUSTED": TP}
+ROLES = {"OWNER": OWNER, "CALLER": CALLER, "A": PA, "B": PB, "MID": MP, "TRUSTED": TP}
 
 
 def sign_main(role, path):
@@ -75,6 +78,9 @@ def main():
         {"from": OWNER.address, "input": proxy_art["bytecode"]["object"] + encode(["address", "bytes"], [impl, init]).hex()},
         {"from": OWNER.address, "to": proxy, "input": call_data("setTokenAllowed(address,bool)", ["address", "bool"], [token, True])},
         {"from": OWNER.address, "to": proxy, "input": call_data("setTrustedProvider(address,bool)", ["address", "bool"], [TP.address, True])},
+        {"from": OWNER.address, "to": proxy, "input": call_data("setMidProvider(address,bool)", ["address", "bool"], [MP.address, True])},
+        # A flat fee is set, so that the script's expected amounts are checked with one.
+        {"from": OWNER.address, "to": proxy, "input": call_data("setFlatFee(uint256)", ["uint256"], [FLAT_FEE])},
         dict(
             {"from": CALLER.address, "to": RESERVE, "input": call_data(
                 "open(address,address,address,uint96,bytes32,address)",
@@ -104,6 +110,7 @@ def main():
             E2E_OPEN_SALT="0x" + salt.hex(),
             E2E_NOW=str(now),
             E2E_FEE_BPS=str(FEE_BPS),
+            E2E_FLAT_FEE=str(FLAT_FEE),
             **{f"E2E_ADDR_{role}": acct.address for role, acct in ROLES.items()},
         )
         run = subprocess.run(
@@ -120,6 +127,8 @@ def main():
     views = [
         ("credit A", proxy, call_data("creditOf(address,address)", ["address", "address"], [token, PA.address])),
         ("credit B", proxy, call_data("creditOf(address,address)", ["address", "address"], [token, PB.address])),
+        ("credit mid", proxy, call_data("creditOf(address,address)", ["address", "address"], [token, MP.address])),
+        ("balance mid", OUSD, call_data("balanceOf(address)", ["address"], [MP.address])),
         ("credit trusted", proxy, call_data("creditOf(address,address)", ["address", "address"], [token, TP.address])),
         ("credit caller", proxy, call_data("creditOf(address,address)", ["address", "address"], [token, CALLER.address])),
         ("credit treasury", proxy, call_data("creditOf(address,address)", ["address", "address"], [token, OWNER.address])),
@@ -151,16 +160,42 @@ def main():
     checks = {
         "credit A == 0 after its withdrawal": v["credit A"] == 0,
         "credit B == 0": v["credit B"] == 0,
+        "credit mid == 0": v["credit mid"] == 0,
+        "mid received what e2e.sh expects (minus gas fees)": max(0, int(expected["earnMid"]) - tol) <= v["balance mid"] <= int(expected["earnMid"]),
         "credit trusted == 0": v["credit trusted"] == 0,
         "credit caller == 0": v["credit caller"] == 0,
         "treasury credit == expected fee": v["credit treasury"] == int(expected["fee"]),
         "settlement token balance == treasury credit": v["balance settlement"] == v["credit treasury"],
         "A received what e2e.sh expects (minus gas fees)": int(expected["earnA"]) - tol <= v["balance A"] <= int(expected["earnA"]),
-        "B received what e2e.sh expects (minus gas fees)": int(expected["earnB"]) - tol <= v["balance B"] <= int(expected["earnB"]),
+        "B received what e2e.sh expects (minus gas fees)": max(0, int(expected["earnB"]) - tol) <= v["balance B"] <= int(expected["earnB"]),
         "trusted received what e2e.sh expects (minus gas fees)": int(expected["earnTrusted"]) - tol <= v["balance trusted"] <= int(expected["earnTrusted"]),
         "caller is down exactly the charges (minus gas fees)": 5_000_000 - int(expected["charged"]) - tol <= v["balance caller"] <= 5_000_000 - int(expected["charged"]),
         "channel closed": v["channel state"] == 0,
     }
+    if not batch:
+        # The two JobSettled events of the pullAndSettleBatch transaction.
+        topic = "0x" + keccak(text="JobSettled(bytes32,address,address,address,address,address,address,bytes32,bytes32,bytes32,uint256,uint256,uint256)").hex()
+        settle_tx = next(c for t, c in zip(txs, res[len(setup):]) if "pullAndSettleBatch" in t["label"])
+        events = {l["topics"][1]: bytes.fromhex(l["data"][2:]) for l in settle_tx["logs"] if l["topics"][0] == topic}
+
+        def word(job, i):
+            return int.from_bytes(events[expected[job]][32 * i:32 * i + 32], "big")
+
+        mid_word = int(MP.address, 16)
+        checks.update({
+            "two JobSettled events": len(events) == 2,
+            "job 1 names the mid provider": word("jobKey1", 3) == mid_word,
+            "job 1 outcome is MidDecided (3)": word("jobKey1", 8) & 0xFF == 3,
+            "job 1 flags: both revealed, A matched, mid carried and matched (55)": (word("jobKey1", 8) >> 8) & 0xFF == 55,
+            "job 1 pays the mid provider": word("jobKey1", 9) == int(expected["earnMid"]) > 0,
+            "job 1 pays no trusted provider": (word("jobKey1", 8) >> 136) & ((1 << 60) - 1) == 0,
+            "job 2 outcome is Escalated (1)": word("jobKey2", 8) & 0xFF == 1,
+            "job 2 flags: both revealed, A matched, mid carried, not matched (23)": (word("jobKey2", 8) >> 8) & 0xFF == 23,
+            "job 2 pays the mid provider nothing": word("jobKey2", 9) == 0,
+            "both jobs carry the flat fee in the event": word("jobKey1", 10) == word("jobKey2", 10) == FLAT_FEE,
+            "the fees of the two events sum to the treasury's credit": (word("jobKey1", 8) >> 196) + (word("jobKey2", 8) >> 196) == int(expected["fee"]),
+            "job 2 pays the trusted provider": (word("jobKey2", 8) >> 136) & ((1 << 60) - 1) == int(expected["earnTrusted"]),
+        })
     for name, good in checks.items():
         print(("  ok   " if good else "  FAIL ") + name)
         ok &= good

@@ -391,9 +391,9 @@ Installed with the extras `market` (signing, the provider protocol and server, t
 
 | Module | What it is |
 |---|---|
-| `settlement.py` | The contract's message formats and nothing else: domain, type hashes, job key, commitment, digests, fee, signature checks, `ASSUMPTIONS`. Checked against `../settlement/vectors.json` |
+| `settlement.py` | The contract's message formats and nothing else: domain, type hashes, job key, commitment, digests, fee, signature checks, `ASSUMPTIONS`. Domain version 3: 18-field `JobAuthorization` with `midProvider`, `maxPriceMid` and `maxFlatFee`, `MidAnswer`, outcome `MidDecided`, reasons 20 to 26, the flat fee in `expected_event` and `budget_for`. Checked against all four jobs of `../settlement/vectors.json` (decided by the mid provider, escalated past it, no mid provider, agreed with a flat fee) |
 | `settlement_backend.py` | `SettlementBackend`; `MemorySettlement`, a mirror of the contract's `_settleOne`; `ChainSettlement`, which works only on chains 31337 and 42431 and only calls `eth_call` and `eth_estimateGas`, returning unsigned transactions for an operator (`pullAndSettleBatch`, `pull`, `postTrustedAnswer`). It has no method that signs or sends; the only code that does is the service's testnet runner |
-| `provider_protocol.py` | The provider protocol `vw-provider/1`: its specification, messages and the client a relayer uses |
+| `provider_protocol.py` | The provider protocol `vw-provider/2` (low-cost, mid and trusted roles; `prepare` before a job exists, and a commit that is declined when there is no answer): its specification, messages and the client a relayer uses |
 | `provider_server.py` | The reference provider: `ProviderNode` and its HTTP app; model access is pluggable (`RecordedAccess`, `OpenAICompatibleAccess`, `mpp_access.MppAccess`) |
 | `provider_cli.py` | `python -m vw_client.provider_cli check|serve|register --config provider.json` |
 | `bids.py` | A provider's standing bid per task class: rolling upstream cost and pass rate, a margin, and a floor at expected cost |
@@ -409,16 +409,18 @@ reserved before pympp may pay), the daily ledger, recording each payment's amoun
 keeping an origin allowlist so a redirect is never paid, and treating every payment whose credential was sent
 as spent whatever the service answers, a 402 included (the service holds a signed payment and its word that it
 did not take it is not proof; the ledger has no way to give a reservation back), and a breaker per upstream
-service: after three payments in a row with nothing delivered no payment goes to that service for an hour,
-then one is tried. Not tested against a real service: every MPP test uses a mocked one.
+service: after three payments in a row with nothing usable delivered (a refusal, an error, an answer without
+text) no payment goes to that service for an hour; then exactly one trial payment is let through, whoever
+else asks meanwhile is refused, and only a delivered answer closes the breaker. Not tested against a real service: every MPP test uses a mocked one.
 
 **Watcher duty.** Signatures carry no time, so the contract honours only what reached the chain: a reveal
-must be on record before the reveal deadline, a trusted answer before `revealDeadline + trustedWindow`, or
+must be on record before the reveal deadline, a mid or a trusted answer before `revealDeadline + trustedWindow`, or
 the provider can be settled around and not paid. `ProviderNode.watch()` finds every job the node revealed or
 answered that is not settled five minutes before that deadline (`watch_margin_seconds`; when the job left
-less time, halfway between the reveal and the deadline) and builds the `postReveal` or `postTrustedAnswer`
-transaction for it: `postReveal` with the node's own signed commit and reveal and the counterparty's signed
-commit, to be sent by the provider's own account; `postTrustedAnswer`, which anyone may send. The node holds
+less time, halfway between the reveal and the deadline) and builds the `postReveal`, `postMidAnswer` or
+`postTrustedAnswer` transaction for it: `postReveal` with the node's own signed commit and reveal and the
+counterparty's signed commit, to be sent by the provider's own account; `postMidAnswer` (the job's mid
+provider) and `postTrustedAnswer`, which anyone may send. The node holds
 no way to send it. `provider_cli serve` runs the watcher every 15 seconds (`watch_interval_seconds`), simulates
 the call against the configured node, prints the alert between two lines of exclamation marks on stderr,
 logs it at CRITICAL (`vw_client.provider`), and serves all alerts at `GET /v1/alerts` to the holder of the

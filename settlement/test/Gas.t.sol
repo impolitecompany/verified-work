@@ -84,6 +84,45 @@ contract GasTest is SettlementTest {
         ws.lock(address(token), block.timestamp + 1 days);
         _report("lock");
 
+        // The middle rung.
+        ws.settle(_buildMid(_authMid(nonce++), ANSWER, ANSWER, 0, 0));
+        _report("settle, agreed, steady state, job that names a mid provider");
+        ws.settle(_buildMid(_authMid(nonce++), ANSWER, OTHER, ANSWER, 0));
+        _report("settle, mid-decided, first for the mid provider");
+        ws.settle(_buildMid(_authMid(nonce++), ANSWER, OTHER, ANSWER, 0));
+        _report("settle, mid-decided, steady state");
+        ws.settle(_buildMid(_authMid(nonce++), ANSWER, OTHER, THIRD, ANSWER));
+        _report("settle, full escalation (mid matches neither, trusted matches A), steady state");
+        ws.settle(_buildMid(_authMid(nonce++), ANSWER, OTHER, ANSWER, ANSWER));
+        _report("settle, full escalation, mid, trusted and A equal (three payees), steady state");
+
+        // The flat fee and the caps. Settlement reads the flat fee from the configuration slot it loads
+        // anyway and never touches the caps or the total of credits.
+        vm.prank(owner);
+        ws.setFlatFee(2_500);
+        WorkSettlement.JobAuthorization memory a = _auth(nonce++);
+        a.budget = BUDGET + 2_500;
+        ws.settle(_build(a, ANSWER, ANSWER, 0));
+        _report("settle, agreed, steady state, flat fee 2500");
+        vm.startPrank(owner);
+        ws.setFlatFee(0);
+        ws.setCaps(1, 1);
+        vm.stopPrank();
+        s = _next(ANSWER, ANSWER, 0);
+        ws.settle(s);
+        _report("settle, agreed, steady state, caps set below the credits");
+        vm.prank(pa);
+        ws.withdraw(address(token), 1000, pa);
+        _report("withdraw, caps set below the credits");
+        vm.prank(owner);
+        ws.setCaps(1e12, 1e12);
+        token.mint(caller, 1000);
+        vm.startPrank(caller);
+        token.approve(address(ws), 1000);
+        ws.deposit(address(token), 1000);
+        _report("deposit, both caps set and not binding");
+        vm.stopPrank();
+
         // Targets of the brief, checked on Ethereum prices here and on Tempo's node by tools/tempo_sim.py.
         assertLt(steady, 150_000);
         assertLt(escalated, 150_000);

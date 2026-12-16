@@ -70,12 +70,17 @@ class SpendLedger:
         *,
         max_consecutive_refusals: int = 3,
         refusal_cooldown: int = 3_600,
+        trial_timeout: int = 600,
     ) -> None:
-        if isinstance(max_consecutive_refusals, bool) or max_consecutive_refusals < 1 or refusal_cooldown < 1:
-            raise ValueError("refusing to start: max_consecutive_refusals and refusal_cooldown must be positive")
+        if isinstance(max_consecutive_refusals, bool) or min(max_consecutive_refusals, refusal_cooldown, trial_timeout) < 1:
+            raise ValueError(
+                "refusing to start: max_consecutive_refusals, refusal_cooldown and trial_timeout must be positive"
+            )
         self.limits = limits
         self.max_consecutive_refusals = max_consecutive_refusals
         self.refusal_cooldown = refusal_cooldown
+        self.trial_timeout = trial_timeout
+        self._trials: dict[str, float] = {}  # service -> when the one trial payment after a cooldown began
         self._clock = clock
         self._lock = threading.Lock()
         self._day = -1
@@ -109,26 +114,46 @@ class SpendLedger:
 
     # -- the circuit breaker: one per upstream service, shared by every access of this payer --
 
-    def check_service(self, service: str) -> None:
-        """Raises while the service's breaker is open. After the cooldown one payment is let through;
-        if that is refused too the breaker is open for another cooldown."""
+    def admit(self, service: str) -> None:
+        """Called once before a call that may pay; raises while the service's breaker is open. After the
+        cooldown exactly one call is let through as a trial, decided here under the lock, and every other
+        caller is refused until that trial ends in `delivered`, `refused` or `abandoned` (or, should its
+        caller have died, until `trial_timeout` has passed). A refused trial opens the breaker for
+        another cooldown."""
         with self._lock:
             count, last = self._refusals.get(service, (0, 0.0))
-            if count >= self.max_consecutive_refusals and self._clock() < last + self.refusal_cooldown:
+            if count < self.max_consecutive_refusals:
+                return
+            now = self._clock()
+            if now < last + self.refusal_cooldown:
                 raise SpendRefused(
                     f"{service} took {count} payments in a row without delivering; no payment to it until "
                     f"{int(last + self.refusal_cooldown)} (unix time)"
                 )
+            began = self._trials.get(service)
+            if began is not None and now < began + self.trial_timeout:
+                raise SpendRefused(
+                    f"{service} took {count} payments in a row without delivering and one trial payment is under way"
+                )
+            self._trials[service] = now
 
     def refused(self, service: str) -> None:
-        """A credential went to the service and no answer came back for it."""
+        """A credential went to the service and no usable answer came back for it."""
         with self._lock:
             count, _ = self._refusals.get(service, (0, 0.0))
             self._refusals[service] = (count + 1, self._clock())
+            self._trials.pop(service, None)
 
     def delivered(self, service: str) -> None:
+        """A paid call returned a usable answer."""
         with self._lock:
             self._refusals.pop(service, None)
+            self._trials.pop(service, None)
+
+    def abandoned(self, service: str) -> None:
+        """An admitted call ended without a credential being created: nothing learned, the next may try."""
+        with self._lock:
+            self._trials.pop(service, None)
 
     def consecutive_refusals(self, service: str) -> int:
         with self._lock:
@@ -271,11 +296,6 @@ class MppAccess:
         service = self.service
         allowed = {currency.lower() for currency in service.currencies}
         refusal: SpendRefused | None = None
-        try:
-            self.ledger.check_service(service.service)
-        except SpendRefused as error:
-            self._refusal = error
-            return []
         for candidate in candidates:
             challenge = candidate.challenge
             request = challenge.request if isinstance(challenge.request, dict) else {}
@@ -311,7 +331,7 @@ class MppAccess:
             self._refusal = None
             name = self.service.service
             try:
-                self.ledger.check_service(name)  # an open breaker: not even the unpaid request is made
+                self.ledger.admit(name)  # an open breaker: not even the unpaid request is made
             except SpendRefused as error:
                 raise ModelFailure(f"upstream not paid: {error}") from None
             try:
@@ -320,6 +340,7 @@ class MppAccess:
             except Exception as error:  # noqa: BLE001 - whatever went wrong, the question is what was paid
                 selected = self._selected
                 if selected is None:
+                    self.ledger.abandoned(name)
                     reason = str(self._refusal) if self._refusal else type(error).__name__
                     raise ModelFailure(f"upstream not paid: {reason}") from None
                 # A credential may have been sent: the outcome is unknown, so the amount stays counted.
@@ -330,6 +351,7 @@ class MppAccess:
                 ) from None
             selected = self._selected
             if selected is None:
+                self.ledger.abandoned(name)
                 reason = str(self._refusal) if self._refusal else f"status {response.status_code}, no payable offer"
                 raise ModelFailure(f"upstream not paid: {reason}")
             receipt = _receipt_fields(response.headers.get("payment-receipt"))
@@ -346,13 +368,14 @@ class MppAccess:
             if response.status_code >= 400:
                 self.ledger.refused(name)
                 raise ModelFailure(f"upstream answered {response.status_code} after payment", cost_nano, payment.as_upstream())
-            self.ledger.delivered(name)
             try:
                 text = self.service.text_of(response.json())
             except ValueError:
                 text = None
             if text is None:
+                self.ledger.refused(name)  # paid, and nothing usable came back: the same as any other refusal
                 raise ModelFailure("upstream returned no text", cost_nano, payment.as_upstream())
+            self.ledger.delivered(name)  # only now: an answer was extracted
             return ModelReply(text, cost_nano, payment.as_upstream())
 
     def _record(self, selected: tuple[int, str, str], reference: str, confirmed: bool) -> Payment:

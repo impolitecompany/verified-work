@@ -18,15 +18,20 @@ abstract contract SettlementTest is Test {
     uint256 internal constant TRUSTED_WINDOW = 3600;
     uint256 internal constant PRICE_A = 10_000;
     uint256 internal constant PRICE_B = 12_345;
+    uint256 internal constant PRICE_M = 30_001;
     uint256 internal constant PRICE_T = 100_000;
     // price + floor(price * 200 / 20000)
     uint256 internal constant CHARGE_A = 10_100;
     uint256 internal constant CHARGE_B = 12_468;
+    uint256 internal constant CHARGE_M = 30_301;
     uint256 internal constant CHARGE_T = 101_000;
     uint256 internal constant NET_A = 9_900;
     uint256 internal constant NET_B = 12_222;
+    uint256 internal constant NET_M = 29_701;
     uint256 internal constant NET_T = 99_000;
     uint256 internal constant BUDGET = CHARGE_A + CHARGE_B + CHARGE_T;
+    // The most a job with a mid provider can cost: trusted, mid and one low-cost provider (B, the dearer).
+    uint256 internal constant BUDGET_MID = CHARGE_B + CHARGE_M + CHARGE_T;
     uint256 internal constant FUNDING = 10_000_000;
 
     bytes32 internal constant ANSWER = keccak256("95095");
@@ -43,11 +48,13 @@ abstract contract SettlementTest is Test {
     uint256 internal callerPk = 0xCA11E4;
     uint256 internal aPk = 0xA11CE;
     uint256 internal bPk = 0xB0B;
+    uint256 internal mPk = 0x311D;
     uint256 internal tPk = 0x7457ED;
     uint256 internal strangerPk = 0x5744;
     address internal caller = vm.addr(callerPk);
     address internal pa = vm.addr(aPk);
     address internal pb = vm.addr(bPk);
+    address internal mp = vm.addr(mPk);
     address internal tp = vm.addr(tPk);
     address internal stranger = vm.addr(strangerPk);
 
@@ -69,6 +76,7 @@ abstract contract SettlementTest is Test {
         vm.startPrank(owner);
         ws.setTokenAllowed(address(token), true);
         ws.setTrustedProvider(tp, true);
+        ws.setMidProvider(mp, true);
         vm.stopPrank();
         revealDeadline = block.timestamp + 1 hours;
         expiry = block.timestamp + 1 days;
@@ -133,7 +141,7 @@ abstract contract SettlementTest is Test {
             abi.encode(
                 keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
                 keccak256("WorkSettlement"),
-                keccak256("1"),
+                keccak256("3"),
                 block.chainid,
                 address(ws)
             )
@@ -148,7 +156,7 @@ abstract contract SettlementTest is Test {
         return keccak256(
             abi.encode(
                 keccak256(
-                    "JobAuthorization(address caller,uint256 nonce,address token,address providerA,address providerB,address trustedProvider,bytes32 taskClass,bytes32 specHash,uint256 maxPriceA,uint256 maxPriceB,uint256 maxPriceTrusted,uint256 maxFeeBps,uint256 budget,uint256 revealDeadline,uint256 expiry)"
+                    "JobAuthorization(address caller,uint256 nonce,address token,address providerA,address providerB,address midProvider,address trustedProvider,bytes32 taskClass,bytes32 specHash,uint256 maxPriceA,uint256 maxPriceB,uint256 maxPriceMid,uint256 maxPriceTrusted,uint256 maxFeeBps,uint256 maxFlatFee,uint256 budget,uint256 revealDeadline,uint256 expiry)"
                 ),
                 a
             )
@@ -206,6 +214,27 @@ abstract contract SettlementTest is Test {
         );
     }
 
+    function _midDigest(bytes32 jobKey, uint256 price, bytes32 cA, bytes32 cB, bytes32 answerHash)
+        internal
+        view
+        returns (bytes32)
+    {
+        return _digest(
+            keccak256(
+                abi.encode(
+                    keccak256(
+                        "MidAnswer(bytes32 jobKey,uint256 price,bytes32 commitmentA,bytes32 commitmentB,bytes32 answerHash)"
+                    ),
+                    jobKey,
+                    price,
+                    cA,
+                    cB,
+                    answerHash
+                )
+            )
+        );
+    }
+
     function _trustedDigest(bytes32 jobKey, uint256 price, bytes32 cA, bytes32 cB, bytes32 answerHash)
         internal
         view
@@ -252,17 +281,28 @@ abstract contract SettlementTest is Test {
             token: address(token),
             providerA: pa,
             providerB: pb,
+            midProvider: address(0),
             trustedProvider: tp,
             taskClass: bytes32("arith"),
             specHash: keccak256(abi.encode("spec", nonce)),
             maxPriceA: PRICE_A,
             maxPriceB: PRICE_B,
+            maxPriceMid: 0,
             maxPriceTrusted: PRICE_T,
             maxFeeBps: FEE_BPS,
+            maxFlatFee: 10_000,
             budget: BUDGET,
             revealDeadline: revealDeadline,
             expiry: expiry
         });
+    }
+
+    /// @dev A job with the middle rung: the fixture's mid provider, its price and a budget that covers it.
+    function _authMid(uint256 nonce) internal view returns (WorkSettlement.JobAuthorization memory a) {
+        a = _authFor(caller, nonce);
+        a.midProvider = mp;
+        a.maxPriceMid = PRICE_M;
+        a.budget = BUDGET_MID;
     }
 
     /// @dev What each low-cost provider committed to when it does not reveal.
@@ -326,6 +366,33 @@ abstract contract SettlementTest is Test {
             s.trustedHash = hT;
             s.trustedSig = _sig(tKey, _trustedDigest(jobKey, PRICE_T, cA, cB, hT));
         }
+    }
+
+    /// @dev `_build` plus a mid answer `hM` (zero: none) signed by the fixture's mid key.
+    function _buildMid(WorkSettlement.JobAuthorization memory a, bytes32 hA, bytes32 hB, bytes32 hM, bytes32 hT)
+        internal
+        view
+        returns (WorkSettlement.Settlement memory s)
+    {
+        s = _build(a, hA, hB, hT);
+        if (hM != bytes32(0)) {
+            bytes32 jobKey = _jobKey(a);
+            (bytes32 cA, bytes32 cB) = _commitments(a, hA, hB);
+            s.priceMid = PRICE_M;
+            s.midHash = hM;
+            s.midSig = _sig(mPk, _midDigest(jobKey, PRICE_M, cA, cB, hM));
+        }
+    }
+
+    /// @dev The two commitments `_build` uses for the given answers (zero: committed to HIDDEN).
+    function _commitments(WorkSettlement.JobAuthorization memory a, bytes32 hA, bytes32 hB)
+        internal
+        pure
+        returns (bytes32 cA, bytes32 cB)
+    {
+        bytes32 jobKey = _jobKey(a);
+        cA = _commitment(jobKey, a.providerA, hA == bytes32(0) ? HIDDEN : hA, _saltA(jobKey));
+        cB = _commitment(jobKey, a.providerB, hB == bytes32(0) ? HIDDEN : hB, _saltB(jobKey));
     }
 
     function _expectReject(WorkSettlement.Settlement memory s, WorkSettlement.Reason reason) internal {

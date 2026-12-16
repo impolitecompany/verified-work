@@ -16,6 +16,7 @@ from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from vw_client.caller import find_settlement
+from vw_client.canonical import keccak256
 from vw_client.provider_protocol import PROTOCOL, Registration
 from vw_client.settlement import (
     ASSUMPTIONS,
@@ -146,7 +147,9 @@ class MarketAnswerRequest(BaseModel):
     prompt: str = Field(min_length=1)
     task_class: str | None = Field(default=None, pattern=TASK_CLASS_PATTERN)
     max_price: int | None = Field(default=None, gt=0, description="custodial path: the job's budget, base units")
-    authorizations: list[SignedAuthorization] | None = Field(default=None, min_length=1, max_length=2)
+    authorization: SignedAuthorization | None = Field(
+        default=None, description="non-custodial path: the one job authorization, signed by the caller"
+    )
     voucher: VoucherIn | None = None
 
 
@@ -156,7 +159,11 @@ class ProposalRequest(BaseModel):
     task_class: str | None = Field(default=None, pattern=TASK_CLASS_PATTERN)
     caller: str = Field(pattern=HEX_ADDRESS)
     budget: int = Field(gt=0)
-    nonces: list[str] = Field(min_length=2, max_length=2, description="two unused nonces, decimal strings")
+    nonce: str | None = Field(
+        default=None, pattern=r"^[0-9]{1,78}$",
+        description="an unused nonce, decimal. Leave it out: the relayer then takes the caller's next consecutive "
+        "nonce, and consecutive nonces are what keeps settlement cheap (256 of them share one storage word)",
+    )  # fmt: skip
 
 
 class RegistrationIn(BaseModel):
@@ -193,6 +200,8 @@ def add_market_routes(
     MaybeKey = Annotated[KeyRow | None, Depends(optional_key)]
     stats_cache: dict[str, Any] = {"at": 0.0, "body": None}
     stats_lock = threading.Lock()
+    trial_lock = threading.Lock()
+    trials_running = [0]  # nano-dollars of budget of the trial runs under way
 
     def task_class_of(requested: str | None) -> str:
         if requested is None:
@@ -228,12 +237,14 @@ def add_market_routes(
         return {
             "answer": result.answer,
             "status": result.status,
+            "decided_by": result.decided_by,
             "task_class": result.task_class,
             "providers": [
                 {k: line[k] for k in ("provider", "role", "answered", "matched_final", "paid")} for line in result.lines
             ],
             "charged": result.charged,
             "fee": result.event.fee if result.event else 0,
+            "flat_fee": result.event.flat_fee if result.event else 0,
             "receipt_id": result.receipt_id,
             "billed": billed,
             "custody": custody,
@@ -244,11 +255,11 @@ def add_market_routes(
         log(
             logger, "market_job", request_id=request_id(request), receipt_id=result.receipt_id, key_id=key_id,
             origin=origin, status=result.status, settlement=result.settlement_status, charged=result.charged,
-            jobs=len(result.attempts),
+            decided_by=result.decided_by,
         )  # fmt: skip
 
     def payment_required() -> JSONResponse:
-        """402 for a request that brought neither an API key nor signed authorizations. The challenge
+        """402 for a request that brought neither an API key nor a signed authorization. The challenge
         names what the market takes: a Tempo session (a channel) whose payee is the settlement contract."""
         from mpp import Challenge
 
@@ -264,11 +275,12 @@ def add_market_routes(
         body = {
             "error": {
                 "code": "payment_required",
-                "message": "send an API key (custodial credit), or job authorizations signed by a caller whose "
+                "message": "send an API key (custodial credit), or a job authorization signed by a caller whose "
                 "channel credit is at the settlement contract (see POST /v1/jobs)",
                 "settlement": to_hex(domain.verifying_contract),
                 "chain_id": domain.chain_id,
                 "token": to_hex(relayer.market.token),
+                "deposit_caps": relayer.deposit_limits(),
                 "propose": "/v1/jobs",
                 "discovery": "/openapi.json",
             }
@@ -293,12 +305,15 @@ def add_market_routes(
             "settlement": to_hex(domain.verifying_contract),
             "token": to_hex(relayer.market.token),
             "fee_bps": backend.fee_bps(),
+            "flat_fee": backend.flat_fee(),
+            "deposit_caps": relayer.deposit_limits(),
             "trusted_window_seconds": backend.trusted_window(),
             "task_classes": list(settings.task_classes),
             "provider_protocol": PROTOCOL,
             "providers": {
                 "approved": len(providers),
                 "low_cost": sum("low_cost" in p.roles for p in providers),
+                "mid": sum("mid" in p.roles for p in providers),
                 "trusted": sum("trusted" in p.roles for p in providers),
                 "wrapped": sum(p.kind == "wrapped" for p in providers),
                 "independent": sum(p.kind == "independent" for p in providers),
@@ -351,19 +366,26 @@ def add_market_routes(
 
     @app.post("/v1/jobs")
     def propose(body: ProposalRequest, _: IpSubject) -> dict[str, Any]:
-        """Non-custodial path, step one: the relayer picks the pair and returns the job
-        authorizations for the caller to check and sign. Nothing is reserved or charged."""
+        """Non-custodial path, step one: the relayer picks the pair and returns the one job
+        authorization for the caller to check and sign. Nothing is reserved or charged."""
         check_prompt(body.prompt)
         task_class = task_class_of(body.task_class)
-        try:
-            nonces = [int(n) for n in body.nonces]
-        except ValueError:
-            raise ApiError(400, "bad_nonce", "nonces are decimal strings") from None
-        proposal = relayer.propose(from_hex(body.caller, 20), body.prompt, task_class, body.budget, nonces)
+        nonce = None if body.nonce is None else int(body.nonce)
+        caller = from_hex(body.caller, 20)
+        # The pair is asked whether it has an answer before the authorization is written, so that the
+        # caller signs once; only for a caller with locked credit, and not without limit (`may_prepare`).
+        proposal = relayer.propose(
+            caller, body.prompt, task_class, body.budget, nonce, prepare=relayer.may_prepare(caller, task_class)
+        )
         return proposal.to_json() | {
             "domain": domain.typed_data_domain(),
-            "typed_data": [authorization_typed_data(domain, auth) for auth in proposal.authorizations],
-            "note": "sign every authorization; the second is used only if the middle provider matches neither answer",
+            "typed_data": authorization_typed_data(domain, proposal.authorization),
+            "note": "one job per request: the authorization names the low-cost pair, the mid provider (zero when "
+            "there is none) and the trusted provider; the budget covers all of them with the percentage fee and "
+            "the contract's flat per-job fee",
+            "flat_fee": backend.flat_fee(),
+            # What the caller holds at the contract and how much more a voucher may bring in under its caps.
+            "credit": relayer.deposit_limits(caller),
         }
 
     @app.post("/v1/vouchers")
@@ -381,24 +403,29 @@ def add_market_routes(
     @app.post("/v1/answers", responses={402: {"description": "Payment required"}})
     def answers(request: Request, body: MarketAnswerRequest, key: MaybeKey) -> Any:
         """A verified answer. Two ways to pay: an API key (custodial: the service signs the job from
-        an account it holds and debits the key's credit), or `authorizations` the caller signed itself
+        an account it holds and debits the key's credit), or an `authorization` the caller signed itself
         (non-custodial: the contract charges the caller's own channel credit)."""
         check_prompt(body.prompt)
         task_class = task_class_of(body.task_class)
-        if body.authorizations is not None:
+        if body.authorization is not None:
             try:
-                signed = [
-                    (JobAuthorization.from_json(item.authorization), from_hex(item.signature))
-                    for item in body.authorizations
-                ]
+                auth = JobAuthorization.from_json(body.authorization.authorization)
+                signature = from_hex(body.authorization.signature)
             except (KeyError, TypeError, ValueError):
-                raise ApiError(400, "bad_authorizations", "an authorization is malformed") from None
+                raise ApiError(400, "bad_authorization", "the authorization is malformed") from None
             channel_id = None
             if body.voucher is not None:
                 channel_id = relayer.accept_voucher(*_voucher(body.voucher))["channel_id"]
-            result = relayer.answer_signed(body.prompt, task_class, signed, channel_id=channel_id)
-            origin = "operator" if signed[0][0].caller in relayer.market.operator_callers else "third_party"
+            result = relayer.answer_signed(body.prompt, task_class, auth, signature, channel_id=channel_id)
+            origin = "operator" if auth.caller in relayer.market.operator_callers else "third_party"
             log_job(request, result, None, origin)
+            if result.settlement_status == "abandoned" and result.attempt.declined:
+                raise ApiError(
+                    409, "provider_declined",
+                    "a provider named in the authorization has no answer for this prompt, so the job was not run: "
+                    "nothing is charged and its nonce is unused. Ask POST /v1/jobs again and sign the new authorization",
+                    declined=[to_hex(provider) for provider in result.attempt.declined], receipt_id=result.receipt_id,
+                )  # fmt: skip
             return answer_body(result, "non_custodial", False)
         if key is None:
             return payment_required()
@@ -419,12 +446,20 @@ def add_market_routes(
         task_class = task_class_of(body.task_class)
         if runtime.custodial is None:
             raise ApiError(501, "custodial_path_off", "trial runs need the service-held caller account")
-        if store.spend_today(TRIAL_BUCKET) >= settings.trial_daily_spend_cap_nano:
-            raise ApiError(429, "trial_budget_exhausted", "the shared trial budget for today is used up")
         budget = relayer.worst_case(task_class)
-        runs_left = take_trial_runs(subject)
-        result = relayer.answer_custodial(runtime.custodial, body.prompt, task_class, budget, key_id=None, origin="trial")
-        store.spend_add(TRIAL_BUCKET, result.charged * 1_000)
+        # Trials that are running count against today's budget with their whole budget, in the same
+        # locked step that checks it: requests arriving together cannot all pass under the cap.
+        with trial_lock:
+            if store.spend_today(TRIAL_BUCKET) + trials_running[0] >= settings.trial_daily_spend_cap_nano:
+                raise ApiError(429, "trial_budget_exhausted", "the shared trial budget for today is used up")
+            trials_running[0] += budget * 1_000
+        try:
+            runs_left = take_trial_runs(subject)
+            result = relayer.answer_custodial(runtime.custodial, body.prompt, task_class, budget, key_id=None, origin="trial")
+            store.spend_add(TRIAL_BUCKET, result.charged * 1_000)
+        finally:
+            with trial_lock:
+                trials_running[0] -= budget * 1_000
         log_job(request, result, None, "trial")
         return answer_body(result, "custodial", False) | {"trial": {"runs_left_today": runs_left}}
 
@@ -474,13 +509,41 @@ def add_market_routes(
     app.state.market = runtime
 
 
-def confirm_batch(runtime: MarketRuntime, batch_id: int, tx_hash: str) -> dict[str, int]:
-    """After an operator sent a batch: read each job's `JobSettled` event back from the chain."""
+PULLED_TOPIC = keccak256(b"Pulled(address,address,uint256,uint256)")
+
+
+def voucher_pulled(rpc: Any, contract: bytes, tx_hash: str, voucher: Mapping[str, Any]) -> bool:
+    """Whether the transaction succeeded and the settlement contract logged, in it, a `Pulled` for the
+    voucher's payer and token up to at least the voucher's cumulative amount. One read, nothing sent."""
+    try:
+        receipt = rpc("eth_getTransactionReceipt", [tx_hash])
+        if not isinstance(receipt, dict) or int(str(receipt.get("status", "0x0")), 16) != 1:
+            return False
+        payer, token = (from_hex(voucher["descriptor"][i], 20) for i in (0, 3))
+        wanted = int(voucher["cumulative_amount"])
+        for log in receipt.get("logs", []):
+            topics = [from_hex(topic, 32) for topic in log["topics"]]
+            if from_hex(log["address"], 20) != contract or len(topics) != 3 or topics[0] != PULLED_TOPIC:
+                continue
+            if topics[1][12:] == payer and topics[2][12:] == token and int(log["data"][2:66], 16) >= wanted:
+                return True
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+    return False
+
+
+def confirm_batch(runtime: MarketRuntime, batch_id: int, tx_hash: str) -> dict[str, Any]:
+    """After an operator sent a batch: read back from the chain what the batch was for (each job's
+    `JobSettled` event, a voucher's `Pulled`, a posted trusted answer). A batch the chain does not
+    show stays unsent."""
     if runtime.rpc is None:
         raise ValueError("confirming a batch needs the chain backend")
     rpc = runtime.rpc
     contract = runtime.relayer.domain.verifying_contract
-    return runtime.relayer.confirm(batch_id, tx_hash, lambda auth: find_settlement(rpc, contract, auth))
+    return runtime.relayer.confirm(
+        batch_id, tx_hash, lambda auth: find_settlement(rpc, contract, auth),
+        pulled=lambda tx, voucher: voucher_pulled(rpc, contract, tx, voucher),
+    )  # fmt: skip
 
 
 __all__ = ["ASSUMPTIONS", "MarketRuntime", "add_market_routes", "build_market", "confirm_batch", "market_settings"]
