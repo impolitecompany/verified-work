@@ -18,7 +18,7 @@ possible read-only:
 Not covered: `cast wallet sign` with a real keystore, `cast send` itself, fee-token selection, and the
 script's read-backs and assertions after each real transaction.
 
-Usage (from settlement/, after `forge build`): python tools/e2e_verify.py [testnet] [--batch N]
+Usage (from contracts/, after `forge build`): python tools/e2e_verify.py [testnet] [--batch N]
 With `--batch N` the script's batch mode (N + 3 agreed jobs, see e2e.sh) is checked the same way.
 Without it, the outcome, flags, mid payment and flat fee of the two JobSettled events are checked as well:
 job 1 mid-decided, job 2 escalated past a mid answer that matched neither low-cost answer. The simulated

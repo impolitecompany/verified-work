@@ -44,7 +44,7 @@ uv run uvicorn vw_service.app:app                                  # http://127.
 uv run python -m vw_service.admin create-key --label me            # prints the key once
 uv run python -m vw_service.admin add-credit --key-id 1 --usd 5
 uv run pytest -q
-uvx ruff check . && uv run --with mypy mypy --strict src
+uv run ruff check . && uv run mypy --strict src
 ```
 
 The database is `vw_service.sqlite3` in the working directory unless `VW_DB_PATH`, a database URL (see
@@ -398,7 +398,7 @@ Placeholder:
 ## Market mode (`VW_MODE=market`)
 
 In market mode the service is a relayer for an open provider market that settles through the
-`WorkSettlement` contract (`../settlement`). It holds no model keys and calls no model: registered
+`WorkSettlement` contract (`../contracts`). It holds no model keys and calls no model: registered
 providers answer, and the contract pays a provider only when its answer equals the final answer.
 Nothing in this package can send a transaction or make a payment for settlement; with the chain backend
 it builds and simulates transactions and hands them, unsigned, to an operator.
@@ -476,15 +476,31 @@ relayer asks the chosen pair whether it has an answer (`POST /v1/prepare`): each
 the prompt and says yes or no, nothing else; the answer stays private until commit and reveal. A provider
 that says no is replaced (one that said yes is kept), and only when no other pair exists is it named all the
 same and asked for a commitment it will never open (`blank_ok`), so that the job still reaches the mid and
-trusted rungs. On the custodial path this is invisible. On the caller-signed path it means one signature in
-the common case; it is done only for a caller whose credit at the contract is locked and covers a job, and
-for at most `prepare_unsigned_per_hour` (30) proposals per caller per hour that stay unsigned. Otherwise the
-proposal is written without asking, a provider with no answer declines at commit, and `/v1/answers` returns
+trusted rungs. On the custodial path this is invisible (an API key, or the operator's own trial budget,
+stands behind the request). On the caller-signed path it means one job signature in the common case, and it
+is done only when all of these hold:
+
+- `POST /v1/jobs` carries `request: {issued_at, signature}`: the caller key's signature over the EIP-712
+  message `JobRequest(address caller,bytes32 promptHash,bytes32 taskClass,uint256 issuedAt)` in the
+  `VerifiedWorkMarket` domain (version 1, the chain id, the settlement contract's address). `promptHash` is
+  keccak256 of the prompt's UTF-8 bytes and `taskClass` the task class id. `issued_at` must be within 300
+  seconds of the relayer's clock, and each signed request is accepted once (`stale_request`,
+  `bad_request_signature`, `request_replayed` otherwise). `CallerAccount.sign_request(prompt, task_class,
+  issued_at)` in `vw_client.caller` produces the object and `request_typed_data` the document for a wallet.
+  The message is not a settlement message and moves no money; it only proves who is asking.
+- the caller's credit at the contract is locked and covers a job;
+- the caller has left fewer than `prepare_unsigned_per_hour` (30) prepared proposals unsigned in the last hour.
+
+Without the signed request, or beyond those bounds, the proposal is written without asking (`prepared:
+false` in the reply), a provider with no answer declines at commit, and `/v1/answers` returns
 `409 provider_declined`: nothing is charged, the nonce is unused, and the next `/v1/jobs` passes that
-provider over. What this costs: prepare is work without a signed, funded job behind it. The address in a
-proposal request is not authenticated, so anybody can make providers answer a prompt in a funded caller's
-name; the bounds are the relayer's limit above and each provider's own (`Limits.prepares_per_caller_per_hour`,
-`prepares_per_hour`; zero: prepare is not offered and the relayer falls back to signing again).
+provider over. So a stranger who names a funded caller makes no provider work and uses none of that caller's
+allowance. `POST /v1/jobs` is also limited per requester address (`VW_MARKET_JOBS_PER_IP_PER_MINUTE`, 20), on
+top of the general per-address limit, and each provider keeps its own bounds
+(`Limits.prepares_per_caller_per_hour`, `prepares_per_hour`; zero: prepare is not offered and the relayer
+falls back to signing again). Two limits of this check: used requests are remembered in the relayer's
+process, not in the database, and a caller whose account cannot produce a secp256k1 signature gets no
+prepare.
 
 1. The relayer asks A and B. If their answers agree, it settles the job as Agreed.
 2. Otherwise it asks the mid provider (`POST /v1/mid`), giving it both signed commitments, which the mid
@@ -575,7 +591,7 @@ Each wrapped provider's upstream is configured with an `intent`. The default is 
 | Money at rest | none | a deposit up to the session deposit cap is locked until close |
 | Amount paid | the amount in the challenge, in full. Those quotes are the worst case for `max_tokens` (see the table below), so a short answer still pays for the full limit | not measured; a session can in principle be charged what was used |
 
-The session gas figures are the channel figures measured in `../settlement/README.md`; the 46,000 is the
+The session gas figures are the channel figures measured in `../contracts/README.md`; the 46,000 is the
 owner's figure for one charge and was not measured here. For the 180-task set (about 517 model calls) the
 network fee of charge is about 0.014 USD at the floor and 0.29 USD at the cap in total. The larger cost of
 charge is the last row, not the gas: keep `max_tokens` as low as the task allows.
@@ -685,6 +701,7 @@ recorded and its `JobSettled` event was read back from the chain. With the in-me
 | `VW_MARKET_FLUSH_INLINE` | simulate a settlement batch after every job (default on) or only on `admin flush` |
 | `VW_MARKET_TOKEN_KEY_ENV` | the NAME of the variable holding the key that encrypts provider access tokens at rest (default `VW_MARKET_TOKEN_KEY`). The key is 64 hex digits (`openssl rand -hex 32`) or base64 of 32 bytes. With the chain backend the service refuses to start without it |
 | `VW_MARKET_WATCH_SECONDS` | how often the service flushes the queue and checks deadlines on its own (default 30; 0: only on requests and `admin flush`) |
+| `VW_MARKET_JOBS_PER_IP_PER_MINUTE` | proposals (`POST /v1/jobs`) per requester address per minute (default 20) |
 | `VW_MARKET_POST_MARGIN` | seconds before the end of a trusted window at which a still unsettled trusted answer is put on record (default 300) |
 | `VW_MARKET_ALLOW_LOOPBACK_HTTP` | local development only |
 | `MPP_SECRET_KEY` | binds the ids of the 402 challenges this service issues |
@@ -726,7 +743,7 @@ encrypted at the next start. The key is not rotated by this code: to rotate, hav
 
 ### Running on Tempo testnet
 
-One command runs the whole market against the deployed contract (`../settlement/deployments/42431.json`): a
+One command runs the whole market against the deployed contract (`../contracts/deployments/42431.json`): a
 relayer and five reference providers on localhost answering from the recorded model calls, the on-chain
 preparation, N recorded tasks through the signed protocol, one job per task with the contract's ladder, settlement batches,
 withdrawals, the channel close, and a report.
@@ -858,7 +875,7 @@ been run in paying mode: the payment path is tested against a mocked MPP service
 
 ### Assumptions about the contract
 
-Kept in one place, `vw_client/settlement.py` (`ASSUMPTIONS`), and checked against `../settlement/vectors.json`
+Kept in one place, `vw_client/settlement.py` (`ASSUMPTIONS`), and checked against `../contracts/vectors.json`
 by `client/tests/test_settlement.py`: domain, type strings, job key, commitment, all five digests, all six
 signatures and the expected outcome of the vector job. Not covered by the vectors and therefore still
 assumptions: signatures are checked off-chain as secp256k1 only (contract signers through EIP-1271 and

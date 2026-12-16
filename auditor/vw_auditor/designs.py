@@ -107,8 +107,8 @@ def two_stage_table(batch: int = DESIGN_BATCH) -> str:
             rows.append((name, [two_stage(batch, rule, tau_bps, wrong_count(batch, x)) for x in xs]))
         for n in (*DESIGN_SAMPLE_SIZES, min_sample_size(batch, tau_bps)):
             if n is not None:
-                points = [p_dispute_exact(batch, n, tau_bps, wrong_count(batch, x)) for x in xs]
-                rows.append((f"single n={n}", [(p, Fraction(n)) for p in points]))
+                single = [p_dispute_exact(batch, n, tau_bps, wrong_count(batch, x)) for x in xs]
+                rows.append((f"single n={n}", [(p, Fraction(n)) for p in single]))
         for name, points in rows:
             cells = " ".join(f"{float(p):.4f} / {float(cost):5.1f}".rjust(13) for p, cost in points)
             verdict = "yes" if meets_targets(points[2][0], points[3][0]) else "no"

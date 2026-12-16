@@ -1,8 +1,10 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
 # Simulates script/Deploy.s.sol against a local anvil that this script starts and stops itself.
 # Nothing is broadcast: forge script runs without --broadcast and without any key.
+# Run from contracts/.
 set -eu
-PORT="${PORT:-8546}"
+PORT="${PORT:-8547}"
 SENDER="${SENDER:-0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266}" # anvil's first default account, public test address
 anvil --port "$PORT" --silent &
 ANVIL_PID=$!

@@ -1,7 +1,7 @@
 """The WorkSettlement contract's message formats, and nothing else.
 
 Everything that depends on the exact EIP-712 types, field order, commitment preimage, fee split or
-event layout of `settlement/src/WorkSettlement.sol` lives in this module, so a change to the
+event layout of `contracts/src/WorkSettlement.sol` lives in this module, so a change to the
 contract is a change here. It was written against the contract source as it stood on 2026-12-15
 (domain name "WorkSettlement", version "2": the ladder with a mid provider inside one job); `ASSUMPTIONS` lists what was taken from it.
 

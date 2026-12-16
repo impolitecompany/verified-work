@@ -131,6 +131,7 @@ class MarketConfig:
     reveal_window: int = 120
     max_fee_bps: int = 200
     memory_fee_bps: int = 200  # backend "memory" only
+    jobs_per_ip_per_minute: int = 20  # POST /v1/jobs, per requester address, on top of the general per-address limit
     operator_key_ids: tuple[int, ...] = ()  # API keys that are the operator's own (demo, measurement)
     operator_callers: tuple[str, ...] = ()  # caller addresses that are the operator's own
     stats_cache_seconds: int = 60
@@ -317,6 +318,7 @@ def _market_from_env(env: Mapping[str, str]) -> MarketConfig:
         reveal_window=_int(env, "VW_MARKET_REVEAL_WINDOW", 120),
         max_fee_bps=_int(env, "VW_MARKET_MAX_FEE_BPS", 200),
         memory_fee_bps=_int(env, "VW_MARKET_MEMORY_FEE_BPS", 200),
+        jobs_per_ip_per_minute=_int(env, "VW_MARKET_JOBS_PER_IP_PER_MINUTE", 20),
         operator_key_ids=key_ids,
         operator_callers=_list(env.get("VW_MARKET_OPERATOR_CALLERS", "")),
         stats_cache_seconds=_int(env, "VW_MARKET_STATS_CACHE_SECONDS", 60),

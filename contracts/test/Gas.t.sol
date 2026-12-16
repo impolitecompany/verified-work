@@ -1,147 +1,131 @@
 // SPDX-License-Identifier: GPL-3.0-only
 pragma solidity ^0.8.28;
 
-import {Vm} from "forge-std/Vm.sol";
-import {AgreementEvaluator} from "../src/AgreementEvaluator.sol";
-import {Fixture} from "./AgreementEvaluator.t.sol";
+import {console2} from "forge-std/console2.sol";
+import {WorkSettlement} from "../src/WorkSettlement.sol";
+import {ITIP20ChannelReserve} from "../src/interfaces/ITIP20ChannelReserve.sol";
+import {SettlementTest} from "./utils/SettlementTest.sol";
 
-/// @dev Execution gas of the four lifecycle calls, each measured as a fresh transaction would see it
-///      (all touched accounts and storage slots cold; the 21000 intrinsic gas and calldata are not included).
-///      Run `make gas` to print the numbers; VERIFICATION.md records them.
-contract GasTest is Fixture {
-    function _cool() internal {
-        vm.cool(address(ae));
-        vm.cool(address(escrow));
-        vm.cool(address(usdc));
-        vm.cool(seat);
+/**
+ * @dev Local gas report. Run with `forge test --match-contract GasTest --isolate -vv`: with --isolate
+ *      every external call is its own transaction, so the numbers include the 21,000 intrinsic gas,
+ *      calldata and cold accesses. These are Ethereum (Cancun) prices with the mock token and mock
+ *      reserve; Tempo prices new storage slots very differently, see tools/tempo_sim.py for those.
+ */
+contract GasTest is SettlementTest {
+    uint256 internal nonce = 1;
+
+    function _next(bytes32 hA, bytes32 hB, bytes32 hT) internal returns (WorkSettlement.Settlement memory) {
+        return _build(_auth(nonce++), hA, hB, hT);
     }
 
-    function test_Gas_Lifecycle() public {
-        uint256 jobId = _create();
-        usdc.mint(caller, BUDGET);
-        AgreementEvaluator.OpenParams memory p = _params(BUDGET);
-        bytes32 cA = ae.commitmentOf(jobId, provA, HASH_X, SALT_A);
-        bytes32 cB = ae.commitmentOf(jobId, provB, HASH_X, SALT_B);
+    function _batch(uint256 n, bytes32 hB, bytes32 hT) internal returns (WorkSettlement.Settlement[] memory jobs) {
+        jobs = new WorkSettlement.Settlement[](n);
+        for (uint256 i; i < n; ++i) {
+            jobs[i] = _next(ANSWER, hB, hT);
+        }
+    }
 
-        _cool();
+    function _report(string memory label) internal returns (uint256 gasUsed) {
+        gasUsed = vm.lastCallGas().gasTotalUsed;
+        console2.log(string.concat(vm.toString(gasUsed), "  ", label));
+    }
+
+    function test_GasReport() public {
+        ITIP20ChannelReserve.ChannelDescriptor memory d = _open(callerPk, 1_000_000, address(0));
+        bytes memory v1 = _voucher(callerPk, d, 400_000);
+        bytes memory v2 = _voucher(callerPk, d, 500_000);
+        ws.pull(d, 400_000, v1);
+        _report("pull (credit slot exists)");
+
+        WorkSettlement.Settlement memory s = _build(_auth(0), ANSWER, ANSWER, 0);
+        ws.settle(s);
+        _report("settle, agreed, first job of fresh parties");
+        s = _next(ANSWER, ANSWER, 0);
+        ws.settle(s);
+        uint256 steady = _report("settle, agreed, steady state");
+        s = _next(ANSWER, OTHER, ANSWER);
+        ws.settle(s);
+        _report("settle, escalated, first for the trusted provider");
+        s = _next(ANSWER, OTHER, ANSWER);
+        ws.settle(s);
+        uint256 escalated = _report("settle, escalated, steady state");
+
+        WorkSettlement.Settlement[] memory jobs = _batch(1, ANSWER, 0);
+        ws.settleBatch(jobs, true);
+        _report("settleBatch, 1 agreed job");
+        jobs = _batch(10, ANSWER, 0);
+        ws.settleBatch(jobs, true);
+        uint256 b10 = _report("settleBatch, 10 agreed jobs");
+        jobs = _batch(50, ANSWER, 0);
+        ws.settleBatch(jobs, true);
+        uint256 b50 = _report("settleBatch, 50 agreed jobs");
+        console2.log(string.concat(vm.toString((b50 - b10) / 40), "  batch marginal per agreed job"));
+        jobs = _batch(10, OTHER, ANSWER);
+        ws.settleBatch(jobs, true);
+        _report("settleBatch, 10 escalated jobs");
+
+        WorkSettlement.PullRequest[] memory pulls = new WorkSettlement.PullRequest[](1);
+        pulls[0] = WorkSettlement.PullRequest(d, 500_000, v2);
+        jobs = _batch(10, ANSWER, 0);
+        ws.pullAndSettleBatch(pulls, jobs, true);
+        _report("pullAndSettleBatch, 1 voucher + 10 agreed jobs");
+
+        vm.prank(pa);
+        ws.withdraw(address(token), 1000, pa);
+        _report("withdraw (recipient holds no tokens yet)");
+        vm.prank(pa);
+        ws.withdraw(address(token), 1000, pa);
+        _report("withdraw (recipient holds tokens)");
         vm.prank(caller);
-        uint256 g = gasleft();
-        ae.openJob(jobId, p);
-        emit log_named_uint("openJob", g - gasleft());
+        ws.closeChannel(d, 500_000, 500_000, "");
+        _report("closeChannel");
+        vm.prank(caller);
+        ws.lock(address(token), block.timestamp + 1 days);
+        _report("lock");
 
+        // The middle rung.
+        ws.settle(_buildMid(_authMid(nonce++), ANSWER, ANSWER, 0, 0));
+        _report("settle, agreed, steady state, job that names a mid provider");
+        ws.settle(_buildMid(_authMid(nonce++), ANSWER, OTHER, ANSWER, 0));
+        _report("settle, mid-decided, first for the mid provider");
+        ws.settle(_buildMid(_authMid(nonce++), ANSWER, OTHER, ANSWER, 0));
+        _report("settle, mid-decided, steady state");
+        ws.settle(_buildMid(_authMid(nonce++), ANSWER, OTHER, THIRD, ANSWER));
+        _report("settle, full escalation (mid matches neither, trusted matches A), steady state");
+        ws.settle(_buildMid(_authMid(nonce++), ANSWER, OTHER, ANSWER, ANSWER));
+        _report("settle, full escalation, mid, trusted and A equal (three payees), steady state");
+
+        // The flat fee and the caps. Settlement reads the flat fee from the configuration slot it loads
+        // anyway and never touches the caps or the total of credits.
+        vm.prank(owner);
+        ws.setFlatFee(2_500);
+        WorkSettlement.JobAuthorization memory a = _auth(nonce++);
+        a.budget = BUDGET + 2_500;
+        ws.settle(_build(a, ANSWER, ANSWER, 0));
+        _report("settle, agreed, steady state, flat fee 2500");
+        vm.startPrank(owner);
+        ws.setFlatFee(0);
+        ws.setCaps(1, 1);
+        vm.stopPrank();
+        s = _next(ANSWER, ANSWER, 0);
+        ws.settle(s);
+        _report("settle, agreed, steady state, caps set below the credits");
+        vm.prank(pa);
+        ws.withdraw(address(token), 1000, pa);
+        _report("withdraw, caps set below the credits");
+        vm.prank(owner);
+        ws.setCaps(1e12, 1e12);
+        token.mint(caller, 1000);
         vm.startPrank(caller);
-        usdc.approve(address(escrow), BUDGET);
-        escrow.fund(jobId, address(usdc), BUDGET, "");
+        token.approve(address(ws), 1000);
+        ws.deposit(address(token), 1000);
+        _report("deposit, both caps set and not binding");
         vm.stopPrank();
 
-        _cool();
-        vm.prank(provA);
-        g = gasleft();
-        ae.commit(jobId, cA);
-        emit log_named_uint("commit (first)", g - gasleft());
-
-        _cool();
-        vm.prank(provB);
-        g = gasleft();
-        ae.commit(jobId, cB);
-        emit log_named_uint("commit (second)", g - gasleft());
-
-        _cool();
-        vm.prank(provA);
-        g = gasleft();
-        ae.reveal(jobId, HASH_X, SALT_A);
-        emit log_named_uint("reveal (first)", g - gasleft());
-
-        _cool();
-        vm.prank(provB);
-        g = gasleft();
-        ae.reveal(jobId, HASH_X, SALT_B);
-        emit log_named_uint("reveal (second)", g - gasleft());
-
-        _cool();
-        g = gasleft();
-        ae.finalize(jobId);
-        emit log_named_uint("finalize (Passed, two payments)", g - gasleft());
-    }
-
-    /// @dev Storage writes per call, split by contract: slots taken from zero to non-zero (the expensive
-    ///      kind, and the one chains with storage-creation pricing charge most for), other writes that change
-    ///      a value, and slots cleared. Transient storage is not counted. Run with `make gas`.
-    function test_Gas_StorageWrites() public {
-        usdc.mint(caller, BUDGET);
-        AgreementEvaluator.OpenParams memory p = _params(BUDGET);
-
-        vm.startStateDiffRecording();
-        uint256 jobId = _create();
-        _report("createJob (escrow call by the client)");
-
-        vm.startStateDiffRecording();
-        vm.prank(caller);
-        ae.openJob(jobId, p);
-        _report("openJob");
-
-        vm.prank(caller);
-        usdc.approve(address(escrow), BUDGET);
-        vm.startStateDiffRecording();
-        vm.prank(caller);
-        escrow.fund(jobId, address(usdc), BUDGET, "");
-        _report("fund (escrow call by the client)");
-
-        bytes32 cA = ae.commitmentOf(jobId, provA, HASH_X, SALT_A);
-        bytes32 cB = ae.commitmentOf(jobId, provB, HASH_X, SALT_B);
-        vm.startStateDiffRecording();
-        vm.prank(provA);
-        ae.commit(jobId, cA);
-        _report("commit (first)");
-        vm.startStateDiffRecording();
-        vm.prank(provB);
-        ae.commit(jobId, cB);
-        _report("commit (second)");
-        vm.startStateDiffRecording();
-        vm.prank(provA);
-        ae.reveal(jobId, HASH_X, SALT_A);
-        _report("reveal (first)");
-        vm.startStateDiffRecording();
-        vm.prank(provB);
-        ae.reveal(jobId, HASH_X, SALT_B);
-        _report("reveal (second)");
-        vm.startStateDiffRecording();
-        ae.finalize(jobId);
-        _report("finalize (Passed, two payments)");
-    }
-
-    function _report(string memory label) internal {
-        Vm.AccountAccess[] memory accesses = vm.stopAndReturnStateDiff();
-        address[4] memory who = [address(ae), address(escrow), address(usdc), seat];
-        string[4] memory names = ["evaluator", "escrow", "token", "seat"];
-        emit log_string(label);
-        for (uint256 w = 0; w < 4; w++) {
-            uint256 created;
-            uint256 changed;
-            uint256 cleared;
-            for (uint256 i = 0; i < accesses.length; i++) {
-                Vm.StorageAccess[] memory sa = accesses[i].storageAccesses;
-                for (uint256 k = 0; k < sa.length; k++) {
-                    if (sa[k].account != who[w] || !sa[k].isWrite || sa[k].reverted) continue;
-                    if (sa[k].previousValue == sa[k].newValue) continue;
-                    if (sa[k].previousValue == bytes32(0)) created++;
-                    else if (sa[k].newValue == bytes32(0)) cleared++;
-                    else changed++;
-                }
-            }
-            if (created + changed + cleared != 0) {
-                emit log_named_string(
-                    string.concat("  ", names[w]),
-                    string.concat(
-                        vm.toString(created),
-                        " new, ",
-                        vm.toString(changed),
-                        " changed, ",
-                        vm.toString(cleared),
-                        " cleared"
-                    )
-                );
-            }
-        }
+        // Targets of the brief, checked on Ethereum prices here and on Tempo's node by tools/tempo_sim.py.
+        assertLt(steady, 150_000);
+        assertLt(escalated, 150_000);
+        assertLt((b50 - b10) / 40, 100_000);
     }
 }

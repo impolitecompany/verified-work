@@ -10,10 +10,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Real chain backend (vw_client.chain). Install with: pip install "vw-client[chain]"
-chain = [
-    "web3>=7,<8",
-]
 # The provider market: settlement messages, the provider protocol and reference server, the caller SDK.
 market = [
     "coincurve>=20",  # eth-keys uses it when present: signing and recovery about 50 times faster
@@ -43,18 +39,6 @@ dev = [
     "pympp[tempo]>=0.32,<0.33",
     "mypy>=1.11",
     "ruff>=0.6",
-]
-chain = [
-    "web3>=7,<8",
-]
-
-[tool.uv]
-# `uv run pytest` installs web3 too, so the Anvil tests run whenever anvil is installed.
-default-groups = ["dev", "chain"]
-
-[tool.pytest.ini_options]
-markers = [
-    "chain: needs a local anvil node, web3 and the forge artifacts (skipped when one is missing)",
 ]
 
 [tool.ruff]

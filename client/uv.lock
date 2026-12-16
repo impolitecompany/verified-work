@@ -1991,15 +1991,11 @@ wheels = [
 name = "vw-client"
 version = "0.1.0"
 source = { editable = "." }
-default-groups = ["chain", "dev"]
 dependencies = [
     { name = "pycryptodome" },
 ]
 
 [package.optional-dependencies]
-chain = [
-    { name = "web3" },
-]
 market = [
     { name = "coincurve" },
     { name = "eth-abi" },
@@ -2012,9 +2008,6 @@ mpp = [
 ]
 
 [package.dev-dependencies]
-chain = [
-    { name = "web3" },
-]
 dev = [
     { name = "coincurve" },
     { name = "eth-abi" },
@@ -2037,12 +2030,10 @@ requires-dist = [
     { name = "pycryptodome", specifier = ">=3.20" },
     { name = "pympp", extras = ["tempo"], marker = "extra == 'mpp'", specifier = ">=0.32,<0.33" },
     { name = "starlette", marker = "extra == 'market'", specifier = ">=0.40" },
-    { name = "web3", marker = "extra == 'chain'", specifier = ">=7,<8" },
 ]
-provides-extras = ["chain", "market", "mpp"]
+provides-extras = ["market", "mpp"]
 
 [package.metadata.requires-dev]
-chain = [{ name = "web3", specifier = ">=7,<8" }]
 dev = [
     { name = "coincurve", specifier = ">=20" },
     { name = "eth-abi", specifier = ">=5" },

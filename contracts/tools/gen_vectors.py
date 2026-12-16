@@ -5,7 +5,7 @@
 Signed with the first six well-known anvil / hardhat development keys (public test keys, never to be
 used for anything of value). test/Vectors.t.sol checks the file against the contract.
 
-Usage (from settlement/): python tools/gen_vectors.py   (needs eth-account)
+Usage (from contracts/): python tools/gen_vectors.py   (needs eth-account)
 """
 import json
 import sys

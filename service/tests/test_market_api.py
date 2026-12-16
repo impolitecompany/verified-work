@@ -375,8 +375,18 @@ def test_receipt_carries_the_proofs_and_is_private_to_its_key(world: Market) -> 
 # ---- non-custodial path ----------------------------------------------------------------------
 
 
-def propose(world: Market, caller: CallerAccount, prompt: str, budget: int = 100_000, nonce: str | None = "11") -> dict[str, Any]:
-    body = {"prompt": prompt, "task_class": "arith", "caller": to_hex(caller.address), "budget": budget}
+def signed_request(world: Market, caller: CallerAccount, prompt: str) -> dict[str, str]:
+    """A fresh proof that `caller` is asking; each one has its own time, because one is good for one proposal."""
+    count = world.extra["requests"] = world.extra.get("requests", 0) + 1
+    return caller.sign_request(prompt, "arith", world.relayer.now() + count % 200 - 100)
+
+
+def propose(
+    world: Market, caller: CallerAccount, prompt: str, budget: int = 100_000, nonce: str | None = "11", signed: bool = True
+) -> dict[str, Any]:
+    body: dict[str, Any] = {"prompt": prompt, "task_class": "arith", "caller": to_hex(caller.address), "budget": budget}
+    if signed:
+        body["request"] = signed_request(world, caller, prompt)
     response = api(world).post("/v1/jobs", json=body if nonce is None else body | {"nonce": nonce})
     assert response.status_code == 200, response.json()
     return response.json()
@@ -507,6 +517,66 @@ def test_a_funded_caller_signs_once_because_the_pair_is_asked_before_the_authori
     assert world.relayer.may_prepare(caller.address, "arith")
     # A caller without locked credit at the contract is never prepared for: anybody can name any address.
     assert not world.relayer.may_prepare(key("nobody in particular").address, "arith")
+
+
+def test_providers_are_asked_only_when_the_caller_key_signed_the_request(world: Market) -> None:
+    """Anybody can name a funded caller in a proposal request. Without the caller's signature nobody is asked
+    to work, and the caller's hourly allowance of prepared proposals is not touched."""
+    caller = CallerAccount(key("funded caller somebody names"), world.backend.domain)
+    stranger = CallerAccount(key("stranger"), world.backend.domain)
+    world.fund(caller.address, 200_000)
+
+    def calls() -> int:
+        return sum(provider.access.calls for provider in world.providers.values())
+
+    for nonce in range(11, 17):
+        assert propose(world, caller, HOLE, nonce=str(nonce), signed=False)["prepared"] is False
+    assert calls() == 0 and world.relayer._unsigned.get(caller.address, []) == []
+
+    def ask(request: dict[str, str], prompt: str = HOLE) -> Any:
+        body = {"prompt": prompt, "task_class": "arith", "caller": to_hex(caller.address), "budget": 100_000}
+        return api(world).post("/v1/jobs", json=body | {"request": request})
+
+    now = world.relayer.now()
+    # Signed by another key, or by the caller for another prompt or task class: refused, and nobody is asked.
+    for request in (
+        stranger.sign_request(HOLE, "arith", now), caller.sign_request(AGREE, "arith", now), caller.sign_request(HOLE, "trace", now),
+    ):  # fmt: skip
+        refused = ask(request)
+        assert refused.status_code == 401 and refused.json()["error"]["code"] == "bad_request_signature"
+    # Too old or too far ahead.
+    for issued_at in (now - 301, now + 301):
+        refused = ask(caller.sign_request(HOLE, "arith", issued_at))
+        assert refused.status_code == 400 and refused.json()["error"]["code"] == "stale_request"
+    assert calls() == 0
+
+    # Signed by the caller key: the pair is asked, once per signature.
+    request = caller.sign_request(HOLE, "arith", now)
+    first = ask(request)
+    assert first.status_code == 200 and first.json()["prepared"] is True and calls() > 0
+    asked = calls()
+    replayed = ask(request)
+    assert replayed.status_code == 409 and replayed.json()["error"]["code"] == "request_replayed"
+    assert calls() == asked and len(world.relayer._unsigned[caller.address]) == 1
+    # A used request is forgotten only when it is too old to be accepted again.
+    world.clock.advance(301)
+    assert ask(request).json()["error"]["code"] == "stale_request"
+    assert world.relayer._requests_seen and ask(caller.sign_request(HOLE, "arith", world.relayer.now())).status_code == 200
+    assert list(world.relayer._requests_seen.values()) == [world.relayer.now()]
+
+
+def test_proposal_requests_are_limited_per_requester_address(world: Market) -> None:
+    config = replace(world.settings.market, jobs_per_ip_per_minute=3)  # type: ignore[type-var]
+    app = create_app(replace(world.settings, market=config), market=MarketRuntime(world.relayer, world.caller), store=world.store)
+    client = TestClient(app)
+    body = {"prompt": AGREE, "task_class": "arith", "caller": to_hex(key("anybody").address), "budget": 100_000}
+    statuses = [client.post("/v1/jobs", json=body).status_code for _ in range(5)]
+    assert statuses == [200, 200, 200, 429, 429]
+    limited = client.post("/v1/jobs", json=body)
+    assert limited.json()["error"]["code"] == "rate_limited" and int(limited.headers["Retry-After"]) <= 60
+    assert client.get("/v1/info").status_code == 200  # the limit is on proposals only
+    world.clock.advance(60)
+    assert client.post("/v1/jobs", json=body).status_code == 200
 
 
 def test_without_the_question_first_a_provider_declines_and_the_caller_signs_again(world: Market) -> None:

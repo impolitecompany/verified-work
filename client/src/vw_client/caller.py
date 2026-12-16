@@ -5,7 +5,8 @@ wallet signs (one JobAuthorization per request, a channel voucher to fund them),
 key, and verifies that the settlement recorded for a job is the one the caller authorized.
 
     account = CallerAccount(Signer(key), Domain(chain_id, settlement_address))
-    proposal = market.propose(prompt, task_class, budget)          # the relayer picks the pair and the rungs
+    request = account.sign_request(prompt, task_class, now)        # proves the caller is the one asking
+    proposal = market.propose(prompt, task_class, budget, request) # the relayer picks the pair and the rungs
     auth = proposal.authorization                                   # one job per request
     account.check(auth, prompt=prompt, budget=budget, ...)          # never sign what was not asked for
     receipt = market.answer(proposal, account.sign(auth))
@@ -24,6 +25,7 @@ from typing import Any
 
 from .canonical import answer_hash, keccak256, task_class_id
 from .model import Address
+from .provider_protocol import JobRequest
 from .settlement import (
     FLAG_MATCHED_A,
     FLAG_MATCHED_B,
@@ -107,6 +109,17 @@ class CallerAccount:
         if auth.caller != self.address:
             raise CallerError("the authorization names another caller")
         return self.signer.sign_digest(self.domain.digest(auth.job_key()))
+
+    def request_typed_data(self, prompt: str, task_class: str, issued_at: int) -> dict[str, Any]:
+        """The EIP-712 document of the proposal request, for a wallet that holds the key."""
+        return JobRequest.of(self.address, prompt, task_class, issued_at).typed_data(self.domain)
+
+    def sign_request(self, prompt: str, task_class: str, issued_at: int) -> dict[str, str]:
+        """The `request` object of `POST /v1/jobs`: a signature by the caller key over this prompt, this task
+        class and the current time. A relayer asks providers to work on an unsigned proposal only with it.
+        Each one is good for one proposal, and only for a few minutes around `issued_at` (Unix seconds)."""
+        digest = JobRequest.of(self.address, prompt, task_class, issued_at).digest(self.domain)
+        return {"issued_at": str(issued_at), "signature": to_hex(self.signer.sign_digest(digest))}
 
     def sign_voucher(self, descriptor: ChannelDescriptor, cumulative_amount: int) -> bytes:
         if descriptor.signer != self.address:

@@ -15,10 +15,10 @@ would look first.
 
 nSLOC counts lines that are neither blank nor comment. Dependencies, unmodified: OpenZeppelin Contracts and
 Contracts Upgradeable v5.6.1 (`UUPSUpgradeable`, `Ownable2StepUpgradeable`, `ERC1967Proxy`), copied into `lib/`
-with forge-std. The older escrow-based contract in `../contracts` (`AgreementEvaluator`, 440 nSLOC) is
-being retired and is not part of this audit.
+with forge-std. The older escrow-based contract (`AgreementEvaluator`, 440 nSLOC) is
+retired and removed from the repository (it is in git history up to commit 34dc9b4); it is not part of this audit.
 
-Build and test, from `settlement/`: `forge build`, `forge test` (194 tests, 2 invariants),
+Build and test, from `contracts/`: `forge build`, `forge test` (194 tests, 2 invariants),
 `tools/storage-layout-diff.sh`. Solidity 0.8.28, `via_ir`, optimizer 200 runs, EVM version cancun. Runtime
 size 22,445 bytes (limit 24,576).
 

@@ -4,48 +4,50 @@ pragma solidity ^0.8.28;
 import {Script} from "forge-std/Script.sol";
 import {VmSafe} from "forge-std/Vm.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
-import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {ERC8183} from "erc8183/ERC8183.sol";
-import {MockUSDC} from "erc8183/mocks/MockUSDC.sol";
-
-import {AgreementEvaluator} from "../src/AgreementEvaluator.sol";
-import {IReputationSink} from "../src/IReputationSink.sol";
+import {WorkSettlement} from "../src/WorkSettlement.sol";
 
 /**
  * @title Deploy
- * @dev Local / testnet deployment of the whole stack: a mock 6-decimal token (MockUSDC, public mint), the
- *      ERC-8183 escrow (implementation + ERC1967Proxy), AgreementEvaluator (implementation + ERC1967Proxy)
- *      and the escrow configuration the tests perform (hook whitelist, payment token allowlist).
+ * @dev Deploys WorkSettlement (implementation + ERC1967Proxy) and allowlists the payment tokens of the
+ *      chain. Owner and treasury are the broadcaster. Fee 200 bps, trusted window 3600 s.
  *
- *      Owner, escrow admin, escrow treasury and fee treasury are all the broadcaster. No reputation sink.
+ *      Chains: 31337 (local anvil; no token is allowlisted, there is none) and 42431 (Tempo testnet;
+ *      OUSD and USDC.e, each only after checking that the address has code). Every other chain is
+ *      refused. No mid or trusted provider is allowlisted: the owner does that with `setMidProvider`
+ *      and `setTrustedProvider`. The flat fee is zero and the deposit caps are off after deployment
+ *      (`setFlatFee`, `setCaps`). Where caps are wanted from the first deposit on, set them before a
+ *      token is allowlisted: no token can come in before that.
+ *
  *      The script takes no secrets, reads no environment variables and no files. The signer comes from
  *      forge at run time (`--account <keystore name>`); without `--broadcast` nothing is sent.
  *
- *      Because the token is a mock that anybody can mint, the script refuses every chain that is not a
- *      local node or one of the listed testnets.
- *
- *      Dry run against a local anvil (what `make deploy-dry-run` does):
- *        forge script script/Deploy.s.sol --rpc-url http://127.0.0.1:8545 --sender <address>
+ *      Dry run (what tools/deploy-dry-run.sh does against an anvil it starts itself):
+ *        forge script script/Deploy.s.sol --rpc-url http://127.0.0.1:8546 --sender <address>
+ *      Tempo testnet, by the operator:
+ *        forge script script/Deploy.s.sol --rpc-url https://rpc.moderato.tempo.xyz --account <name> --broadcast
+ *      The implementation is about 18.5 kB; on Tempo its creation costs about 19.8M gas (1,000 gas per
+ *      byte), below the 30M per-transaction limit.
  *
  *      Writes deployments/<chainId>.json. `broadcast` in that file is false for a simulation, in which
  *      case the addresses are only what a broadcast from the same sender and nonce would produce.
  */
 contract Deploy is Script {
-    uint16 public constant FEE_BPS = 200;
+    uint256 public constant FEE_BPS = 200;
     uint256 public constant TRUSTED_WINDOW = 3600;
-    uint256 public constant SETTLE_WINDOW = 3600;
+
+    uint256 internal constant TEMPO_TESTNET = 42431;
+    address internal constant TESTNET_OUSD = 0x20c0000000000000000000006a37DA5C996874BE;
+    address internal constant TESTNET_USDCE = 0x20C0000000000000000000009e8d7eB59B783726;
 
     struct Deployment {
         address deployer;
-        address token;
-        address escrowImplementation;
-        address escrow;
-        address evaluatorImplementation;
-        address evaluator;
-        address seat;
+        address implementation;
+        address settlement;
+        address[] tokens;
     }
 
     error ChainNotAllowed(uint256 chainId);
+    error TokenHasNoCode(address token);
 
     function run() external returns (Deployment memory d) {
         _requireAllowedChain();
@@ -63,54 +65,38 @@ contract Deploy is Script {
         vm.stopPrank();
     }
 
-    function _requireAllowedChain() internal view {
-        uint256 id = block.chainid;
-        // anvil / hardhat, Sepolia, Base Sepolia, Arbitrum Sepolia, OP Sepolia, Arc testnet
-        if (
-            id != 31337 && id != 11155111 && id != 84532 && id != 421614 && id != 11155420 && id != 5042002
-                && id != 42431
-        ) {
-            revert ChainNotAllowed(id);
+    function tokensOf(uint256 chainId) public pure returns (address[] memory tokens) {
+        if (chainId == TEMPO_TESTNET) {
+            tokens = new address[](2);
+            tokens[0] = TESTNET_OUSD;
+            tokens[1] = TESTNET_USDCE;
         }
+    }
+
+    function _requireAllowedChain() internal view {
+        if (block.chainid != 31337 && block.chainid != TEMPO_TESTNET) revert ChainNotAllowed(block.chainid);
     }
 
     function _deploy(address deployer) internal returns (Deployment memory d) {
         d.deployer = deployer;
-        MockUSDC token = new MockUSDC();
-        ERC8183 escrowImpl = new ERC8183();
-        ERC8183 escrow = ERC8183(
-            address(new ERC1967Proxy(address(escrowImpl), abi.encodeCall(ERC8183.initialize, (deployer, deployer))))
-        );
-        AgreementEvaluator evaluatorImpl = new AgreementEvaluator();
-        AgreementEvaluator evaluator = AgreementEvaluator(
+        d.tokens = tokensOf(block.chainid);
+        for (uint256 i; i < d.tokens.length; ++i) {
+            if (d.tokens[i].code.length == 0) revert TokenHasNoCode(d.tokens[i]);
+        }
+        WorkSettlement implementation = new WorkSettlement();
+        WorkSettlement settlement = WorkSettlement(
             address(
                 new ERC1967Proxy(
-                    address(evaluatorImpl),
-                    abi.encodeCall(
-                        AgreementEvaluator.initialize,
-                        (
-                            escrow,
-                            IERC20(address(token)),
-                            IReputationSink(address(0)),
-                            deployer,
-                            deployer,
-                            FEE_BPS,
-                            TRUSTED_WINDOW,
-                            SETTLE_WINDOW
-                        )
-                    )
+                    address(implementation),
+                    abi.encodeCall(WorkSettlement.initialize, (deployer, deployer, FEE_BPS, TRUSTED_WINDOW))
                 )
             )
         );
-        escrow.setHookWhitelist(address(evaluator), true);
-        escrow.setPaymentTokenAllowed(address(token), true);
-
-        d.token = address(token);
-        d.escrowImplementation = address(escrowImpl);
-        d.escrow = address(escrow);
-        d.evaluatorImplementation = address(evaluatorImpl);
-        d.evaluator = address(evaluator);
-        d.seat = address(evaluator.seat());
+        for (uint256 i; i < d.tokens.length; ++i) {
+            settlement.setTokenAllowed(d.tokens[i], true);
+        }
+        d.implementation = address(implementation);
+        d.settlement = address(settlement);
     }
 
     function _write(Deployment memory d) internal {
@@ -122,13 +108,9 @@ contract Deploy is Script {
         vm.serializeAddress(k, "treasury", d.deployer);
         vm.serializeUint(k, "feeBps", FEE_BPS);
         vm.serializeUint(k, "trustedWindow", TRUSTED_WINDOW);
-        vm.serializeUint(k, "settleWindow", SETTLE_WINDOW);
-        vm.serializeAddress(k, "token", d.token);
-        vm.serializeAddress(k, "escrowImplementation", d.escrowImplementation);
-        vm.serializeAddress(k, "escrow", d.escrow);
-        vm.serializeAddress(k, "evaluatorImplementation", d.evaluatorImplementation);
-        vm.serializeAddress(k, "evaluator", d.evaluator);
-        string memory json = vm.serializeAddress(k, "seat", d.seat);
+        vm.serializeAddress(k, "tokens", d.tokens);
+        vm.serializeAddress(k, "implementation", d.implementation);
+        string memory json = vm.serializeAddress(k, "settlement", d.settlement);
         vm.writeJson(json, string.concat("deployments/", vm.toString(block.chainid), ".json"));
     }
 }

@@ -187,7 +187,10 @@ def test_two_stage_recommended_limits() -> None:
     assert TwoStage.for_tolerance(1000, 20, 80) == TwoStage(20, 80, 1, 10)
 
 
-def run_two_stage(wrong_first: int, wrong_rest: int, rule: TwoStage = TwoStage(20, 40, 0, 3)) -> AuditResult:
+DEFAULT_RULE = TwoStage(20, 40, 0, 3)
+
+
+def run_two_stage(wrong_first: int, wrong_rest: int, rule: TwoStage = DEFAULT_RULE) -> AuditResult:
     receipts = make_receipts(200)
     claim = build_claim(receipts, PROVIDER)
     drawn = sample(receipts, rule.n1 + rule.n2, SEED)

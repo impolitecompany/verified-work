@@ -1,5 +1,11 @@
 # Verified work market: shared spec (v0.1)
 
+> **Historical.** This document describes the retired escrow design (`AgreementEvaluator` on a vendored
+> ERC-8183 escrow), whose contracts were removed from the repository after commit 34dc9b4. The current
+> protocol is `WorkSettlement`; its description is `contracts/README.md`. What still follows this document:
+> the reference job model in `client/` (`MemoryBackend`, `run_job`, ranking) and the receipt and audit
+> tooling in `auditor/`.
+
 Changes from v0 are marked **[v0.1]**.
 
 A caller posts a canonical-answer task with a budget. Two cheap providers attempt it independently.

@@ -210,7 +210,7 @@ def run_replay(
     addresses: dict[str, Address] | None = None,
     limit: int | None = None,
 ) -> ReplayRun:
-    """With no `backend`, a fresh MemoryBackend. Otherwise any LocalBackend (ChainBackend on Anvil), with
+    """With no `backend`, a fresh MemoryBackend. Otherwise any LocalBackend, with
     `addresses` naming its accounts for "caller" and for every model. `limit` keeps the first N tasks."""
     if mode not in ("ranked", "best-pair"):
         raise ValueError(f"unknown mode {mode!r}")

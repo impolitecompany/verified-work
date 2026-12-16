@@ -12,6 +12,8 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest>=8",
+    "mypy>=1.11",
+    "ruff>=0.6",
 ]
 
 [build-system]
@@ -23,3 +25,6 @@ packages = ["vw_auditor"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120

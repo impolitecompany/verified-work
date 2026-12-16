@@ -79,7 +79,7 @@ from .token_vault import TokenCipher
 
 CHAIN_ID = 42431  # Tempo testnet. The only chain this program talks to.
 DEFAULT_RPC = "https://rpc.moderato.tempo.xyz"
-DEFAULT_DEPLOYMENT = Path(__file__).resolve().parents[3] / "settlement" / "deployments" / f"{CHAIN_ID}.json"
+DEFAULT_DEPLOYMENT = Path(__file__).resolve().parents[3] / "contracts" / "deployments" / f"{CHAIN_ID}.json"
 RESERVE = bytes.fromhex("4d50500000000000000000000000000000000000")  # TIP-1034 channel reserve
 FEE_MANAGER = bytes.fromhex("feec000000000000000000000000000000000000")  # where Tempo collects gas fees
 PATH_USD = bytes.fromhex("20c0000000000000000000000000000000000000")  # the default fee token

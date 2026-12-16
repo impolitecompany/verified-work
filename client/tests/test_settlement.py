@@ -179,6 +179,29 @@ def test_voucher_digest_equals_the_eip712_encoding_of_its_typed_data() -> None:
     assert digest == voucher_digest(descriptor.channel_id(backend.chain_id), 123, backend.chain_id)
 
 
+def test_job_request_digest_equals_the_eip712_encoding_of_its_typed_data_and_is_no_settlement_message() -> None:
+    from vw_client.provider_protocol import JobRequest
+
+    domain = Domain(42431, bytes.fromhex("11" * 20))
+    account = CallerAccount(KEYS["caller"], domain)
+    request = JobRequest.of(account.address, "What is 2 + 2?", "arith", 1_800_000_000)
+    signable = encode_typed_data(full_message=account.request_typed_data("What is 2 + 2?", "arith", 1_800_000_000))
+    digest = keccak256(b"\x19\x01" + signable.header + signable.body)
+    assert digest == request.digest(domain)
+    assert signable.header != domain.separator()  # the market domain, never the contract's
+    signed = account.sign_request("What is 2 + 2?", "arith", 1_800_000_000)
+    assert signed["issued_at"] == "1800000000"
+    assert valid_signature(account.address, digest, from_hex(signed["signature"]))
+    # Every field is bound: another prompt, class, time or caller is another message.
+    others = [
+        JobRequest.of(account.address, "What is 2 + 3?", "arith", 1_800_000_000),
+        JobRequest.of(account.address, "What is 2 + 2?", "trace", 1_800_000_000),
+        JobRequest.of(account.address, "What is 2 + 2?", "arith", 1_800_000_001),
+        JobRequest.of(ADDRESS["a"], "What is 2 + 2?", "arith", 1_800_000_000),
+    ]
+    assert len({other.digest(domain) for other in others} | {digest}) == 5
+
+
 def test_signatures_are_low_s_and_bound_to_the_signer() -> None:
     digest = keccak256(b"message")
     signature = KEYS["a"].sign_digest(digest)
@@ -905,7 +928,7 @@ def test_chain_backend_builds_evidence_posts_unsigned_and_reads_what_is_on_recor
 
 
 def test_messages_match_the_contracts_published_vectors() -> None:
-    """`settlement/vectors.json` is checked against the contract by its own test suite; this checks this
+    """`contracts/vectors.json` is checked against the contract by its own test suite; this checks this
     package against the same file, so both sides sign and hash the same bytes. Four jobs: decided by the
     mid provider, escalated past it, a job without a mid provider, and an agreed job that pays the flat fee."""
     import json
@@ -922,9 +945,9 @@ def test_messages_match_the_contracts_published_vectors() -> None:
         from_hex,
     )
 
-    path = Path(__file__).resolve().parents[2] / "settlement" / "vectors.json"
+    path = Path(__file__).resolve().parents[2] / "contracts" / "vectors.json"
     if not path.exists():
-        pytest.skip("settlement/vectors.json is not present")
+        pytest.skip("contracts/vectors.json is not present")
     v = json.loads(path.read_text())
     domain = Domain(v["chainId"], from_hex(v["verifyingContract"], 20))
     assert v["domain"]["version"] == DOMAIN_VERSION == "3"

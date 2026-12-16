@@ -7,7 +7,7 @@
 # the older struct is still at the same slot and offset with the same type, and every member the newer
 # struct adds is at a slot, or at an offset within a slot, that no older member used: the newer layout
 # only appends, at the end of the struct or in the unused high bytes of a packed slot. Structs that are
-# mapping values (Account) are walked too. Member names may change. Run from settlement/.
+# mapping values (Account) are walked too. Member names may change. Run from contracts/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

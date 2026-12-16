@@ -2,15 +2,15 @@
   "broadcast": true,
   "chainId": 42431,
   "deployer": "0xD7598fc47caD3D494Ca8c490dC48bD1925A91BDB",
-  "escrow": "0xA79a52db8ff10FbE3ab496F309694995ac8cd08a",
-  "escrowImplementation": "0x85Ab7532c5806d891829f154FB227d8C0956a54D",
-  "evaluator": "0xb9496f75ba332C18Be46885FB73f9B2E0fcbBaB0",
-  "evaluatorImplementation": "0xaeE51F5F6818D54cE0AE02268CD9B4e37180571C",
   "feeBps": 200,
+  "implementation": "0x1E238022F568eFc79a1e51195C94952C338c7Fb2",
   "owner": "0xD7598fc47caD3D494Ca8c490dC48bD1925A91BDB",
-  "seat": "0x130603B14e1A88386205d2788a588ce33C24A12d",
-  "settleWindow": 3600,
-  "token": "0x36746FF37281cac64FDd9b13f08ABe0199Ef427B",
+  "previousImplementation": "0xEC05BbC1b756977C25AD3f8974293ff237b65b7f",
+  "settlement": "0x109dfe04AADf891C3F3445C5395B5577c0b58aAd",
+  "tokens": [
+    "0x20c0000000000000000000006a37DA5C996874BE",
+    "0x20C0000000000000000000009e8d7eB59B783726"
+  ],
   "treasury": "0xD7598fc47caD3D494Ca8c490dC48bD1925A91BDB",
   "trustedWindow": 3600
 }

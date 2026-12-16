@@ -202,9 +202,9 @@ def cross_check(vectors: dict[str, object], cast: str) -> list[str]:
         expect(f"root of {size} leaves", tree["root"], cast_root(cast, cast_leaves[:size]))
     sampling = vectors["sampling"]
     assert isinstance(sampling, dict)
-    theirs = cast_sample(cast, SAMPLING_PAID, SAMPLING_N, SAMPLING_SEED)
-    if sampling["sample"] != theirs:
-        problems.append(f"sample: python {sampling['sample']}, cast {theirs}")
+    their_sample = cast_sample(cast, SAMPLING_PAID, SAMPLING_N, SAMPLING_SEED)
+    if sampling["sample"] != their_sample:
+        problems.append(f"sample: python {sampling['sample']}, cast {their_sample}")
     return problems
 
 

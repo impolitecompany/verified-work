@@ -159,7 +159,7 @@ def running_market(
     backend.set_token_allowed(TOKEN)
     config = MarketConfig(
         settlement_address="0x" + backend.address.hex(), backend="memory", allow_loopback_http=True,
-        operator_key_ids=operator_key_ids, stats_cache_seconds=0,
+        operator_key_ids=operator_key_ids, stats_cache_seconds=0, jobs_per_ip_per_minute=100_000,
     )  # fmt: skip
     settings = Settings(db_path=str(tmp_path / "market.sqlite3"), task_classes=task_classes, mode="market", market=config)
     store = Store(settings.database, clock=clock)

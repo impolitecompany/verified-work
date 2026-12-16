@@ -33,6 +33,7 @@ from vw_client.model import Address, ProviderRecord
 from vw_client.provider_protocol import (
     ROLES,
     CommitReply,
+    JobRequest,
     ProtocolError,
     ProviderClient,
     Quote,
@@ -120,6 +121,9 @@ class MarketSettings:
     # A caller that asks for proposals and never signs makes providers work for nothing. This many prepared
     # proposals per caller per hour may stay unsigned; beyond it proposals are written without asking.
     prepare_unsigned_per_hour: int = 30
+    # A proposal request signed by the caller key (`JobRequest`) is accepted this many seconds either side of
+    # its `issuedAt`, and once.
+    request_max_age: int = 300
 
     def __post_init__(self) -> None:
         if self.reveal_window < 10 or self.settle_grace < 60:
@@ -236,6 +240,7 @@ class Relayer:
         # (caller, spec hash) -> when first noted, and the low-cost providers known to have no answer for it.
         self._no_answer: dict[tuple[Address, bytes], tuple[int, set[Address]]] = {}
         self._unsigned: dict[Address, list[int]] = {}  # caller -> times of prepared proposals not yet signed
+        self._requests_seen: dict[bytes, int] = {}  # digest of a signed proposal request -> its issuedAt
         self._quote_seen: dict[tuple[str, str], int] = {}
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="relayer")
         self.policy = PairingPolicy(
@@ -558,11 +563,29 @@ class Relayer:
                 noted = self._no_answer[topic] = (now, set())
             noted[1].update(providers)
 
+    def prove_request(self, request: JobRequest, signature: bytes) -> None:
+        """Checks that the holder of the caller key is the one asking for a proposal: a `JobRequest` for
+        this prompt and task class, signed by the caller, issued within `request_max_age` of now, and not
+        seen before. Raises otherwise. Seen requests are remembered in this process until they are too old
+        to be accepted, so one signature buys one proposal."""
+        now, max_age = self.now(), self.market.request_max_age
+        if not -max_age <= now - request.issued_at <= max_age:
+            raise ApiError(400, "stale_request", "the request's issued_at is too far from the current time", now=now)
+        digest = request.digest(self.domain)
+        if not valid_signature(request.caller, digest, signature):
+            raise ApiError(401, "bad_request_signature", "the request is not signed by the caller key")
+        with self._lock:
+            for seen in [d for d, issued in self._requests_seen.items() if now - issued > max_age]:
+                del self._requests_seen[seen]
+            if digest in self._requests_seen:
+                raise ApiError(409, "request_replayed", "this signed request was already used; sign a new one")
+            self._requests_seen[digest] = request.issued_at
+
     def may_prepare(self, caller: Address, task_class: str) -> bool:
         """Whether providers are asked to work on an unsigned proposal for this caller: only for a caller
         whose credit at the contract is locked and covers a job, and only while it has not left too many
-        prepared proposals unsigned. The address in a proposal request is not authenticated, so this bounds
-        what naming a funded caller can cost the providers; it does not prove who is asking."""
+        prepared proposals unsigned. This is a bound on cost, not a proof of who is asking: the caller of
+        `POST /v1/jobs` must have passed `prove_request` first."""
         if not self.market.prepare:
             return False
         now = self.now()

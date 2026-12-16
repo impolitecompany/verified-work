@@ -42,7 +42,7 @@ ZERO32 = bytes(32)
 class Backend(Protocol):
     """Job lifecycle of SPEC section 2. Every rejected call raises a BackendError subclass."""
 
-    # Read-only for callers. MemoryBackend stores plain attributes; ChainBackend reads the chain.
+    # Read-only for callers. MemoryBackend stores plain attributes.
     @property
     def fee_bps(self) -> int: ...  # total fee in basis points; jobs snapshot it at open
     @property
@@ -82,7 +82,7 @@ class Backend(Protocol):
 
 
 class LocalBackend(Backend, Protocol):
-    """A backend whose token and prices a test or replay may set up: MemoryBackend, or ChainBackend on Anvil."""
+    """A backend whose token and prices a test or replay may set up (MemoryBackend)."""
 
     def mint(self, account: Address, amount: int) -> None: ...
     def set_price(self, provider: Address, task_class: bytes, price: int) -> None: ...

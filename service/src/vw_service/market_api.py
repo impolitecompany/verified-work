@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from vw_client.caller import find_settlement
 from vw_client.canonical import keccak256
-from vw_client.provider_protocol import PROTOCOL, Registration
+from vw_client.provider_protocol import PROTOCOL, JobRequest, Registration
 from vw_client.settlement import (
     ASSUMPTIONS,
     JobAuthorization,
@@ -153,6 +153,12 @@ class MarketAnswerRequest(BaseModel):
     voucher: VoucherIn | None = None
 
 
+class SignedRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    issued_at: str = Field(pattern=r"^[0-9]{1,12}$", description="Unix seconds, close to now")
+    signature: str = Field(pattern=HEX, max_length=1026)
+
+
 class ProposalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     prompt: str = Field(min_length=1)
@@ -164,6 +170,12 @@ class ProposalRequest(BaseModel):
         description="an unused nonce, decimal. Leave it out: the relayer then takes the caller's next consecutive "
         "nonce, and consecutive nonces are what keeps settlement cheap (256 of them share one storage word)",
     )  # fmt: skip
+    request: SignedRequest | None = Field(
+        default=None,
+        description="proof that the caller key is asking: its signature over the EIP-712 message "
+        "JobRequest(caller, promptHash, taskClass, issuedAt) in the VerifiedWorkMarket domain. Each one is good "
+        "for one proposal. Without it the proposal is written without asking the providers first",
+    )
 
 
 class RegistrationIn(BaseModel):
@@ -365,18 +377,31 @@ def add_market_routes(
     # ---- jobs ------------------------------------------------------------------------------
 
     @app.post("/v1/jobs")
-    def propose(body: ProposalRequest, _: IpSubject) -> dict[str, Any]:
+    def propose(body: ProposalRequest, subject: IpSubject) -> dict[str, Any]:
         """Non-custodial path, step one: the relayer picks the pair and returns the one job
         authorization for the caller to check and sign. Nothing is reserved or charged."""
+        if not store.window_hit("jobs_ip", subject, 60, config.jobs_per_ip_per_minute):
+            raise ApiError(
+                429, "rate_limited", "too many proposal requests from this address",
+                retry_after=60 - store.now() % 60,
+            )  # fmt: skip
         check_prompt(body.prompt)
         task_class = task_class_of(body.task_class)
         nonce = None if body.nonce is None else int(body.nonce)
         caller = from_hex(body.caller, 20)
         # The pair is asked whether it has an answer before the authorization is written, so that the
-        # caller signs once; only for a caller with locked credit, and not without limit (`may_prepare`).
+        # caller signs once. That is work the providers pay for, so it is done only for a request the
+        # caller key signed (anybody can name any address), and then only for a caller with locked credit
+        # and not without limit (`may_prepare`). Without the signature the proposal is written unasked.
+        proven = False
+        if body.request is not None:
+            asked = JobRequest.of(caller, body.prompt, task_class, int(body.request.issued_at))
+            relayer.prove_request(asked, from_hex(body.request.signature))
+            proven = True
         proposal = relayer.propose(
-            caller, body.prompt, task_class, body.budget, nonce, prepare=relayer.may_prepare(caller, task_class)
-        )
+            caller, body.prompt, task_class, body.budget, nonce,
+            prepare=proven and relayer.may_prepare(caller, task_class),
+        )  # fmt: skip
         return proposal.to_json() | {
             "domain": domain.typed_data_domain(),
             "typed_data": authorization_typed_data(domain, proposal.authorization),
@@ -384,6 +409,7 @@ def add_market_routes(
             "there is none) and the trusted provider; the budget covers all of them with the percentage fee and "
             "the contract's flat per-job fee",
             "flat_fee": backend.flat_fee(),
+            "prepared": proven,  # False: nobody was asked; send a signed `request` to have the pair asked first
             # What the caller holds at the contract and how much more a voucher may bring in under its caps.
             "credit": relayer.deposit_limits(caller),
         }
@@ -521,11 +547,11 @@ def voucher_pulled(rpc: Any, contract: bytes, tx_hash: str, voucher: Mapping[str
             return False
         payer, token = (from_hex(voucher["descriptor"][i], 20) for i in (0, 3))
         wanted = int(voucher["cumulative_amount"])
-        for log in receipt.get("logs", []):
-            topics = [from_hex(topic, 32) for topic in log["topics"]]
-            if from_hex(log["address"], 20) != contract or len(topics) != 3 or topics[0] != PULLED_TOPIC:
+        for entry in receipt.get("logs", []):
+            topics = [from_hex(topic, 32) for topic in entry["topics"]]
+            if from_hex(entry["address"], 20) != contract or len(topics) != 3 or topics[0] != PULLED_TOPIC:
                 continue
-            if topics[1][12:] == payer and topics[2][12:] == token and int(log["data"][2:66], 16) >= wanted:
+            if topics[1][12:] == payer and topics[2][12:] == token and int(entry["data"][2:66], 16) >= wanted:
                 return True
     except (KeyError, IndexError, TypeError, ValueError):
         return False

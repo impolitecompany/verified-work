@@ -46,7 +46,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .canonical import keccak256
+from .canonical import keccak256, task_class_id
 from .model import Address
 from .settlement import Domain, JobAuthorization, from_hex, to_hex, word
 
@@ -60,7 +60,10 @@ REGISTRATION_TYPE = (
     "ProviderRegistration(address provider,bytes32 endpointHash,bytes32 taskClassesHash,bytes32 rolesHash,"
     "bytes32 familyHash,uint256 issuedAt,bytes32 accessTokenHash)"
 )
+JOB_REQUEST_TYPE = "JobRequest(address caller,bytes32 promptHash,bytes32 taskClass,uint256 issuedAt)"
+MARKET_DOMAIN_TYPE = "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
 QUOTE_TYPEHASH = keccak256(QUOTE_TYPE.encode())
+JOB_REQUEST_TYPEHASH = keccak256(JOB_REQUEST_TYPE.encode())
 REGISTRATION_TYPEHASH = keccak256(REGISTRATION_TYPE.encode())
 
 
@@ -137,6 +140,52 @@ class Quote:
             from_hex(data["provider"], 20), from_hex(data["task_class"], 32), from_hex(data["token"], 20),
             int(data["price"]), int(data["valid_until"]), from_hex(data["signature"]),
         )  # fmt: skip
+
+
+@dataclass(frozen=True)
+class JobRequest:
+    """A caller asking a relayer for a job proposal, signed by the caller's key. It proves control of the
+    caller address before any provider is asked to work on the prompt (`/v1/prepare`), and nothing else: it
+    moves no money and is not a settlement message (the domain name differs from the contract's)."""
+
+    caller: Address
+    prompt_hash: bytes
+    task_class: bytes
+    issued_at: int
+
+    @classmethod
+    def of(cls, caller: Address, prompt: str, task_class: str, issued_at: int) -> JobRequest:
+        return cls(caller, keccak256(prompt.encode("utf-8")), task_class_id(task_class), issued_at)
+
+    def digest(self, domain: Domain) -> bytes:
+        struct = keccak256(
+            JOB_REQUEST_TYPEHASH + word(self.caller) + word(self.prompt_hash) + word(self.task_class) + word(self.issued_at)
+        )
+        return market_digest(domain, struct)
+
+    def typed_data(self, domain: Domain) -> dict[str, Any]:
+        """The full EIP-712 document a wallet signs (`eth_signTypedData_v4`)."""
+
+        def fields(type_string: str) -> list[dict[str, str]]:
+            inner = type_string[type_string.index("(") + 1 : -1]
+            return [{"type": part.split(" ")[0], "name": part.split(" ")[1]} for part in inner.split(",")]
+
+        return {
+            "types": {"EIP712Domain": fields(MARKET_DOMAIN_TYPE), "JobRequest": fields(JOB_REQUEST_TYPE)},
+            "primaryType": "JobRequest",
+            "domain": {
+                "name": MARKET_DOMAIN_NAME,
+                "version": "1",
+                "chainId": domain.chain_id,
+                "verifyingContract": to_hex(domain.verifying_contract),
+            },
+            "message": {
+                "caller": to_hex(self.caller),
+                "promptHash": to_hex(self.prompt_hash),
+                "taskClass": to_hex(self.task_class),
+                "issuedAt": self.issued_at,
+            },
+        }
 
 
 @dataclass(frozen=True)

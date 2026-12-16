@@ -29,7 +29,7 @@
 #
 # THIS SCRIPT SENDS TRANSACTIONS. It refuses every chain except 42431.
 #
-# Usage (from settlement/, after deploying with script/Deploy.s.sol):
+# Usage (from contracts/, after deploying with script/Deploy.s.sol):
 #   tools/e2e.sh --owner NAME --caller NAME --provider-a NAME --provider-b NAME --mid NAME --trusted NAME \
 #                --password-file FILE [--settlement ADDRESS] [--rpc URL] [--fee-token ADDRESS] [--batch N]
 # NAME is a foundry keystore account name (`cast wallet list`). All keystores share the password file.

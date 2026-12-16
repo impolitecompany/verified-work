@@ -1,8 +1,10 @@
 # vw_auditor
 
 Off-chain auditor and batch-receipt tooling for the verified work market prototype. It implements
-sections 1, 3 and 4 of `../SPEC.md` (v0.1) and nothing else. It is independent of `/client` and `/contracts`;
-the three are kept in agreement through `vectors.json`.
+sections 1, 3 and 4 of `../SPEC.md` (v0.1) and nothing else. That spec describes the retired escrow design:
+the commitment format here (chainId, evaluator, jobId, provider, answerHash, salt) is that design's, not
+the `WorkSettlement` contract's in `../contracts`, and nothing in the current market calls this package yet.
+It is independent of `/client`; the two are kept in agreement through `vectors.json`.
 
 ## What exists
 

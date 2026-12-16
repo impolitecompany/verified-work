@@ -8,7 +8,7 @@ throwaway caller inside the simulation (validation is off, so no key of the hold
 real MPP channel on the TIP20ChannelReserve precompile, and runs every measured call in sequence.
 All job signatures are made locally with throwaway keys derived from fixed strings.
 
-Usage (from settlement/, after `forge build`):
+Usage (from contracts/, after `forge build`):
     python tools/tempo_sim.py mainnet|testnet [--out gas/tempo-<chainId>.json]
 Needs: eth-account, eth-abi (for example `uv run --with eth-account --with eth-abi python tools/tempo_sim.py testnet`).
 """

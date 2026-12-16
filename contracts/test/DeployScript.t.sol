@@ -2,85 +2,58 @@
 pragma solidity ^0.8.28;
 
 import {Test} from "forge-std/Test.sol";
-import {ERC8183} from "erc8183/ERC8183.sol";
-import {MockUSDC} from "erc8183/mocks/MockUSDC.sol";
-import {AgreementEvaluator, ProviderSeat} from "../src/AgreementEvaluator.sol";
 import {Deploy} from "../script/Deploy.s.sol";
+import {WorkSettlement} from "../src/WorkSettlement.sol";
 
-/// @dev Runs the deployment logic of script/Deploy.s.sol in the test EVM (no broadcast, no file) and then a
-///      whole job on the deployed stack.
 contract DeployScriptTest is Test {
-    address deployer = makeAddr("deployer");
+    address internal constant OUSD = 0x20c0000000000000000000006a37DA5C996874BE;
+    address internal constant USDCE = 0x20C0000000000000000000009e8d7eB59B783726;
+    bytes32 internal constant IMPL_SLOT = 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc;
 
-    function test_Deploy_ConfiguresAWorkingStack() public {
-        Deploy script = new Deploy();
+    Deploy internal script = new Deploy();
+    address internal deployer = makeAddr("deployer");
+
+    function test_Deploy_LocalChain() public {
         Deploy.Deployment memory d = script.simulate(deployer);
-        AgreementEvaluator ae = AgreementEvaluator(d.evaluator);
-        ERC8183 escrow = ERC8183(d.escrow);
-        MockUSDC usdc = MockUSDC(d.token);
-
-        assertEq(ae.owner(), deployer);
-        assertEq(ae.treasury(), deployer);
-        assertEq(ae.feeBps(), 200);
-        assertEq(ae.trustedWindow(), 3600);
-        assertEq(ae.settleWindow(), 3600);
-        assertEq(address(ae.escrow()), d.escrow);
-        assertEq(address(ae.token()), d.token);
-        assertEq(address(ae.reputationSink()), address(0));
-        assertEq(address(ae.seat()), d.seat);
-        assertEq(ProviderSeat(d.seat).controller(), d.evaluator);
-        assertEq(usdc.decimals(), 6);
-        assertTrue(escrow.whitelistedHooks(d.evaluator));
-        assertTrue(escrow.allowedPaymentTokens(d.token));
-        assertEq(escrow.platformFeeBP() + escrow.evaluatorFeeBP(), 0);
-        assertTrue(escrow.hasRole(escrow.ADMIN_ROLE(), deployer));
-        assertTrue(escrow.hasRole(escrow.DEFAULT_ADMIN_ROLE(), deployer));
-        assertEq(AgreementEvaluator(d.evaluatorImplementation).owner(), address(0), "implementation left uninitialised");
-
-        // one agreed job end to end
-        address caller = makeAddr("caller");
-        address[3] memory prov = [makeAddr("a"), makeAddr("b"), makeAddr("t")];
-        bytes32 task = keccak256("task");
-        for (uint256 i = 0; i < 3; i++) {
-            vm.prank(prov[i]);
-            ae.setPrice(task, 1_000_000);
-        }
-        uint48 cd = uint48(block.timestamp + 100);
-        uint48 rd = uint48(block.timestamp + 200);
-        usdc.mint(caller, 4_000_000);
-        vm.startPrank(caller);
-        uint256 jobId = escrow.createJob(d.seat, d.evaluator, rd + 7200, "job", d.evaluator, 0);
-        ae.openJob(
-            jobId,
-            AgreementEvaluator.OpenParams(
-                prov[0], prov[1], prov[2], task, bytes32(0), 4_000_000, 1_000_000, 1_000_000, 1_000_000, cd, rd
-            )
-        );
-        usdc.approve(d.escrow, 4_000_000);
-        escrow.fund(jobId, d.token, 4_000_000, "");
-        vm.stopPrank();
-        bytes32 h = keccak256("answer");
-        for (uint256 i = 0; i < 2; i++) {
-            bytes32 c = ae.commitmentOf(jobId, prov[i], h, bytes32(i + 1));
-            vm.prank(prov[i]);
-            ae.commit(jobId, c);
-        }
-        for (uint256 i = 0; i < 2; i++) {
-            vm.prank(prov[i]);
-            ae.reveal(jobId, h, bytes32(i + 1));
-        }
-        ae.finalize(jobId);
-        assertEq(usdc.balanceOf(prov[0]), 990_000); // 1.00 - 1% (half of 200 bps)
-        assertEq(usdc.balanceOf(deployer), 40_000); // treasury: 2 * 10_000 per payment
-        assertEq(usdc.balanceOf(caller), 4_000_000 - 2 * 1_010_000);
+        WorkSettlement ws = WorkSettlement(d.settlement);
+        assertEq(ws.owner(), deployer);
+        assertEq(ws.treasury(), deployer);
+        assertEq(ws.feeBps(), 200);
+        assertEq(ws.trustedWindow(), 3600);
+        assertFalse(ws.paused());
+        assertEq(d.tokens.length, 0);
+        assertEq(address(uint160(uint256(vm.load(d.settlement, IMPL_SLOT)))), d.implementation);
+        // The implementation itself is locked.
+        vm.expectRevert();
+        WorkSettlement(d.implementation).initialize(deployer, deployer, 0, 3600);
     }
 
-    function test_Deploy_RefusesUnlistedChains() public {
-        Deploy script = new Deploy();
-        vm.chainId(1);
-        vm.expectRevert(abi.encodeWithSelector(Deploy.ChainNotAllowed.selector, 1));
+    function test_Deploy_TempoTestnetAllowlistsBothTokens() public {
+        vm.chainId(42431);
+        vm.etch(OUSD, hex"ef");
+        vm.etch(USDCE, hex"ef");
+        Deploy.Deployment memory d = script.simulate(deployer);
+        WorkSettlement ws = WorkSettlement(d.settlement);
+        assertTrue(ws.isTokenAllowed(OUSD));
+        assertTrue(ws.isTokenAllowed(USDCE));
+        assertEq(d.tokens.length, 2);
+    }
+
+    function test_Deploy_RefusesATokenWithoutCode() public {
+        vm.chainId(42431);
+        vm.etch(OUSD, hex"ef");
+        vm.expectRevert(abi.encodeWithSelector(Deploy.TokenHasNoCode.selector, USDCE));
         script.simulate(deployer);
-        vm.expectRevert(abi.encodeWithSelector(Deploy.ChainNotAllowed.selector, 1));
-        script.run();
+    }
+
+    function test_Deploy_RefusesOtherChains() public {
+        uint256[4] memory ids = [uint256(1), 4217, 8453, 5042002];
+        for (uint256 i; i < ids.length; ++i) {
+            vm.chainId(ids[i]);
+            vm.expectRevert(abi.encodeWithSelector(Deploy.ChainNotAllowed.selector, ids[i]));
+            script.simulate(deployer);
+            vm.expectRevert(abi.encodeWithSelector(Deploy.ChainNotAllowed.selector, ids[i]));
+            script.run();
+        }
     }
 }
