@@ -211,14 +211,17 @@ class MarketConfig:
 
 @dataclass(frozen=True)
 class BenchmarkSettings:
-    """The fixed-price benchmark (`POST /v1/benchmarks`). Holds no secret: keys are named, not stored."""
+    """The benchmark (`POST /v1/benchmarks`). Free by default; a nonzero price turns on the paid flow (MPP
+    credential, or an API key and the operator's paid flag). Holds no secret: keys are named, not stored."""
 
     config_path: str = ""  # a vw_client.benchmark configuration (models, arms, prices); empty: benchmarks are off
-    price_micro: int = 49_000_000  # the fixed price of one benchmark, micro-dollars
+    price_micro: int = 0  # the price of one benchmark, micro-dollars; 0: free runs (see free_runs_per_account)
     max_examples: int = 100
     max_budget_nano: int = 5 * NANO  # the most inference one run may be allowed, nano-dollars
     retention_days: int = 30  # a stored report is removed this long after the benchmark was created
-    unpaid_per_key: int = 1  # how many unpaid benchmarks one key may have within the retention period
+    unpaid_per_key: int = 1  # with a nonzero price: unpaid benchmarks one key may have within the retention period
+    free_runs_per_account: int = 3  # with price 0: benchmarks one account (or operator-made key) may run, ever
+    free_daily_spend_nano: int = 25 * NANO  # with price 0: inference all free benchmarks together may use per UTC day
     data_key_env: str = "VW_BENCHMARK_DATA_KEY"  # the NAME of the variable holding the key that seals reports
     purge_seconds: int = 3600  # how often expired reports are removed on a timer; 0: no timer
 
@@ -227,6 +230,119 @@ class BenchmarkSettings:
             raise ConfigError("the benchmark's example limit must be within 1..100")
         if self.price_micro < 0 or self.max_budget_nano <= 0 or self.retention_days < 1 or self.unpaid_per_key < 1 or self.purge_seconds < 0:
             raise ConfigError("benchmark price, budget, retention or unpaid limit out of range")
+        if self.free_runs_per_account < 0 or self.free_daily_spend_nano < 0:
+            raise ConfigError("VW_BENCHMARK_FREE_RUNS_PER_ACCOUNT and VW_BENCHMARK_FREE_DAILY_USD must not be negative")
+
+    @property
+    def free(self) -> bool:
+        return self.price_micro == 0
+
+
+BILLING_MODES = ("contract", "per_job")
+MAILERS = ("none", "log", "http")
+
+
+@dataclass(frozen=True)
+class BillingSettings:
+    """How a keyed job is billed.
+
+    `per_job`: every completed job (an answer was returned) debits the price of its task class, whatever it
+    cost to run; a job with no answer is free. The execution cost is recorded beside the price. `contract`:
+    the key is debited what the job's settlement charges (the earlier behaviour). `Settings()` built in code
+    keeps `contract`; `Settings.from_env` defaults to `per_job`."""
+
+    mode: str = "contract"
+    job_price_micro: int = 20_000  # the price of a completed job in a class without its own price
+    class_prices: tuple[tuple[str, int], ...] = ()  # (task class, price in micro-dollars)
+    shadow_price_micro: int | None = None  # the price of a completed shadow job; None: the same as a job
+    gas_nano_per_job: int = 0  # estimated gas of settling one job, nano-dollars, counted in its execution cost
+    low_balance_bps: int = 2000  # notify once when the balance falls below this share of the last grant
+    topup_instructions: str = "ask the operator to add paid credit to your account"
+
+    def __post_init__(self) -> None:
+        if self.mode not in BILLING_MODES:
+            raise ConfigError(f"VW_BILLING must be one of {BILLING_MODES}")
+        prices = [self.job_price_micro, *(price for _, price in self.class_prices)]
+        if self.shadow_price_micro is not None:
+            prices.append(self.shadow_price_micro)
+        if any(price <= 0 for price in prices):
+            raise ConfigError("job prices must be above zero")
+        if self.gas_nano_per_job < 0 or not 0 <= self.low_balance_bps <= 10_000:
+            raise ConfigError("VW_GAS_ESTIMATE_USD_PER_JOB or VW_LOW_BALANCE_BPS out of range")
+
+    @property
+    def per_job(self) -> bool:
+        return self.mode == "per_job"
+
+    def price(self, task_class: str, kind: str = "answer") -> int:
+        """The customer price of one completed job of `kind` ("answer" or "shadow") in `task_class`."""
+        if kind == "shadow" and self.shadow_price_micro is not None:
+            return self.shadow_price_micro
+        return dict(self.class_prices).get(task_class, self.job_price_micro)
+
+    @property
+    def lowest_price(self) -> int:
+        candidates = [self.job_price_micro, *(price for _, price in self.class_prices)]
+        if self.shadow_price_micro is not None:
+            candidates.append(self.shadow_price_micro)
+        return min(candidates)
+
+
+@dataclass(frozen=True)
+class SignupSettings:
+    """Self-service signup (`POST /v1/signup`) and the trial credit a verified address gets."""
+
+    switched_on: bool = True  # VW_SIGNUP=0 turns signup and sign-in off even with a mailer
+    public_url: str = "http://127.0.0.1:8000"  # the base of the verification link in the email
+    frontend_url: str = ""  # when set, links in emails open the web frontend (/verify, /signin) instead of the API's pages
+    trial_credit_micro: int = 10_000_000  # granted once per verified address
+    link_seconds: int = 3600  # how long a verification link works
+    per_ip_per_day: int = 5  # signup requests per address per UTC day
+    daily_trial_grant_micro: int = 500_000_000  # trial credit all new accounts together may get per UTC day
+    daily_trial_spend_micro: int = 100_000_000  # trial credit all accounts together may spend per UTC day
+    keys_per_account: int = 20  # active keys one account may hold
+    session_seconds: int = 7 * 86_400  # how long a browser session lasts
+    denylist_path: str = ""  # one blocked domain per line; empty: the list shipped with the package
+    # "none": no email, so no signup and no sign-in; "http": a transactional email API; "log": the link is
+    # written to the log, accepted only with dev_mode (VW_DEV_MODE=1), because a link is a bearer token.
+    mailer: str = "none"
+    dev_mode: bool = False
+    mail_api_url: str = field(default="", repr=False)
+    mail_api_key_env: str = "VW_MAIL_API_KEY"  # the NAME of the variable holding the email API key
+    mail_from: str = ""
+
+    @property
+    def enabled(self) -> bool:
+        """Signup and magic-link sign-in are offered only when there is a mailer to send the links."""
+        return self.switched_on and self.mailer != "none"
+
+    def __post_init__(self) -> None:
+        if self.mailer not in MAILERS:
+            raise ConfigError(f"VW_MAILER must be one of {MAILERS}")
+        if self.mailer == "log" and not self.dev_mode:
+            raise ConfigError("VW_MAILER=log writes sign-in links to the log and is refused outside development (VW_DEV_MODE=1)")
+        if self.mailer == "http" and (not self.mail_api_url or not self.mail_from):
+            raise ConfigError("VW_MAILER=http needs VW_MAIL_API_URL and VW_MAIL_FROM")
+        if self.trial_credit_micro < 0 or self.daily_trial_grant_micro < 0 or self.daily_trial_spend_micro < 0:
+            raise ConfigError("trial credit settings must not be negative")
+        if self.link_seconds < 60 or self.per_ip_per_day < 1 or self.keys_per_account < 1 or self.session_seconds < 60:
+            raise ConfigError("VW_SIGNUP_LINK_SECONDS (at least 60), VW_SIGNUPS_PER_IP_PER_DAY or VW_KEYS_PER_ACCOUNT out of range")
+        if not self.public_url.startswith(("https://", "http://")):
+            raise ConfigError("VW_PUBLIC_URL must be an http(s) URL")
+
+
+@dataclass(frozen=True)
+class ShadowSettings:
+    """Shadow jobs (`POST /v1/shadow`): run beside the customer's own system, off its critical path."""
+
+    workers: int = 2  # shadow jobs run at the same time
+    queue_max: int = 1000  # accepted and not yet finished; more is 429 shadow_queue_full
+    retention_days: int = 30  # a shadow job's sealed content is removed this long after it was accepted
+    recent_changed: int = 10  # changed answers listed on the dashboard
+
+    def __post_init__(self) -> None:
+        if self.workers < 1 or self.queue_max < 1 or self.retention_days < 1 or self.recent_changed < 0:
+            raise ConfigError("VW_SHADOW_WORKERS, VW_SHADOW_QUEUE_MAX or VW_SHADOW_RETENTION_DAYS out of range")
 
 
 @dataclass(frozen=True)
@@ -312,6 +428,9 @@ class Settings:
     market: MarketConfig | None = None
     benchmark: BenchmarkSettings = field(default_factory=BenchmarkSettings)
     mpp: MppSettings = field(default_factory=MppSettings)
+    billing: BillingSettings = field(default_factory=BillingSettings)
+    signup: SignupSettings = field(default_factory=SignupSettings)
+    shadow: ShadowSettings = field(default_factory=ShadowSettings)
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -418,15 +537,61 @@ class Settings:
             ),
             benchmark=BenchmarkSettings(
                 config_path=env.get("VW_BENCHMARK_CONFIG", "").strip(),
-                price_micro=usd_to_micro(env.get("VW_BENCHMARK_PRICE_USD", "49")),
+                price_micro=usd_to_micro(env.get("VW_BENCHMARK_PRICE_USD", "0")),
                 max_examples=_int(env, "VW_BENCHMARK_MAX_EXAMPLES", BenchmarkSettings.max_examples),
                 max_budget_nano=usd_to_nano(env.get("VW_BENCHMARK_MAX_BUDGET_USD", "5")),
                 retention_days=_int(env, "VW_BENCHMARK_RETENTION_DAYS", BenchmarkSettings.retention_days),
                 unpaid_per_key=_int(env, "VW_BENCHMARK_UNPAID_PER_KEY", BenchmarkSettings.unpaid_per_key),
+                free_runs_per_account=_int(env, "VW_BENCHMARK_FREE_RUNS_PER_ACCOUNT", BenchmarkSettings.free_runs_per_account),
+                free_daily_spend_nano=usd_to_nano(env.get("VW_BENCHMARK_FREE_DAILY_USD", "25")),
                 data_key_env=env.get("VW_BENCHMARK_DATA_KEY_ENV", "VW_BENCHMARK_DATA_KEY").strip(),
                 purge_seconds=_int(env, "VW_BENCHMARK_PURGE_SECONDS", BenchmarkSettings.purge_seconds),
             ),
+            billing=_billing_from_env(env),
+            signup=SignupSettings(
+                switched_on=env.get("VW_SIGNUP", "1").strip().lower() not in ("0", "false", "no", "off"),
+                public_url=env.get("VW_PUBLIC_URL", SignupSettings.public_url).strip().rstrip("/"),
+                frontend_url=env.get("VW_FRONTEND_URL", "").strip().rstrip("/"),
+                dev_mode=_flag(env, "VW_DEV_MODE"),
+                trial_credit_micro=usd_to_micro(env.get("VW_TRIAL_CREDIT_USD", "10")),
+                link_seconds=_int(env, "VW_SIGNUP_LINK_SECONDS", SignupSettings.link_seconds),
+                per_ip_per_day=_int(env, "VW_SIGNUPS_PER_IP_PER_DAY", SignupSettings.per_ip_per_day),
+                daily_trial_grant_micro=usd_to_micro(env.get("VW_TRIAL_CREDIT_DAILY_GRANT_USD", "500")),
+                daily_trial_spend_micro=usd_to_micro(env.get("VW_TRIAL_CREDIT_DAILY_SPEND_USD", "100")),
+                keys_per_account=_int(env, "VW_KEYS_PER_ACCOUNT", SignupSettings.keys_per_account),
+                session_seconds=_int(env, "VW_SESSION_SECONDS", SignupSettings.session_seconds),
+                denylist_path=env.get("VW_SIGNUP_DENYLIST_FILE", "").strip(),
+                mailer=env.get("VW_MAILER", "none").strip().lower(),
+                mail_api_url=env.get("VW_MAIL_API_URL", "").strip(),
+                mail_api_key_env=env.get("VW_MAIL_API_KEY_ENV", "VW_MAIL_API_KEY").strip(),
+                mail_from=env.get("VW_MAIL_FROM", "").strip(),
+            ),
+            shadow=ShadowSettings(
+                workers=_int(env, "VW_SHADOW_WORKERS", ShadowSettings.workers),
+                queue_max=_int(env, "VW_SHADOW_QUEUE_MAX", ShadowSettings.queue_max),
+                retention_days=_int(env, "VW_SHADOW_RETENTION_DAYS", ShadowSettings.retention_days),
+            ),
         )
+
+
+def _billing_from_env(env: Mapping[str, str]) -> BillingSettings:
+    """`VW_JOB_PRICES` is `class=usd,class=usd`; a class not named there costs `VW_JOB_PRICE_USD`."""
+    prices = []
+    for part in _list(env.get("VW_JOB_PRICES", "")):
+        name, _, value = part.partition("=")
+        if not name.strip() or not value.strip():
+            raise ConfigError("VW_JOB_PRICES must look like 'arith=0.01,string=0.02'")
+        prices.append((name.strip(), usd_to_micro(value)))
+    shadow = env.get("VW_SHADOW_PRICE_USD", "").strip()
+    return BillingSettings(
+        mode=env.get("VW_BILLING", "per_job").strip().lower(),
+        job_price_micro=usd_to_micro(env.get("VW_JOB_PRICE_USD", "0.02")),
+        class_prices=tuple(prices),
+        shadow_price_micro=usd_to_micro(shadow) if shadow else None,
+        gas_nano_per_job=usd_to_nano(env.get("VW_GAS_ESTIMATE_USD_PER_JOB", "0")),
+        low_balance_bps=_int(env, "VW_LOW_BALANCE_BPS", BillingSettings.low_balance_bps),
+        topup_instructions=env.get("VW_TOPUP_INSTRUCTIONS", "").strip() or BillingSettings.topup_instructions,
+    )
 
 
 def _market_from_env(env: Mapping[str, str]) -> MarketConfig:

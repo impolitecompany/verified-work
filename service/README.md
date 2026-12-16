@@ -244,9 +244,111 @@ curl -s http://127.0.0.1:8000/v1/account -H "Authorization: Bearer $VW_KEY"
 {"key_id":1,"label":"demo","created_at":1797354324,"balance":4959600,"balance_usd":"4.959600","unit":"micro-dollars (1 USD = 1000000)","usage":{"answers":2,"by_status":{"agreed":2,"resolved":0,"no_answer":0},"credited_total":5000000,"charged_total":40400}}
 ```
 
+## Accounts, sessions and keys
+
+Self-service signup needs a mailer (`VW_MAILER=http`, or `log` in development); with none configured
+(the default) signup and sign-in are off (`404 signup_off`) and keys come from the admin CLI. There are no
+passwords.
+
+| Request | Auth | What it does |
+|---|---|---|
+| `POST /v1/signup` `{"email"}` | none | Sends a verification link. `202` whether or not the address has an account. `422 bad_email`, `422 email_not_accepted` (disposable domain), `429 signup_limit_reached` (per address per UTC day), `503 mail_unavailable` |
+| `GET /v1/signup/verify?token=` | none | The page the link opens without a frontend; it consumes nothing |
+| `POST /v1/signup/verify` `{"token"}` | none | Consumes the link once: creates the account (or adds a key to the existing account of that address), returns the API key once, grants the trial credit if due (`trial`: `granted`, `already_used`, `paused_today`, `off`) and starts a session (cookie and `csrf_token`). `410 link_invalid_or_expired` |
+| `POST /v1/session/link` `{"email"}` | none | Sends a sign-in link to an address that has an account; the same `202` either way |
+| `POST /v1/session` `{"token"}` | none | Exchanges the sign-in token (once, before it expires) for a session |
+| `GET /v1/session` | session | The session's account, expiry and `csrf_token` |
+| `DELETE /v1/session` | session | Logout: ends the session server-side and clears the cookie |
+| `GET /v1/keys`, `POST /v1/keys` `{"label"}`, `DELETE /v1/keys/{id}` | key or session | The account's keys; a new key is shown once; the last active key cannot be revoked (`409 last_key`); at most `VW_KEYS_PER_ACCOUNT` active keys. Operator-made keys belong to no account (`409 no_account`) |
+| `GET /v1/ledger` | key or session | The account's credit ledger, newest first; grants carry `funding` `trial` or `paid` |
+| `GET /v1/account` | key or session | Balance, usage, `credit` (`trial`, `paid`, `granted` by kind) and the posted per-job prices |
+
+Trial credit (`VW_TRIAL_CREDIT_USD`) is granted once per address. For that check only, an address is
+normalised (lower case, `+tag` removed) and stored as a SHA-256 hash; the address itself is kept, sealed
+with the data key when `VW_BENCHMARK_DATA_KEY` is set, for credit notices. The trial is limited by a
+global total granted per UTC day (`VW_TRIAL_CREDIT_DAILY_GRANT_USD`; past it the account is created with
+`paused_today` and verifying again on a later day grants it) and a global total of trial credit spent per
+UTC day (`VW_TRIAL_CREDIT_DAILY_SPEND_USD`; past it a job that paid credit cannot cover is
+`429 trial_credit_paused`). Verification links expire after `VW_SIGNUP_LINK_SECONDS`. Disposable domains
+come from a packaged list or the file named by `VW_SIGNUP_DENYLIST_FILE` (one domain per line, subdomains
+included). All keys of an account share one balance; trial credit is spent before paid credit.
+
+**Sessions.** A session is a random id in the cookie `vw_session` (HttpOnly, Secure, SameSite=Lax, Path=/);
+only its SHA-256 is stored, with the account, the expiry (`VW_SESSION_SECONDS`) and a CSRF token. A
+session authenticates the account endpoints above, `GET /v1/dashboard`, the benchmark endpoints and the
+shadow result endpoints (`GET /v1/shadow`, `GET /v1/shadow/{id}`, `POST /v1/shadow/{id}/label`,
+`DELETE /v1/shadow/{id}`). The job endpoints (`POST /v1/answers`, `POST /v1/shadow`) take an API key only.
+A cookie-authenticated `POST` or `DELETE` must send `X-CSRF-Token` equal to the session's token
+(`403 csrf_token_missing`), and its `Origin`, when sent, must be in `VW_CORS_ORIGINS` or be the service's
+own (`VW_PUBLIC_URL`, `VW_FRONTEND_URL`) (`403 origin_not_allowed`). CORS answers only the origins in
+`VW_CORS_ORIGINS`, with credentials allowed for those and no others. With `VW_FRONTEND_URL` set, the links
+in emails open `{VW_FRONTEND_URL}/verify?token=` and `{VW_FRONTEND_URL}/signin?token=`.
+
+**Mail.** `VW_MAILER=http` POSTs `{"from","to","subject","text"}` with `Authorization: Bearer` (the key read
+from the variable named by `VW_MAIL_API_KEY_ENV`, default `VW_MAIL_API_KEY`) to `VW_MAIL_API_URL`. The log
+mailer writes links to the log and the service refuses to start with it unless `VW_DEV_MODE=1`. Outside it,
+no link or token is logged, only the message kind; addresses are never logged.
+
+## Per-job billing (`VW_BILLING=per_job`)
+
+Every completed job debits one price per task class (`VW_JOB_PRICES`, `class=usd,...`, else
+`VW_JOB_PRICE_USD`); shadow jobs use `VW_SHADOW_PRICE_USD` when it is set. The price is held before the
+job runs and given back in full when the job ends with no answer or fails, or when the settlement contract
+rejects its settlement. `402 credit_exhausted` names the price, the balance and how to add credit
+(`VW_TOPUP_INSTRUCTIONS`). The customer's answer and receipt show `charged`, `price` and `pricing:
+"per_job"`, not the execution cost.
+
+Beside each price the service records the execution cost of the job in `job_costs`: the model spend of
+every attempt (in market mode the MPP payments the providers reported for the job), the contract's fees,
+the gas estimate (`VW_GAS_ESTIMATE_USD_PER_JOB`), the rung that decided and, in market mode, the
+settlement job key. A job whose cost is above its price still completes and is flagged. In market mode
+every billed answer and shadow job is a custodial market job like any other (the caller account signs it,
+the providers answer, the relayer settles it).
+
+One email when the balance first falls below `VW_LOW_BALANCE_BPS` of the last grant and one when it can no
+longer pay the cheapest job; a new grant starts both over. Paid credit is added by the operator:
+
+```
+python -m vw_service.admin add-credit --account-id N --usd 25     # a paid ledger entry
+python -m vw_service.admin list-accounts
+python -m vw_service.admin billing-report --days 30             # price, cost, margin, over-price jobs, settlements
+python -m vw_service.admin dashboard --account-id N --days 30   # the customer's dashboard with the execution cost
+```
+
+`VW_BILLING=contract` keeps the earlier behaviour: the caller is charged what the job charged.
+
+## Shadow jobs (`/v1/shadow`)
+
+| Request | Auth | What it does |
+|---|---|---|
+| `POST /v1/shadow` | key | `{"task", "their_answer", "their_cost_usd"?, "task_class"?, "id"?}`. Answers `202` at once; the checked job runs in the background (`VW_SHADOW_WORKERS` at a time) and is billed when it completes. `429 shadow_queue_full` past `VW_SHADOW_QUEUE_MAX` unfinished jobs, nothing charged; `409 duplicate_id`; `503 shadow_storage_off` without a data key |
+| `GET /v1/shadow?days=30` | key or session | The account's shadow jobs, newest first |
+| `GET /v1/shadow/{id}` | key or session | By the service's id or your `id`: status, `agree`, `decided_by`, both answers, `price`, `receipt_id`, `settlement_ref`, the label |
+| `POST /v1/shadow/{id}/label` `{"label"}` | key or session | The reviewed correct answer; both sides are scored against it (`409 not_finished`, `409 content_removed`) |
+| `DELETE /v1/shadow/{id}` | key or session | Removes the task, the answers and the label now; the counts stay |
+
+The task, the answers and the label are sealed at rest with the data key (`VW_BENCHMARK_DATA_KEY`) and
+removed after `VW_SHADOW_RETENTION_DAYS`. Log lines carry ids and counts only. A restart fails the jobs it
+interrupted, with their holds given back.
+
+## Dashboard
+
+`GET /v1/dashboard?days=7|30` (key or session) returns, for the account: jobs and shadow jobs; the
+customer's reported cost against our price over the same shadow jobs, and the savings; the agreement
+rate; which rung decided, by share; accuracy against labels for both sides with 95% Wilson intervals and
+the sample size (no rate without labels, and a note below 30 labels); the most recent changed answers;
+and the balance split into trial and paid with the burn rate. `GET /dashboard` is a minimal server-rendered
+page of the same numbers (no script, no external assets) for a key sent as a header or a session, else a
+form that posts the key.
+
 ## Benchmarks (`POST /v1/benchmarks`)
 
-Two ways to pay for one. With an API key, the operator marks the benchmark paid
+Free by default (`VW_BENCHMARK_PRICE_USD=0`): each account gets `VW_BENCHMARK_FREE_RUNS_PER_ACCOUNT` (3)
+runs across all its keys (then `402 free_benchmarks_used`), and all free runs together may spend
+`VW_BENCHMARK_FREE_DAILY_USD` per UTC day, a run under way counting with its whole budget; past it a new
+run is refused with `429 free_benchmark_capacity` and a `Retry-After` to the next UTC day (runs already
+accepted finish). `GET /v1/benchmarks` lists the account's runs without their reports. With a nonzero
+price there are two ways to pay for one. With an API key, the operator marks the benchmark paid
 (`admin mark-benchmark-paid`, for buyers who pay by invoice or card outside the system). With
 `VW_MPP_RECIPIENT` set, no key is needed: the request answers `402` with an MPP `charge` challenge for `VW_BENCHMARK_PRICE_USD`, and
 a paid request is accepted with `paid` set, an `access_token` for that one benchmark, and a `Payment-Receipt`.
@@ -256,7 +358,9 @@ The request is validated in full before the challenge, so nobody pays for a body
 The fixed-price benchmark, run by the service: up to 100 reviewed examples through the arms of
 `vw_client.benchmark` (see `../client/README.md`, "The benchmark"), within an inference budget, with the
 three reports. Available in every mode once `VW_BENCHMARK_CONFIG` names a benchmark configuration file
-(models, arms, posted prices; only OpenAI-compatible models, each key read from the variable the file names).
+(models, arms, posted prices). Models are bought over MPP by default (`kind: "mpp"`, configured like a wrapped
+provider's upstream access, paid from the key named by `payer_key_env`) or called at an OpenAI-compatible
+endpoint (`kind: "openai"`); each key is read from the variable the file names.
 Without it the endpoints answer `501 benchmarks_off`.
 
 | Request | What it does |
@@ -284,7 +388,7 @@ on every create, read, listing and count; and a read never returns a report past
 removal has not run yet. A run that finishes after its expiry stores no report. Log lines carry the
 benchmark id, the key id and counts only. A restart fails the runs it interrupted.
 
-**Payment and counting.** The price (`VW_BENCHMARK_PRICE_USD`, 49) is published on `/v1/info` under
+**Payment and counting.** The price (`VW_BENCHMARK_PRICE_USD`, 0) is published on `/v1/info` under
 `benchmark`, with the limits, the retention terms, the counts, and `contract_terms`: the percentage fee and
 the flat fee a benchmark queued now would be costed at (in market mode read from the contract at that moment). Taking payment by card or invoice is not built (payment by MPP is, see the top of this section): the operator
 invoices and runs `python -m vw_service.admin mark-benchmark-paid --id bench_...` (`list-benchmarks` shows
@@ -331,9 +435,36 @@ writes to the environment.
 | `VW_BASELINE_MARGIN_BPS` | `2000` | PLACEHOLDER margin on billed baseline calls in keyed live evaluations |
 | `VW_RATE_PER_KEY_PER_MINUTE` | `120` | fixed one-minute window per key |
 | `VW_RATE_PER_IP_PER_MINUTE` | `60` | fixed one-minute window per address, all `/v1` routes |
-| `VW_CORS_ORIGINS` | none | comma-separated origins allowed to call from a browser |
+| `VW_CORS_ORIGINS` | none | comma-separated frontend origins allowed to call from a browser, with credentials |
 | `VW_BEHIND_PROXY` | off | trust `X-Forwarded-For`; only set when a proxy you run always sets it |
 | `VW_TRUSTED_PROXY_HOPS` | `1` | how many proxies append to `X-Forwarded-For`; the address that many from the right is used |
+| `VW_DEV_MODE` | off | development only: allows `VW_MAILER=log` |
+| `VW_PUBLIC_URL` | `http://127.0.0.1:8000` | the service's own URL: base of links in emails without a frontend, and an allowed origin |
+| `VW_FRONTEND_URL` | none | the web frontend's URL: links in emails open it, and it is an allowed origin |
+| `VW_SIGNUP` | on | `0` turns signup and sign-in off even with a mailer |
+| `VW_MAILER` | `none` | `none` (signup off), `http`, or `log` (needs `VW_DEV_MODE=1`) |
+| `VW_MAIL_API_URL`, `VW_MAIL_FROM` | none | the email API and the sender, for `VW_MAILER=http` |
+| `VW_MAIL_API_KEY_ENV` | `VW_MAIL_API_KEY` | the variable that holds the email API key |
+| `VW_SIGNUP_LINK_SECONDS` | `3600` | how long a verification or sign-in link works |
+| `VW_SIGNUPS_PER_IP_PER_DAY` | `5` | signups per address per UTC day |
+| `VW_SIGNUP_DENYLIST_FILE` | the packaged list | disposable email domains refused at signup |
+| `VW_TRIAL_CREDIT_USD` | `10` | trial credit granted once per verified address |
+| `VW_TRIAL_CREDIT_DAILY_GRANT_USD` | `500` | trial credit granted per UTC day, all accounts together |
+| `VW_TRIAL_CREDIT_DAILY_SPEND_USD` | `100` | trial credit spent per UTC day, all accounts together |
+| `VW_KEYS_PER_ACCOUNT` | `20` | active keys per account |
+| `VW_SESSION_SECONDS` | `604800` | how long a browser session lasts |
+| `VW_BILLING` | `per_job` | `per_job` or `contract` |
+| `VW_JOB_PRICE_USD` | `0.02` | price per completed job, any task class without its own |
+| `VW_JOB_PRICES` | none | per task class: `arith=0.01,trace=0.05` |
+| `VW_SHADOW_PRICE_USD` | the job price | price per completed shadow job |
+| `VW_GAS_ESTIMATE_USD_PER_JOB` | `0` | gas recorded in each job's execution cost |
+| `VW_LOW_BALANCE_BPS` | `2000` | low-balance email below this share of the last grant |
+| `VW_TOPUP_INSTRUCTIONS` | ask the operator | how to add credit, in `402` answers and emails |
+| `VW_SHADOW_WORKERS` | `2` | shadow jobs run at once |
+| `VW_SHADOW_QUEUE_MAX` | `1000` | shadow jobs accepted and unfinished |
+| `VW_SHADOW_RETENTION_DAYS` | `30` | how long shadow job content is kept |
+| `VW_BENCHMARK_FREE_RUNS_PER_ACCOUNT` | `3` | free benchmark runs per account |
+| `VW_BENCHMARK_FREE_DAILY_USD` | `25` | model spend of all free benchmark runs per UTC day |
 
 Live mode only (`VW_MODE=live`). The service refuses to start if `VW_LIVE_DAILY_SPEND_CAP_USD`,
 `VW_LIVE_KEY_DAILY_SPEND_CAP_USD` or any other variable without a default is missing.
@@ -414,14 +545,14 @@ Placeholder:
   model cost. Do not read margins off them.
 - Payments. `payments.py` defines `PaymentProvider` and one implementation, `ManualPayments`, which is
   what `admin add-credit` uses. There is no checkout and no payment processor.
-- Signup. Keys come from the admin CLI.
+- Card or invoice checkout. Paid credit is added with `admin add-credit`.
 - "Providers" are model names inside one process, not independent parties. Commit and reveal happen
   inside the in-memory backend; nothing is on a chain.
 - Live mode. Implemented and tested against a mocked HTTP transport only. It has never made a real call.
 
 ## Not done
 
-- No checkout, no self-serve signup, no refunds, no invoices, no key rotation beyond `revoke-key`.
+- No checkout, no refunds of paid credit, no invoices.
 - Recorded mode answers 180 fixed prompts and nothing else.
 - The pairing rule's parameters were chosen on the same 180 synthetic tasks they are measured on.
   Selection statistics are read from the database and recomputed for every job, which is fine at this

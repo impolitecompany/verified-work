@@ -258,12 +258,16 @@ class Pipeline:
         key_id: int | None,
         evaluation_id: str | None = None,
         train: bool = False,
+        meter: bool = False,
     ) -> JobReport:
         """Runs the job, debits the key for what the job charged, stores the receipt.
 
         Every job is selected for from the shared statistics, read-only. Only a keyed job run with
         `train=True` (a plain `/v1/answers` call) is added to them afterwards, within the key's limits,
         and only if it was charged, ended agreed or resolved, and no call in it was stopped by a spend cap.
+
+        With `meter` the key is neither checked nor debited here: the job is billed per job outside
+        (billing.py) and its receipt still belongs to the key.
 
         Raises ApiError 402 before running if the key cannot cover the budget, and 429 or 503
         (nothing charged, no receipt) if the job got no answer because a spend cap stopped the calls.
@@ -273,7 +277,7 @@ class Pipeline:
         with self.lock:
             class_name = self.task_class_for(task_class, calls.task)
             budget = self.budget_for(max_price)
-            if key_id is not None:
+            if key_id is not None and not meter:
                 self.check_funds(key_id, budget)
             caller = model_address("vw-service:trial" if key_id is None else f"vw-service:key:{key_id}")
             self.backend.mint(caller, budget)  # the backend's token stands in for escrow; SQLite holds real credit
@@ -314,7 +318,7 @@ class Pipeline:
                     )
                 )
             receipt_id = "rcpt_" + secrets.token_urlsafe(16)
-            if key_id is not None and charged > 0 and not self.store.debit(key_id, charged, receipt_id):
+            if key_id is not None and not meter and charged > 0 and not self.store.debit(key_id, charged, receipt_id):
                 raise ApiError(402, "insufficient_credit", "credit ran out while the job was running", required=charged)
             report = JobReport(
                 receipt_id=receipt_id,

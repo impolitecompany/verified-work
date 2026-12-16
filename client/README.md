@@ -337,7 +337,27 @@ uv run python -m vw_client.benchmark run --examples examples.jsonl --task task.j
 prints the scorecard. Exit status 0: complete; 3: the run stopped at the spending ceiling and the report is
 marked partial; 2: the inputs cannot be used. The module docstring describes the input files; a `demo` run
 writes a complete set of them (`examples.jsonl`, `task.json`, `config.json`, `catalog.csv`, `recorded/`), and
-`examples/benchmark-config.example.json` is a configuration for a live run.
+`examples/benchmark-config.mpp.example.json` is a configuration for a live run with models bought over MPP
+(the default `kind`, configured like a provider's upstream access through `provider_cli.build_access`;
+it needs the payer key named by `payer_key_env` in the environment), and
+`examples/benchmark-config.example.json` one for an OpenAI-compatible endpoint (`kind: "openai"`). Without
+posted token prices an MPP model's ceiling counts each call at its `limits.per_call_max`.
+
+## The service SDK (`impolite.py`)
+
+```python
+from vw_client import Impolite
+client = Impolite(api_key, "https://service.example")
+client.answer("...")                                   # POST /v1/answers; raises ServiceError
+ref = client.shadow(task, their_answer, their_cost=0.004)   # never raises; sent in the background
+client.label(ref, "the reviewed answer")               # by the reference shadow() returned
+client.benchmark(task, examples, wait=True)            # POST /v1/benchmarks, then polls the status
+client.close()                                         # sends what is queued, then stops
+```
+
+`shadow` puts the item on a bounded queue (`queue_size`, 1000) that one background thread sends and
+returns at once; a full queue drops the item and counts it in `client.stats["dropped"]`, a failed send is
+counted in `stats["failed"]` and not retried. Only the standard library is used.
 
 | Piece | What it does |
 |---|---|
@@ -359,8 +379,7 @@ call cost.
 ## Not done
 
 - The reference job model moves no real token: its ledger is inside `MemoryBackend`.
-- The benchmark's command line builds OpenAI-compatible and recorded models only; an MPP upstream or any
-  other `ModelAccess` can be passed to `benchmark.Runner` from code. No live benchmark has been run.
+- No live benchmark has been run.
 - No prompt encryption. Prompts go to providers in the clear and only `specHash` reaches the backend.
 - No batched lane (SPEC section 3) and no audit sampling (SPEC section 4).
 - `OpenAICompatProvider` is only exercised against a mocked HTTP call. No retries, no streaming.

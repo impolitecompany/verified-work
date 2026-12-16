@@ -100,7 +100,7 @@ def shop(tmp_path: Path) -> Iterator[Shop]:
         node = FakeTempoNode(CHAIN)
         node.mint(OUSD, str(PAYER.address), 200_000_000)
         mpp = MppSettings(recipient=RECIPIENT, currency=OUSD, chain_id=CHAIN, rpc_url=RPC, realm="service.test")
-        settings = dataclasses.replace(world.settings, mpp=mpp, benchmark=BenchmarkSettings(), rate_per_ip_per_minute=100_000)
+        settings = dataclasses.replace(world.settings, mpp=mpp, benchmark=BenchmarkSettings(price_micro=49_000_000), rate_per_ip_per_minute=100_000)
         gateway = MppGateway(
             mpp, world.store.database, world.store.now, secret_key="k" * 32,
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(node.handle)),

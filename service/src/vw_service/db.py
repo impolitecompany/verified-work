@@ -167,6 +167,33 @@ class PostgresDatabase:
             self._discard()
 
 
+def has_table(database: Database, table: str) -> bool:
+    """Probed in its own transaction, for the reason given in `add_missing_columns`."""
+    try:
+        with database.begin(False) as con:
+            con.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchall()
+    except Exception:  # noqa: BLE001 - missing; each driver says so in its own type
+        return False
+    return True
+
+
+def add_missing_columns(database: Database, migrations: Sequence[tuple[str, str, str]]) -> list[str]:
+    """Adds every (table, column, definition) the database lacks, each probed and added in its own
+    transaction (on Postgres a failed statement spoils the transaction it is in). Returns what it added."""
+    added = []
+    for table, column, definition in migrations:
+        try:
+            with database.begin(False) as con:
+                con.execute(f"SELECT {column} FROM {table} LIMIT 1").fetchall()
+            continue
+        except Exception:  # noqa: BLE001, S110 - the column is missing; each driver says so in its own type
+            pass
+        with database.begin(True) as con:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        added.append(f"{table}.{column}")
+    return added
+
+
 def database_kind(target: str) -> str:
     return "postgres" if target.startswith(POSTGRES_SCHEMES) else "sqlite"
 

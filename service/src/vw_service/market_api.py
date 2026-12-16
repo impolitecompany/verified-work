@@ -234,7 +234,11 @@ def add_market_routes(
     benchmark_info: Callable[[], dict[str, Any]] | None = None,
     gateway: MppGateway | None = None,
     paid_operations: dict[str, PaymentInfo] | None = None,
+    billed: Callable[..., Any] | None = None,
+    metered: Callable[..., dict[str, Any]] | None = None,
 ) -> None:
+    """`billed`, when keyed jobs are billed per job: runs one through the same custodial path, held and
+    recorded by billing.py; `metered` shapes its answer for the customer."""
     config = settings.market
     assert config is not None
     relayer = runtime.relayer
@@ -553,6 +557,10 @@ def add_market_routes(
             return payment_required() if gateway is None else paid_answer(request, body, task_class)
         if runtime.custodial is None:
             raise ApiError(501, "custodial_path_off", "this service holds no caller account; sign the job yourself")
+        if billed is not None and metered is not None:
+            run, hold = billed(key, body.prompt, task_class)
+            log_job(request, run.raw, key.id, run.origin)
+            return metered(answer_body(run.raw, "custodial", True), run, hold)
         origin = "operator" if key.id in config.operator_key_ids else "third_party"
         budget = body.max_price or relayer.worst_case(task_class)
         result = relayer.answer_custodial(

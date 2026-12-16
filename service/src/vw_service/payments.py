@@ -40,5 +40,5 @@ class ManualPayments:
 
     def add_credit(self, key_id: int, amount_micro: int, note: str = "") -> CreditGrant:
         reference = f"manual:{note}" if note else "manual"
-        balance = self._store.credit(key_id, amount_micro, reference)
+        balance = self._store.credit(key_id, amount_micro, reference, funding="paid")
         return CreditGrant(key_id, amount_micro, reference, balance)

@@ -3,6 +3,7 @@
 from .backend import Backend, MemoryBackend
 from .canonical import answer_hash, canonical, commitment, keccak256, task_class_id, to_address
 from .clock import Clock, ManualClock
+from .impolite import Impolite, ServiceError
 from .job import JobError, JobResult, ProviderCall, run_job
 from .model import Address, BackendError, Job, JobState, Outcome, ProviderRecord
 from .provider import OpenAICompatProvider, Provider, ProviderAnswer, ScriptedProvider, extract_answer
@@ -14,6 +15,7 @@ __all__ = [
     "Backend",
     "BackendError",
     "Clock",
+    "Impolite",
     "Job",
     "JobError",
     "JobResult",
@@ -31,6 +33,7 @@ __all__ = [
     "ProviderCall",
     "ProviderRecord",
     "ScriptedProvider",
+    "ServiceError",
     "answer_hash",
     "canonical",
     "commitment",

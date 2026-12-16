@@ -69,7 +69,8 @@ def setup_for(demo: DemoSet, cipher: TokenCipher | None, calls: list[int]) -> Be
 
 def make(tmp_path: Path, cipher: TokenCipher | None = KEY, configured: bool = True, **limits: Any) -> Bench:
     demo, clock, calls = demo_set("orders"), [1_800_000_000.0], []
-    settings = Settings(db_path=str(tmp_path / "bench.sqlite3"), benchmark=BenchmarkSettings(**limits))
+    # These tests cover the paid flow: a nonzero price (free runs are in test_free_benchmarks.py).
+    settings = Settings(db_path=str(tmp_path / "bench.sqlite3"), benchmark=BenchmarkSettings(**({"price_micro": 49_000_000} | limits)))
     store = Store(settings.database, clock=lambda: clock[0])
     setup = setup_for(demo, cipher, calls) if configured else None
     app = create_app(settings, providers=None, store=store, benchmark=setup)

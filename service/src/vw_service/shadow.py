@@ -1,0 +1,479 @@
+"""Shadow jobs: the checked pipeline run beside the customer's own system, off its critical path.
+
+`POST /v1/shadow` takes a task, the answer the customer's system gave and optionally what that system cost
+per call. It answers 202 at once; the job runs in a bounded pool of workers (`VW_SHADOW_WORKERS`) behind a
+bounded queue (`VW_SHADOW_QUEUE_MAX`; past it, 429 `shadow_queue_full` and nothing is held). Each job is a
+real checked job (in market mode a settled job of the provider market) billed per job at the shadow price:
+held at acceptance, kept when the job completes, given back when it ends with no answer or fails.
+
+What is stored: the comparison (agree or differ, which rung decided, the price, the execution cost, the
+customer's reported cost, and once labelled whether each side was right), and, sealed with the data key
+(`VW_BENCHMARK_DATA_KEY`, as benchmark reports), the task, both answers and the label. Without a data key no
+shadow job is accepted. The sealed part is removed `VW_SHADOW_RETENTION_DAYS` after acceptance or at once by
+`DELETE`; the numbers stay. Log lines carry ids only.
+
+No `from __future__ import annotations` here, for the reason given in `app.py`.
+"""
+
+import json
+import logging
+import re
+import secrets
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, Query
+from pydantic import BaseModel, ConfigDict, Field
+from vw_client.canonical import canonical
+
+from .billing import Billing, Hold
+from .checked import Runner
+from .config import ShadowSettings, usd_to_nano
+from .errors import ApiError
+from .logs import log
+from .store import DAY, KeyRow, Store
+from .token_vault import TokenCipher
+
+logger = logging.getLogger("vw_service")
+OPEN = ("queued", "running")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS shadow_jobs (
+    id TEXT PRIMARY KEY,
+    key_id BIGINT NOT NULL,
+    external_id TEXT,
+    status TEXT NOT NULL,
+    task_class TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    finished_at BIGINT,
+    expires_at BIGINT NOT NULL,
+    their_cost_nano BIGINT,
+    price_micro BIGINT NOT NULL DEFAULT 0,
+    cost_nano BIGINT NOT NULL DEFAULT 0,
+    agree BIGINT,
+    decided_by TEXT,
+    receipt_id TEXT,
+    settlement_ref TEXT,
+    labelled BIGINT NOT NULL DEFAULT 0,
+    labelled_at BIGINT,
+    ours_correct BIGINT,
+    theirs_correct BIGINT,
+    sealed TEXT,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS shadow_jobs_key ON shadow_jobs(key_id, created_at)
+"""
+EXTERNAL_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
+
+
+def same(a: str | None, b: str | None) -> bool:
+    """Two answers agree when their canonical forms are equal and not empty."""
+    if a is None or b is None:
+        return False
+    first, second = canonical(a), canonical(b)
+    return bool(first) and first == second
+
+
+@dataclass(frozen=True)
+class ShadowRow:
+    id: str
+    key_id: int
+    external_id: str | None
+    status: str
+    task_class: str
+    created_at: int
+    finished_at: int | None
+    expires_at: int
+    their_cost_nano: int | None
+    price_micro: int
+    cost_nano: int
+    agree: bool | None
+    decided_by: str | None
+    receipt_id: str | None
+    settlement_ref: str | None
+    labelled: bool
+    ours_correct: bool | None
+    theirs_correct: bool | None
+    content: dict[str, Any] | None
+    error: str | None
+
+
+_COLUMNS = (
+    "id, key_id, external_id, status, task_class, created_at, finished_at, expires_at, their_cost_nano, price_micro,"
+    " cost_nano, agree, decided_by, receipt_id, settlement_ref, labelled, ours_correct, theirs_correct, sealed, error"
+)
+
+
+def _flag(value: Any) -> bool | None:
+    return None if value is None else bool(value)
+
+
+class ShadowStore:
+    def __init__(self, store: Store, cipher: TokenCipher | None, retention_days: int, fresh: bool = True) -> None:
+        """`fresh` is for the process that runs shadow jobs; the admin CLI passes False."""
+        self._store, self._db, self._cipher, self._retention = store, store.database, cipher, retention_days
+        with self._db.begin(True) as con:
+            for statement in SCHEMA.split(";"):
+                if statement.strip():
+                    con.execute(statement)
+            # A job does not survive a restart: its task was only in memory until it ran.
+            if fresh:
+                con.execute(
+                    "UPDATE shadow_jobs SET status = 'failed', error = 'interrupted by a restart', finished_at = ?"
+                    " WHERE status IN ('queued', 'running')",
+                    (store.now(),),
+                )
+        self.purge()
+
+    @property
+    def can_store(self) -> bool:
+        return self._cipher is not None
+
+    def _seal(self, shadow_id: str, content: dict[str, Any]) -> str:
+        assert self._cipher is not None
+        return self._cipher.seal(json.dumps(content, ensure_ascii=False), f"shadow:{shadow_id}")
+
+    def purge(self) -> int:
+        with self._db.begin(True) as con:
+            return int(con.execute(
+                "UPDATE shadow_jobs SET sealed = NULL, status = CASE WHEN status IN ('queued', 'running') THEN status"
+                " ELSE 'expired' END WHERE expires_at <= ? AND sealed IS NOT NULL",
+                (self._store.now(),),
+            ).rowcount)  # fmt: skip
+
+    def create(
+        self, key_id: int, external_id: str | None, task_class: str, their_cost_nano: int | None, price: int,
+        content: dict[str, Any],
+    ) -> str:  # fmt: skip
+        shadow_id = "shd_" + secrets.token_urlsafe(16)
+        now = self._store.now()
+        with self._db.begin(True) as con:
+            con.execute(
+                "INSERT INTO shadow_jobs (id, key_id, external_id, status, task_class, created_at, expires_at,"
+                " their_cost_nano, price_micro, sealed) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+                (
+                    shadow_id, key_id, external_id, task_class, now, now + self._retention * DAY, their_cost_nano,
+                    price, self._seal(shadow_id, content),
+                ),
+            )  # fmt: skip
+        return shadow_id
+
+    def external_taken(self, key_ids: list[int], external_id: str) -> bool:
+        marks = ",".join("?" for _ in key_ids)
+        with self._db.begin(False) as con:
+            row = con.execute(
+                f"SELECT 1 FROM shadow_jobs WHERE external_id = ? AND key_id IN ({marks})", (external_id, *key_ids)
+            ).fetchone()
+        return row is not None
+
+    def running(self, shadow_id: str) -> None:
+        with self._db.begin(True) as con:
+            con.execute("UPDATE shadow_jobs SET status = 'running' WHERE id = ? AND status = 'queued'", (shadow_id,))
+
+    def finish(
+        self, shadow_id: str, *, status: str, agree: bool | None, decided_by: str, receipt_id: str | None,
+        settlement_ref: str | None, price: int, cost_nano: int, our_answer: str | None, error: str | None = None,
+    ) -> None:  # fmt: skip
+        """Stores the outcome. A job deleted or expired while it ran keeps no content."""
+        row = self.get(shadow_id)
+        content = row.content if row is not None else None
+        sealed = None
+        if content is not None:
+            content["our_answer"] = our_answer
+            sealed = self._seal(shadow_id, content)
+        with self._db.begin(True) as con:
+            con.execute(
+                "UPDATE shadow_jobs SET status = CASE WHEN status IN ('queued', 'running') THEN ? ELSE status END,"
+                " finished_at = ?, agree = ?, decided_by = ?, receipt_id = ?, settlement_ref = ?, price_micro = ?,"
+                " cost_nano = ?, error = ?, sealed = CASE WHEN sealed IS NULL OR expires_at <= ? THEN NULL ELSE ? END"
+                " WHERE id = ?",
+                (
+                    status, self._store.now(), None if agree is None else int(agree), decided_by, receipt_id,
+                    settlement_ref, price, cost_nano, error, self._store.now(), sealed, shadow_id,
+                ),
+            )  # fmt: skip
+
+    def label(self, shadow_id: str, label: str) -> ShadowRow:
+        row = self.get(shadow_id)
+        assert row is not None
+        if row.content is None:
+            raise ApiError(409, "content_removed", "this shadow job's content was deleted or has expired; it cannot be labelled")
+        if row.status in OPEN:
+            raise ApiError(409, "not_finished", "label a shadow job once it is done")
+        content = row.content | {"label": label}
+        ours = same(content.get("our_answer"), label) if row.status == "done" else None
+        theirs = same(content.get("their_answer"), label)
+        with self._db.begin(True) as con:
+            con.execute(
+                "UPDATE shadow_jobs SET labelled = 1, labelled_at = ?, ours_correct = ?, theirs_correct = ?, sealed = ?"
+                " WHERE id = ?",
+                (self._store.now(), None if ours is None else int(ours), int(theirs), self._seal(shadow_id, content), shadow_id),
+            )
+        found = self.get(shadow_id)
+        assert found is not None
+        return found
+
+    def delete(self, shadow_id: str) -> None:
+        with self._db.begin(True) as con:
+            con.execute(
+                "UPDATE shadow_jobs SET sealed = NULL, status = CASE WHEN status IN ('queued', 'running') THEN 'deleted'"
+                " WHEN status = 'done' THEN 'deleted' ELSE status END WHERE id = ?",
+                (shadow_id,),
+            )
+
+    def _row(self, row: Any) -> ShadowRow:
+        content = None
+        if row[18] is not None and int(row[7]) > self._store.now() and self._cipher is not None:
+            content = json.loads(self._cipher.open(str(row[18]), f"shadow:{row[0]}"))
+        return ShadowRow(
+            str(row[0]), int(row[1]), None if row[2] is None else str(row[2]), str(row[3]), str(row[4]), int(row[5]),
+            None if row[6] is None else int(row[6]), int(row[7]), None if row[8] is None else int(row[8]), int(row[9]),
+            int(row[10]), _flag(row[11]), None if row[12] is None else str(row[12]), None if row[13] is None else str(row[13]),
+            None if row[14] is None else str(row[14]), bool(row[15]), _flag(row[16]), _flag(row[17]), content,
+            None if row[19] is None else str(row[19]),
+        )  # fmt: skip
+
+    def get(self, shadow_id: str) -> ShadowRow | None:
+        with self._db.begin(False) as con:
+            row = con.execute(f"SELECT {_COLUMNS} FROM shadow_jobs WHERE id = ?", (shadow_id,)).fetchone()
+        return None if row is None else self._row(row)
+
+    def find(self, key_ids: list[int], ident: str) -> ShadowRow | None:
+        """By the service's id or the customer's own `id`, within one account's keys."""
+        self.purge()
+        marks = ",".join("?" for _ in key_ids)
+        with self._db.begin(False) as con:
+            row = con.execute(
+                f"SELECT {_COLUMNS} FROM shadow_jobs WHERE (id = ? OR external_id = ?) AND key_id IN ({marks})"
+                " ORDER BY created_at DESC LIMIT 1",
+                (ident, ident, *key_ids),
+            ).fetchone()
+        return None if row is None else self._row(row)
+
+    def rows(self, key_ids: list[int], since: int) -> list[ShadowRow]:
+        self.purge()
+        marks = ",".join("?" for _ in key_ids)
+        with self._db.begin(False) as con:
+            rows = con.execute(
+                f"SELECT {_COLUMNS} FROM shadow_jobs WHERE key_id IN ({marks}) AND created_at >= ? ORDER BY created_at DESC, id",
+                (*key_ids, since),
+            ).fetchall()
+        return [self._row(row) for row in rows]
+
+
+class ShadowQueue:
+    """At most `workers` jobs run at once and at most `queue_max` are accepted and unfinished."""
+
+    def __init__(self, settings: ShadowSettings) -> None:
+        self._pool = ThreadPoolExecutor(max_workers=settings.workers, thread_name_prefix="shadow")
+        self._limit = settings.queue_max
+        self._lock = threading.Lock()
+        self.pending = 0
+
+    def reserve(self) -> bool:
+        with self._lock:
+            if self.pending >= self._limit:
+                return False
+            self.pending += 1
+            return True
+
+    def unreserve(self) -> None:
+        with self._lock:
+            self.pending -= 1
+
+    def submit(self, work: Callable[[], None]) -> None:
+        def run() -> None:
+            try:
+                work()
+            finally:
+                self.unreserve()
+
+        self._pool.submit(run)
+
+
+class ShadowIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    task: str = Field(min_length=1)
+    their_answer: str = Field(max_length=2000)
+    their_cost_usd: str | None = Field(default=None, pattern=r"^[0-9]{1,6}(\.[0-9]{1,12})?$")
+    task_class: str | None = Field(default=None, max_length=32)
+    id: str | None = Field(default=None, max_length=100, description="your own id for this item, to label it by later")
+
+
+class LabelIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: str = Field(min_length=1, max_length=2000, description="the reviewed correct answer")
+
+
+class ShadowAcceptedOut(BaseModel):
+    id: str
+    status: str
+    status_url: str
+    price: int = Field(description="micro-dollars held now, kept if the job completes")
+
+
+class ShadowOut(BaseModel):
+    id: str
+    external_id: str | None
+    status: str = Field(description="queued, running, done, failed, deleted or expired")
+    task_class: str
+    created_at: int
+    finished_at: int | None
+    expires_at: int
+    agree: bool | None = Field(description="our answer equals your system's (canonical forms)")
+    decided_by: str | None = Field(description="low_cost, mid, trusted or nobody")
+    price: int = Field(description="micro-dollars charged; 0 when the job ended with no answer")
+    their_cost_usd: float | None
+    their_answer: str | None
+    our_answer: str | None
+    label: str | None
+    labelled: bool
+    ours_correct: bool | None
+    theirs_correct: bool | None
+    receipt_id: str | None
+    settlement_ref: str | None = Field(description="the settled job's key (market mode)")
+    content_stored: bool
+    error: str | None
+
+
+class ShadowListOut(BaseModel):
+    shadow_jobs: list[ShadowOut]
+    since: int
+
+
+class ShadowDeletedOut(BaseModel):
+    id: str
+    status: str
+
+
+def public(row: ShadowRow) -> dict[str, Any]:
+    content = row.content or {}
+    return {
+        "id": row.id, "external_id": row.external_id, "status": row.status, "task_class": row.task_class,
+        "created_at": row.created_at, "finished_at": row.finished_at, "expires_at": row.expires_at,
+        "agree": row.agree, "decided_by": row.decided_by, "price": row.price_micro,
+        "their_cost_usd": None if row.their_cost_nano is None else row.their_cost_nano / 1e9,
+        "their_answer": content.get("their_answer"), "our_answer": content.get("our_answer"),
+        "label": content.get("label"), "labelled": row.labelled, "ours_correct": row.ours_correct,
+        "theirs_correct": row.theirs_correct, "receipt_id": row.receipt_id, "settlement_ref": row.settlement_ref,
+        "content_stored": row.content is not None, "error": row.error,
+    }  # fmt: skip
+
+
+def add_shadow_routes(
+    app: FastAPI,
+    *,
+    settings: ShadowSettings,
+    store: Store,
+    shadows: ShadowStore,
+    queue: ShadowQueue,
+    runner_for: Callable[[], Runner],
+    billing: Billing,
+    require_key: Callable[..., KeyRow],
+    require_account: Callable[..., KeyRow],
+    check_prompt: Callable[[str], None],
+    origin_for: Callable[[KeyRow, Hold], str],
+) -> None:
+    """`POST /v1/shadow` takes an API key only; reading, labelling and deleting results take an API key or a
+    session (`require_account`)."""
+    Key = Annotated[KeyRow, Depends(require_key)]
+    Account = Annotated[KeyRow, Depends(require_account)]
+    storage_off = "no shadow job is accepted: the service has no data key to seal its content with"
+
+    def work(shadow_id: str, prepared: Any, task: str, their_answer: str, task_class: str, hold: Hold, key: KeyRow) -> None:
+        shadows.running(shadow_id)
+        try:
+            run = runner_for().run(prepared, task, task_class, key.id, kind="shadow", origin=origin_for(key, hold))
+        except Exception as error:  # noqa: BLE001 - a background job must always leave a final status
+            billing.release(hold)
+            code = error.code if isinstance(error, ApiError) else type(error).__name__
+            shadows.finish(
+                shadow_id, status="failed", agree=None, decided_by="nobody", receipt_id=None, settlement_ref=None,
+                price=0, cost_nano=0, our_answer=None, error=code,
+            )  # fmt: skip
+            log(logger, "shadow_failed", shadow_id=shadow_id, key_id=key.id, error=code)
+            return
+        if run.completed:
+            billing.record(hold, run.receipt_id, run.decided_by, run.cost)
+            price = hold.price
+        else:
+            billing.release(hold)
+            price = 0
+        agree = same(run.answer, their_answer) if run.completed else False
+        shadows.finish(
+            shadow_id, status="done", agree=agree, decided_by=run.decided_by, receipt_id=run.receipt_id,
+            settlement_ref=run.cost.settlement_ref, price=price, cost_nano=run.cost.total_nano, our_answer=run.answer,
+        )  # fmt: skip
+        log(logger, "shadow_done", shadow_id=shadow_id, key_id=key.id, agree=agree, decided_by=run.decided_by)
+
+    @app.post("/v1/shadow", status_code=202, response_model=ShadowAcceptedOut)
+    def create_shadow(body: ShadowIn, key: Key) -> dict[str, Any]:
+        """Accepted at once; the checked job runs in the background and is billed when it completes."""
+        if not shadows.can_store:
+            raise ApiError(503, "shadow_storage_off", storage_off)
+        check_prompt(body.task)
+        if body.id is not None:
+            if not EXTERNAL_ID.fullmatch(body.id):
+                raise ApiError(422, "bad_id", "id may hold letters, digits and _ . : - only, up to 100 characters")
+            if shadows.external_taken(store.account_key_ids(key.id), body.id):
+                raise ApiError(409, "duplicate_id", "this account already sent a shadow job with that id")
+        prepared, task_class = runner_for().prepare(body.task, body.task_class, key.id)
+        their_cost = None if body.their_cost_usd is None else usd_to_nano(body.their_cost_usd)
+        if not queue.reserve():
+            raise ApiError(
+                429, "shadow_queue_full", "too many shadow jobs are waiting; this one was not accepted and nothing was charged",
+                retry_after=5,
+            )  # fmt: skip
+        try:
+            hold = billing.hold(key, task_class, "shadow")
+        except BaseException:
+            queue.unreserve()
+            raise
+        try:
+            shadow_id = shadows.create(
+                key.id, body.id, task_class, their_cost, hold.price, {"task": body.task, "their_answer": body.their_answer}
+            )
+        except BaseException:
+            queue.unreserve()
+            billing.release(hold)
+            raise
+        queue.submit(lambda: work(shadow_id, prepared, body.task, body.their_answer, task_class, hold, key))
+        log(logger, "shadow_queued", shadow_id=shadow_id, key_id=key.id)
+        return {"id": shadow_id, "status": "queued", "status_url": f"/v1/shadow/{shadow_id}", "price": hold.price}
+
+    def owned(ident: str, key: KeyRow) -> ShadowRow:
+        row = shadows.find(store.account_key_ids(key.id), ident)
+        if row is None:
+            raise ApiError(404, "not_found", "no such shadow job")
+        return row
+
+    @app.get("/v1/shadow", response_model=ShadowListOut)
+    def list_shadow(
+        key: Account, days: Annotated[int, Query(ge=1, le=365)] = 30, limit: Annotated[int, Query(ge=1, le=500)] = 100
+    ) -> dict[str, Any]:
+        """The account's shadow jobs of the last `days` days, newest first."""
+        since = store.now() - days * DAY
+        return {"shadow_jobs": [public(row) for row in shadows.rows(store.account_key_ids(key.id), since)[:limit]], "since": since}
+
+    @app.get("/v1/shadow/{shadow_id}", response_model=ShadowOut)
+    def get_shadow(shadow_id: str, key: Account) -> dict[str, Any]:
+        """One shadow job, by the service's id or your own `id`."""
+        return public(owned(shadow_id, key))
+
+    @app.post("/v1/shadow/{shadow_id}/label", response_model=ShadowOut)
+    def label_shadow(shadow_id: str, body: LabelIn, key: Account) -> dict[str, Any]:
+        """Attaches the reviewed correct answer; both sides are scored against it."""
+        row = shadows.label(owned(shadow_id, key).id, body.label)
+        log(logger, "shadow_labelled", shadow_id=row.id, key_id=key.id)
+        return public(row)
+
+    @app.delete("/v1/shadow/{shadow_id}", response_model=ShadowDeletedOut)
+    def delete_shadow(shadow_id: str, key: Account) -> dict[str, Any]:
+        """Removes the task, the answers and the label now. The counts stay."""
+        row = owned(shadow_id, key)
+        shadows.delete(row.id)
+        log(logger, "shadow_deleted", shadow_id=row.id, key_id=key.id)
+        return {"id": row.id, "status": "deleted"}

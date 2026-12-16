@@ -1,0 +1,20 @@
+# Disposable email domains refused at signup. One domain per line; subdomains are refused too.
+# Replace this list with VW_SIGNUP_DENYLIST_FILE.
+10minutemail.com
+dispostable.com
+emailondeck.com
+fakeinbox.com
+getnada.com
+guerrillamail.com
+maildrop.cc
+mailinator.com
+mailnesia.com
+mintemail.com
+mohmal.com
+sharklasers.com
+temp-mail.org
+tempmail.com
+tempmailo.com
+throwawaymail.com
+trashmail.com
+yopmail.com

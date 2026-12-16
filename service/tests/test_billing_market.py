@@ -1,0 +1,97 @@
+"""Per-job billing in market mode: every billed answer and shadow job is a real custodial market job (signed
+by the service's caller account, answered by the providers, settled by the relayer on the in-memory
+settlement contract). The job's settlement reference and its execution cost from the job's own books (the
+MPP payments providers reported for every attempt, the contract's fees, the gas estimate) are recorded beside
+its price; the admin report counts settlements. Offline: providers run on localhost with scripted access."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Iterator
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from market_harness import Market, running_market
+from test_market_api import AGREE, NOBODY, SPLIT_MID_WRONG, specs
+
+from vw_service.app import create_app
+from vw_service.config import BillingSettings
+from vw_service.market_api import MarketRuntime
+from vw_service.token_vault import TokenCipher
+
+PRICE, GAS = 50_000, 2_000_000  # 0.05 USD per job; 0.002 USD of gas per settlement
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> Iterator[Market]:
+    with running_market(tmp_path, specs(), task_classes=("arith", "trace")) as market:
+        settings = replace(market.settings, billing=BillingSettings(mode="per_job", job_price_micro=PRICE, gas_nano_per_job=GAS))
+        app = create_app(
+            settings, market=MarketRuntime(market.relayer, market.caller), store=market.store,
+            data_cipher=TokenCipher(bytes(range(32))), benchmark=None,
+        )  # fmt: skip
+        market.extra["client"] = TestClient(app)
+        market.extra["app"] = app
+        yield market
+
+
+def costs(world: Market) -> list[dict[str, Any]]:
+    with world.store.database.begin(False) as con:
+        rows = con.execute(
+            "SELECT receipt_id, kind, price_micro, model_nano, fee_micro, gas_nano, cost_nano, settlement_ref, attempts"
+            " FROM job_costs ORDER BY created_at"
+        ).fetchall()
+    keys = ("receipt_id", "kind", "price", "model_nano", "fee", "gas", "cost", "settlement_ref", "attempts")
+    return [dict(zip(keys, row, strict=True)) for row in rows]
+
+
+def test_a_billed_answer_is_a_settled_market_job_with_its_cost_recorded(world: Market) -> None:
+    client: TestClient = world.extra["client"]
+    key_id, raw = world.store.create_key("customer")
+    world.store.credit(key_id, 1_000_000, "test", funding="paid")
+    auth = {"Authorization": f"Bearer {raw}"}
+
+    answered = client.post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"}, headers=auth)
+    assert answered.status_code == 200, answered.text
+    body = answered.json()
+    assert body["answer"] == "42" and body["charged"] == PRICE and body["pricing"] == "per_job"
+    assert world.store.balance(key_id) == 1_000_000 - PRICE  # the customer pays the price, not the market's charge
+    split = client.post("/v1/answers", json={"prompt": SPLIT_MID_WRONG, "task_class": "arith"}, headers=auth).json()
+    assert split["answer"] == "42" and split["charged"] == PRICE and split["decided_by"] == "trusted"
+    nothing = client.post("/v1/answers", json={"prompt": NOBODY, "task_class": "arith"}, headers=auth).json()
+    assert nothing["charged"] == 0 and world.store.balance(key_id) == 1_000_000 - 2 * PRICE
+
+    rows = costs(world)
+    assert [row["receipt_id"] for row in rows] == [body["receipt_id"], split["receipt_id"]]
+    for row in rows:
+        # A settled job: its key on the settlement contract, the providers' reported MPP spend, the fee, the gas.
+        assert row["settlement_ref"] and str(row["settlement_ref"]).startswith("0x")
+        assert row["model_nano"] > 0 and row["fee"] > 0 and row["gas"] == GAS
+        assert row["cost"] == row["model_nano"] + row["fee"] * 1000 + row["gas"]
+
+    world.clock.advance(3_600)
+    world.relayer.flush()
+    report = world.extra["app"].state.billing.report(0)
+    assert report["totals"]["jobs"] == 2 and sum(report["settlement"].values()) == 2
+
+
+def test_a_shadow_job_runs_as_a_settled_market_job(world: Market) -> None:
+    client: TestClient = world.extra["client"]
+    key_id, raw = world.store.create_key("customer")
+    world.store.credit(key_id, 1_000_000, "test", funding="paid")
+    auth = {"Authorization": f"Bearer {raw}"}
+    accepted = client.post("/v1/shadow", json={"task": SPLIT_MID_WRONG, "their_answer": "41", "task_class": "arith"}, headers=auth)
+    assert accepted.status_code == 202, accepted.text
+    deadline = time.monotonic() + 30
+    while True:
+        done = client.get(accepted.json()["status_url"], headers=auth).json()
+        if done["status"] not in ("queued", "running") or time.monotonic() > deadline:
+            break
+        time.sleep(0.02)
+    assert done["status"] == "done" and done["agree"] is False and done["our_answer"] == "42"
+    assert done["receipt_id"] and done["settlement_ref"] and done["decided_by"] == "trusted"
+    row = costs(world)[0]
+    assert row["kind"] == "shadow" and row["settlement_ref"] == done["settlement_ref"] and row["model_nano"] > 0

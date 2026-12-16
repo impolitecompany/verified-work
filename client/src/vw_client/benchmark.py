@@ -1006,13 +1006,16 @@ def build_models(
     specs: Mapping[str, Mapping[str, Any]], task: Task, examples: Sequence[Example], *, base: Path | None = None,
     env: Mapping[str, str] | None = None, http: Any = None,
 ) -> dict[str, Model]:  # fmt: skip
-    """Models from their configuration. Kinds: `openai` (an OpenAI-compatible endpoint; the API key is read
-    from the environment variable named by `api_key_env` and from nowhere else) and `recorded` (a JSONL
-    file of `{id, output}` rows; `base` must be given). Any other access is passed to `Runner` directly."""
+    """Models from their configuration. Kinds: `mpp` (the default when `kind` is left out: the model is bought
+    per call over MPP from a directory service, configured exactly like a wrapped provider's `access` in
+    `vw_client.provider_cli`: `service`, `model`, `intent`, `max_tokens`, `payer_key_env` and the three spending
+    `limits`), `openai` (an OpenAI-compatible endpoint; the API key is read from the environment variable named
+    by `api_key_env` and from nowhere else) and `recorded` (a JSONL file of `{id, output}` rows; `base` must be
+    given). Any other access is passed to `Runner` directly."""
     env = os.environ if env is None else env
     models: dict[str, Model] = {}
     for name, spec in specs.items():
-        kind = str(spec.get("kind") or "")
+        kind = str(spec.get("kind") or "mpp")
         prices = (usd_to_nano(spec.get("input_usd_per_mtok", 0)), usd_to_nano(spec.get("output_usd_per_mtok", 0)))
         max_tokens = int(spec.get("max_tokens", 256))
         access: Access
@@ -1038,14 +1041,37 @@ def build_models(
                 outputs, in_nano_per_mtok=prices[0], out_nano_per_mtok=prices[1], tokens_out=int(spec.get("tokens_out", 40))
             )
             overhead = 0
+        elif kind == "mpp":
+            access, per_call = _mpp_access(name, spec, env)
+            overhead = 256
+            if prices == (0, 0) and not spec.get("per_call_usd"):
+                # Without posted token prices the ceiling is enforced from the most one call may be charged.
+                spec = {**spec, "per_call_usd": str(Decimal(per_call) / 1_000_000)}
         else:
-            raise BenchmarkError(f"model {name!r}: kind must be openai or recorded")
+            raise BenchmarkError(f"model {name!r}: kind must be mpp, openai or recorded")
         models[name] = Model(
             name=name, access=access, family=str(spec.get("family") or name), in_nano_per_mtok=prices[0],
             out_nano_per_mtok=prices[1], max_tokens=max_tokens, per_call_nano=usd_to_nano(spec.get("per_call_usd", 0)),
-            overhead_tokens=overhead, live=kind == "openai",
+            overhead_tokens=overhead, live=kind in ("openai", "mpp"),
         )  # fmt: skip
     return models
+
+
+def _mpp_access(name: str, spec: Mapping[str, Any], env: Mapping[str, str]) -> tuple[Access, int]:
+    """An MPP upstream built by the provider CLI's own `build_access`, and the per-call spending limit in base
+    units (6 decimals). Every payment goes through that access's spending gate and daily ledger."""
+    try:
+        from .provider_cli import ConfigError as AccessConfigError
+        from .provider_cli import build_access
+    except ImportError as error:  # pragma: no cover - the market and mpp extras are not installed
+        raise BenchmarkError(f"model {name!r}: MPP access needs the 'market' and 'mpp' extras ({error})") from None
+    config = {key: value for key, value in spec.items() if key not in ("kind", "family", "input_usd_per_mtok",
+              "output_usd_per_mtok", "per_call_usd", "tokens_out")}  # fmt: skip
+    try:
+        access, _, _ = build_access({**config, "kind": "mpp"}, env)
+    except (AccessConfigError, KeyError, ValueError) as error:
+        raise BenchmarkError(f"model {name!r}: {error}") from None
+    return access, int((spec.get("limits") or {}).get("per_call_max") or 0)
 
 
 def write_reports(report: Mapping[str, Any], out: Path) -> list[Path]:

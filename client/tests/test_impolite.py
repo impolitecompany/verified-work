@@ -1,0 +1,93 @@
+"""The SDK against a scripted transport: no network. Shadow calls never raise and overflow is counted."""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Mapping
+from pathlib import Path
+
+import pytest
+
+from vw_client import Impolite, ServiceError
+from vw_client.benchmark import BenchmarkError, Task, build_models
+
+
+class Scripted:
+    def __init__(self, status: int = 200, body: object = None, block: threading.Event | None = None) -> None:
+        self.status, self.body, self.block = status, body, block
+        self.requests: list[tuple[str, str, dict[str, object] | None, str]] = []
+
+    def __call__(self, method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float) -> tuple[int, bytes]:
+        if self.block is not None:
+            self.block.wait(5)
+        self.requests.append((method, url, None if body is None else json.loads(body), headers["Authorization"]))
+        return self.status, json.dumps(self.body if self.body is not None else {"ok": True}).encode()
+
+
+def test_answer_returns_the_body_and_raises_a_service_error() -> None:
+    transport = Scripted(body={"answer": "4", "charged": 20000})
+    client = Impolite("vwk_x", "https://svc.test/", transport=transport)
+    assert client.answer("2+2", task_class="arith")["answer"] == "4"
+    assert transport.requests[0][:3] == ("POST", "https://svc.test/v1/answers", {"prompt": "2+2", "task_class": "arith"})
+    assert transport.requests[0][3] == "Bearer vwk_x"
+    refused = Impolite("vwk_x", "https://svc.test", transport=Scripted(402, {"error": {"code": "credit_exhausted", "message": "m"}}))
+    with pytest.raises(ServiceError) as caught:
+        refused.answer("2+2")
+    assert caught.value.status == 402 and caught.value.code == "credit_exhausted"
+
+
+def test_shadow_is_fire_and_forget_and_never_raises() -> None:
+    transport = Scripted(500, {"error": {"code": "internal_error", "message": "x"}})
+    client = Impolite("vwk_x", "https://svc.test", transport=transport)
+    reference = client.shadow("task", "their", their_cost=0.004)
+    assert reference.startswith("sdk_") and client.flush(5)
+    assert client.stats == {"queued": 1, "sent": 0, "dropped": 0, "failed": 1}
+    sent = transport.requests[0][2]
+    assert sent == {"task": "task", "their_answer": "their", "id": reference, "their_cost_usd": "0.004"}
+
+    def unreachable(*_: object) -> tuple[int, bytes]:
+        raise OSError("down")
+
+    broken = Impolite("vwk_x", "https://svc.test", transport=unreachable)
+    broken.shadow("t", "a")
+    assert broken.flush(5) and broken.stats["failed"] == 1
+    broken.close()
+    broken.shadow("t", "a")  # after close: dropped, not raised
+    assert broken.stats["dropped"] == 1
+
+
+def test_a_full_queue_drops_and_counts() -> None:
+    gate = threading.Event()
+    transport = Scripted(block=gate)
+    client = Impolite("vwk_x", "https://svc.test", queue_size=2, transport=transport)
+    for _ in range(6):
+        client.shadow("t", "a")
+    # One item may already be in the worker's hands; the queue holds two; the rest are dropped.
+    assert client.stats["dropped"] >= 3 and client.stats["queued"] + client.stats["dropped"] == 6
+    gate.set()
+    assert client.flush(5) and client.stats["sent"] == client.stats["queued"]
+    client.close()
+
+
+def test_label_and_benchmark() -> None:
+    transport = Scripted(body={"id": "shd_1", "status": "done", "status_url": "/v1/benchmarks/b"})
+    client = Impolite("vwk_x", "https://svc.test", transport=transport)
+    assert client.label("sdk_1", "4") is not None
+    assert transport.requests[-1][:3] == ("POST", "https://svc.test/v1/shadow/sdk_1/label", {"label": "4"})
+    assert Impolite("k", "https://svc.test", transport=Scripted(404, {"error": {"code": "not_found"}})).label("x", "y") is None
+    done = client.benchmark({"instruction": "i"}, [{"input": "a", "label": "b"}], wait=True, poll_seconds=0)
+    assert done["status"] == "done" and transport.requests[-1][:2] == ("GET", "https://svc.test/v1/benchmarks/b")
+
+
+def test_benchmark_models_default_to_mpp_access(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = json.loads((Path(__file__).parents[1] / "examples/benchmark-config.mpp.example.json").read_text())
+    task = Task(name="p", instruction="p", field="p", answer_format="", rule="exact")
+    monkeypatch.delenv("TEMPO_PRIVATE_KEY", raising=False)
+    with pytest.raises(BenchmarkError, match="TEMPO_PRIVATE_KEY"):
+        build_models(config["models"], task, [], env={})
+    monkeypatch.setenv("TEMPO_PRIVATE_KEY", "0x" + "11" * 32)  # a throwaway key: nothing is paid in this test
+    models = build_models({name: {k: v for k, v in spec.items() if k != "kind"} for name, spec in config["models"].items()}, task, [])
+    assert {type(model.access).__name__ for model in models.values()} == {"MppAccess"}
+    # Without posted token prices the ceiling counts each call at its per-call limit (20000 base units).
+    assert all(model.live and model.per_call_nano == 20_000_000 for model in models.values())

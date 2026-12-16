@@ -52,7 +52,7 @@ from vw_client.benchmark import (
 from vw_client.benchmark_report import render_html, render_markdown
 
 from .config import BenchmarkSettings, ConfigError, micro_to_usd_str
-from .db import Database
+from .db import Database, add_missing_columns
 from .errors import ApiError
 from .logs import log
 from .mpp_gateway import MppGateway, Paid, failed_after_payment
@@ -82,6 +82,12 @@ CREATE TABLE IF NOT EXISTS benchmarks (
     access_hash TEXT
 )
 """
+MIGRATIONS = (
+    # 1: a free run (price 0), counted against the account's free runs and the daily ceiling of free runs.
+    ("benchmarks", "free", "BIGINT NOT NULL DEFAULT 0"),
+    # The inference budget of the run, nano-dollars: what a free run counts against the daily ceiling while open.
+    ("benchmarks", "ceiling_nano", "BIGINT NOT NULL DEFAULT 0"),
+)
 # What a buyer who paid with an MPP credential reads and deletes the benchmark with: a secret for this one
 # benchmark, kept only as its SHA-256. It is not an API key: nothing else in the service accepts it.
 ACCESS_TOKEN_PREFIX = "vwb_"
@@ -138,6 +144,7 @@ class BenchmarkStore:
                 con.execute("ALTER TABLE benchmarks ADD COLUMN IF NOT EXISTS access_hash TEXT")
             elif not any(str(column[1]) == "access_hash" for column in con.execute("PRAGMA table_info(benchmarks)").fetchall()):
                 con.execute("ALTER TABLE benchmarks ADD COLUMN access_hash TEXT")
+        add_missing_columns(self._db, MIGRATIONS)
         self.purge()
 
     @property
@@ -188,6 +195,48 @@ class BenchmarkStore:
                 ),
             )
         return benchmark_id
+
+    def create_free(
+        self, key_id: int, account_keys: Sequence[int], examples_total: int, ceiling_nano: int, runs_allowed: int,
+        daily_cap_nano: int,
+    ) -> tuple[str | None, str]:  # fmt: skip
+        """A free benchmark, or (None, reason): "runs_used" when the account (all its keys together) has had
+        `runs_allowed` runs that did not fail, "daily_cap" when this run's whole budget does not fit in what is
+        left today of `daily_cap_nano` for all free runs together. A run under way counts with its whole budget,
+        a finished one with what it spent; both checks and the insert are one transaction."""
+        self.purge()
+        benchmark_id = "bench_" + secrets.token_urlsafe(16)
+        now = self._now()
+        marks = ",".join("?" for _ in account_keys)
+        with self._db.begin(True) as con:
+            used = con.execute(
+                f"SELECT COUNT(*) FROM benchmarks WHERE free = 1 AND status != 'failed' AND key_id IN ({marks})",
+                tuple(account_keys),
+            ).fetchone()
+            if int(used[0]) >= runs_allowed:
+                return None, "runs_used"
+            today = con.execute(
+                "SELECT COALESCE(SUM(CASE WHEN status IN ('queued', 'running') THEN ceiling_nano ELSE spent_nano END), 0)"
+                " FROM benchmarks WHERE free = 1 AND created_at >= ?",
+                (now - now % DAY,),
+            ).fetchone()
+            if int(today[0]) + ceiling_nano > daily_cap_nano:
+                return None, "daily_cap"
+            con.execute(
+                "INSERT INTO benchmarks (id, key_id, status, examples_total, created_at, expires_at, stored, paid, free,"
+                " ceiling_nano) VALUES (?, ?, 'queued', ?, ?, ?, ?, 0, 1, ?)",
+                (benchmark_id, key_id, examples_total, now, now + self._retention * DAY, self.stored, ceiling_nano),
+            )
+        return benchmark_id, ""
+
+    def free_runs_used(self, account_keys: Sequence[int]) -> int:
+        marks = ",".join("?" for _ in account_keys)
+        with self._db.begin(False) as con:
+            row = con.execute(
+                f"SELECT COUNT(*) FROM benchmarks WHERE free = 1 AND status != 'failed' AND key_id IN ({marks})",
+                tuple(account_keys),
+            ).fetchone()
+        return int(row[0])
 
     def progress(self, benchmark_id: str, done: int) -> None:
         with self._db.begin(True) as con:
@@ -286,6 +335,28 @@ class BenchmarkStore:
             ).fetchall()
         return [(str(r[0]), int(r[1]), str(r[2]), int(r[3]), bool(r[4]), int(r[5])) for r in rows]
 
+    def for_keys(self, key_ids: Sequence[int], limit: int = 100) -> list[dict[str, Any]]:
+        """The benchmarks of these keys, newest first, without their reports."""
+        self.purge()
+        marks = ",".join("?" for _ in key_ids)
+        with self._db.begin(False) as con:
+            rows = con.execute(
+                "SELECT id, key_id, status, examples_total, examples_done, created_at, finished_at, expires_at, paid, free,"
+                f" report IS NOT NULL FROM benchmarks WHERE key_id IN ({marks}) ORDER BY created_at DESC, id LIMIT ?",
+                (*key_ids, limit),
+            ).fetchall()
+        now = self._now()
+        return [
+            {
+                "id": str(r[0]), "key_id": int(r[1]), "status": "expired" if str(r[2]) == "done" and int(r[7]) <= now else str(r[2]),
+                "examples_total": int(r[3]), "examples_done": int(r[4]), "created_at": int(r[5]),
+                "finished_at": None if r[6] is None else int(r[6]), "expires_at": int(r[7]), "paid": bool(r[8]),
+                "free": bool(r[9]), "report_available": bool(r[10]) and int(r[7]) > now,
+                "status_url": f"/v1/benchmarks/{r[0]}",
+            }
+            for r in rows
+        ]  # fmt: skip
+
     def stats(self) -> dict[str, Any]:
         """Runs under the origin `benchmark`. Unpaid runs are the operator's cost, not customer traffic."""
         self.purge()
@@ -294,6 +365,9 @@ class BenchmarkStore:
                 "SELECT paid, COUNT(*), COALESCE(SUM(examples_done), 0), COALESCE(SUM(spent_nano), 0) FROM benchmarks"
                 " WHERE status != 'failed' GROUP BY paid"
             ).fetchall()
+            free = con.execute(
+                "SELECT COUNT(*), COALESCE(SUM(spent_nano), 0) FROM benchmarks WHERE status != 'failed' AND free = 1"
+            ).fetchone()
         by_paid = {bool(row[0]): (int(row[1]), int(row[2]), int(row[3])) for row in rows}
         unpaid, paid = by_paid.get(False, (0, 0, 0)), by_paid.get(True, (0, 0, 0))
         return {
@@ -301,6 +375,7 @@ class BenchmarkStore:
             "note": "benchmark runs are counted here and in no job count; a run is customer traffic only once it is paid",
             "unpaid": {"runs": unpaid[0], "examples": unpaid[1], "model_spend_usd": usd(unpaid[2])},
             "paid": {"runs": paid[0], "examples": paid[1], "model_spend_usd": usd(paid[2])},
+            "free": {"runs": int(free[0]), "model_spend_usd": usd(int(free[1]))},
         }
 
 
@@ -317,9 +392,21 @@ class BenchmarkSetup:
     cipher: TokenCipher | None = None
 
 
+def data_cipher_from_env(settings: BenchmarkSettings, env: Mapping[str, str] | None = None) -> TokenCipher | None:
+    """The data key (`VW_BENCHMARK_DATA_KEY`), which seals benchmark reports, shadow job content and account
+    addresses; None when it is not set."""
+    env = os.environ if env is None else env
+    raw_key = env.get(settings.data_key_env, "") if settings.data_key_env else ""
+    try:
+        return TokenCipher.from_text(raw_key) if raw_key else None
+    except TokenKeyError as error:
+        raise ConfigError(f"{settings.data_key_env}: {error}") from None
+
+
 def setup_from_env(settings: BenchmarkSettings, env: Mapping[str, str] | None = None) -> BenchmarkSetup | None:
-    """The setup named by `VW_BENCHMARK_CONFIG`, or None when benchmarks are not configured. Only
-    OpenAI-compatible models are accepted; their keys are read from the variables the file names."""
+    """The setup named by `VW_BENCHMARK_CONFIG`, or None when benchmarks are not configured. Models are bought
+    over MPP (the default kind, configured like a wrapped provider's access) or called at an OpenAI-compatible
+    endpoint; keys are read from the variables the file names. Recorded models are refused here."""
     env = os.environ if env is None else env
     raw_key = env.get(settings.data_key_env, "") if settings.data_key_env else ""
     try:
@@ -370,6 +457,25 @@ class BenchmarkExampleIn(BaseModel):
     current: str | None = Field(default=None, max_length=500)
     severity: str | None = Field(default=None, max_length=20)
     exclude: str | None = Field(default=None, max_length=120)
+
+
+class BenchmarkSummaryOut(BaseModel):
+    id: str
+    key_id: int
+    status: str = Field(description="queued, running, done, failed, deleted or expired")
+    examples_total: int
+    examples_done: int
+    created_at: int
+    finished_at: int | None
+    expires_at: int
+    paid: bool
+    free: bool
+    report_available: bool
+    status_url: str
+
+
+class BenchmarkListOut(BaseModel):
+    benchmarks: list[BenchmarkSummaryOut]
 
 
 class BenchmarkRequest(BaseModel):
@@ -423,6 +529,7 @@ def add_benchmark_routes(
     gateway: MppGateway | None = None,
     require_reader: Callable[..., KeyRow | str] | None = None,
     paid_operations: dict[str, Callable[[], dict[str, Any] | None]] | None = None,
+    account_keys: Callable[[int], list[int]] | None = None,
 ) -> Callable[[], dict[str, Any]]:
     """Registers the benchmark routes (every mode) and returns the function that describes the offer for
     `/v1/info`. `live_terms` gives (fee_bps, flat_fee_units, source) read from the settlement contract; in
@@ -491,13 +598,27 @@ def add_benchmark_routes(
             return None
         return None
 
+    def keys_of(key_id: int) -> list[int]:
+        return account_keys(key_id) if account_keys is not None else [key_id]
+
     def info() -> dict[str, Any]:
+        free_terms = (
+            {
+                "runs_per_account": settings.free_runs_per_account,
+                "daily_ceiling_usd": usd(settings.free_daily_spend_nano),
+                "when_the_ceiling_is_reached": "new free runs are refused with 429 free_benchmark_capacity until the "
+                "next UTC day; runs already accepted finish",
+            }
+            if settings.free
+            else None
+        )
         return {
+            "free": free_terms,
             "available": setup is not None and store.can_store,
             "unavailable_reason": None if setup is not None and store.can_store else "not configured" if setup is None else storage_off,
             "contract_terms": current_terms(),
             "price_usd": micro_to_usd_str(settings.price_micro),
-            "payment": (
+            "payment": "free: no payment" if settings.free else (
                 "an MPP credential (POST without an API key answers 402 with the challenge), or an API key and an "
                 "invoice from the operator, who then marks the run paid by hand"
                 if mpp_on
@@ -574,6 +695,27 @@ def add_benchmark_routes(
             except Exception as error:  # noqa: BLE001 - the payment was taken: say what is owed
                 row = gateway.owe_refund(paid, f"the benchmark could not be queued ({type(error).__name__})")
                 return failed_after_payment(paid, row, "benchmark_failed_after_payment", "The benchmark could not be queued.")
+        elif settings.free:
+            key_id = key.id
+            benchmark_id, refusal = store.create_free(
+                key_id, keys_of(key_id), len(examples), ceiling, settings.free_runs_per_account,
+                settings.free_daily_spend_nano,
+            )  # fmt: skip
+            if refusal == "runs_used":
+                raise ApiError(
+                    402, "free_benchmarks_used",
+                    f"this account has used its {settings.free_runs_per_account} free benchmarks; run the checked "
+                    "pipeline on live traffic with POST /v1/shadow instead",
+                    runs_allowed=settings.free_runs_per_account,
+                )  # fmt: skip
+            if refusal == "daily_cap":
+                now = clock()
+                raise ApiError(
+                    429, "free_benchmark_capacity",
+                    "today's capacity for free benchmarks is used up; nothing was queued. Send the same request again "
+                    "after the next UTC midnight",
+                    retry_after=DAY - now % DAY,
+                )  # fmt: skip
         else:
             key_id = key.id
             benchmark_id = store.create(key_id, len(examples), settings.unpaid_per_key)
@@ -596,8 +738,10 @@ def add_benchmark_routes(
             "id": benchmark_id, "status": "queued", "examples_total": len(examples), "excluded": len(excluded),
             "budget_usd": usd(ceiling), "price_usd": micro_to_usd_str(settings.price_micro), "paid": paid is not None,
             "status_url": f"/v1/benchmarks/{benchmark_id}", "report_stored": store.stored,
-            "retention_days": settings.retention_days,
+            "retention_days": settings.retention_days, "free": settings.free and paid is None,
         }  # fmt: skip
+        if settings.free and key is not None:
+            queued["free_runs_left"] = max(0, settings.free_runs_per_account - store.free_runs_used(keys_of(key.id)))
         if paid is None:
             return queued
         assert gateway is not None
@@ -611,12 +755,19 @@ def add_benchmark_routes(
         }
         return paid.receipt(JSONResponse(queued, status_code=202))
 
+    Account = Annotated[KeyRow, Depends(require_key)]
+
+    @app.get("/v1/benchmarks", response_model=BenchmarkListOut)
+    def list_benchmarks(key: Account, limit: Annotated[int, Query(ge=1, le=500)] = 100) -> dict[str, Any]:
+        """The account's benchmarks, newest first, without reports (API key or session)."""
+        return {"benchmarks": store.for_keys(keys_of(key.id), limit)}
+
     def owned(benchmark_id: str, reader: KeyRow | str) -> BenchmarkRow:
         row = store.get(benchmark_id)
         if isinstance(reader, str):
             allowed = row is not None and row.opened_by(reader)
         else:
-            allowed = row is not None and row.key_id != NO_KEY and row.key_id == reader.id
+            allowed = row is not None and row.key_id != NO_KEY and row.key_id in keys_of(reader.id)
         if row is None or not allowed:
             raise ApiError(404, "not_found", "no such benchmark")
         return row

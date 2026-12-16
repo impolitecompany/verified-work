@@ -1,0 +1,86 @@
+{
+ "note": "Example for a live run with every model bought per call over MPP (the default model kind), configured like a wrapped provider's access in vw_client.provider_cli. The payer key is read from the environment variable named by payer_key_env; limits are base units of the 6-decimal payment token. Without posted token prices the spending ceiling counts every call at its per_call_max.",
+ "ceiling_usd": "2.00",
+ "current": {
+  "cost_usd_per_call": null
+ },
+ "contract": {
+  "fee_bps": 200,
+  "flat_fee_units": 500,
+  "token_decimals": 6,
+  "gas_per_job": 102970,
+  "base_fee_wei": 600000000,
+  "source": "WorkSettlement proxy 0x109dfe04AADf891C3F3445C5395B5577c0b58aAd on Tempo testnet (chain 42431), read 2026-12-15; read feeBps() and flatFee() again before relying on them"
+ },
+ "models": {
+  "low_a": {
+   "kind": "mpp",
+   "service": "openrouter",
+   "model": "openai/gpt-oss-120b",
+   "intent": "charge",
+   "max_tokens": 1024,
+   "payer_key_env": "TEMPO_PRIVATE_KEY",
+   "limits": {
+    "daily_cap": 2000000,
+    "per_call_max": 20000,
+    "session_deposit_cap": 1000000
+   },
+   "family": "openai"
+  },
+  "low_b": {
+   "kind": "mpp",
+   "service": "openrouter",
+   "model": "google/gemma-3-27b-it",
+   "intent": "charge",
+   "max_tokens": 1024,
+   "payer_key_env": "TEMPO_PRIVATE_KEY",
+   "limits": {
+    "daily_cap": 2000000,
+    "per_call_max": 20000,
+    "session_deposit_cap": 1000000
+   },
+   "family": "google"
+  },
+  "mid": {
+   "kind": "mpp",
+   "service": "openrouter",
+   "model": "anthropic/claude-haiku-5.5",
+   "intent": "charge",
+   "max_tokens": 1024,
+   "payer_key_env": "TEMPO_PRIVATE_KEY",
+   "limits": {
+    "daily_cap": 2000000,
+    "per_call_max": 20000,
+    "session_deposit_cap": 1000000
+   },
+   "family": "anthropic"
+  },
+  "trusted": {
+   "kind": "mpp",
+   "service": "openrouter",
+   "model": "anthropic/claude-sonnet-5.5",
+   "intent": "charge",
+   "max_tokens": 1024,
+   "payer_key_env": "TEMPO_PRIVATE_KEY",
+   "limits": {
+    "daily_cap": 2000000,
+    "per_call_max": 20000,
+    "session_deposit_cap": 1000000
+   },
+   "family": "anthropic"
+  }
+ },
+ "arms": {
+  "cheap_alone": "low_a",
+  "checked": {
+   "low_cost": [
+    "low_a",
+    "low_b"
+   ],
+   "mid": "mid",
+   "trusted": "trusted"
+  },
+  "expensive_alone": "trusted"
+ },
+ "retries": 1
+}

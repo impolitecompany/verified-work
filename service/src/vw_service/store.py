@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from .db import Connection, Database, open_database
+from .db import Connection, Database, add_missing_columns, open_database
 
 KEY_PREFIX = "vwk_"
 DAY = 86_400
@@ -101,8 +101,32 @@ CREATE TABLE IF NOT EXISTS spend (
     nano BIGINT NOT NULL,
     PRIMARY KEY (day, bucket)
 );
+CREATE TABLE IF NOT EXISTS accounts (
+    id {serial},
+    email_key TEXT NOT NULL UNIQUE,
+    contact TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    wallet_key_id BIGINT,
+    last_grant_micro BIGINT NOT NULL DEFAULT 0,
+    low_notified_at BIGINT,
+    exhausted_notified_at BIGINT
+)
 """
 EVIDENCE_TABLES = ("evidence_pairs", "evidence_providers", "evidence_days")
+# Columns added after the tables first shipped; added at startup to a database that lacks them. Append only.
+MIGRATIONS = (
+    # The account a key belongs to (NULL: a key the operator made with the admin CLI, its own wallet).
+    ("keys", "account_id", "BIGINT"),
+    # The part of balance_micro that is trial credit. Always 0 <= trial_micro <= balance_micro.
+    ("keys", "trial_micro", "BIGINT NOT NULL DEFAULT 0"),
+    # Credits: 'trial' (a trial grant), 'paid' (credit bought), NULL (money given back: a release or refund).
+    ("ledger", "funding", "TEXT"),
+    # The signed part of the entry that moved trial credit.
+    ("ledger", "trial_micro", "BIGINT NOT NULL DEFAULT 0"),
+    # A credit that gives back (part of) an earlier debit names that debit's reference here.
+    ("ledger", "source", "TEXT"),
+)
+TRIAL_SPEND_BUCKET = "trial_credit"  # trial credit spent per UTC day, all accounts together (nano-dollars)
 
 
 def hash_key(raw_key: str) -> str:
@@ -116,10 +140,20 @@ def subject_for_ip(ip: str) -> str:
 
 @dataclass(frozen=True)
 class KeyRow:
+    """`balance_micro` and `trial_micro` are those of the key's wallet: the account's balance for a key that
+    belongs to an account (all its keys share one balance), else the key's own."""
+
     id: int
     label: str
     created_at: int
     balance_micro: int
+    account_id: int | None = None
+    trial_micro: int = 0
+    wallet_id: int = 0
+
+    @property
+    def paid_micro(self) -> int:
+        return self.balance_micro - self.trial_micro
 
 
 @dataclass(frozen=True)
@@ -146,6 +180,7 @@ class Store:
             for statement in SCHEMA.format(serial=self._db.serial).split(";"):
                 if statement.strip():
                     con.execute(statement)
+        self.migrated = add_missing_columns(self._db, MIGRATIONS)
 
     @property
     def database(self) -> Database:
@@ -172,42 +207,53 @@ class Store:
 
     # ---- keys --------------------------------------------------------------------------
 
-    def create_key(self, label: str) -> tuple[int, str]:
+    def create_key(self, label: str, account_id: int | None = None) -> tuple[int, str]:
         """Returns (key id, raw key). The raw key is shown once and never stored; only its SHA-256 is."""
-        raw_key = KEY_PREFIX + secrets.token_urlsafe(32)
         with self._db.begin(True) as con:
-            row = con.execute(
-                "INSERT INTO keys (key_hash, label, created_at) VALUES (?, ?, ?) RETURNING id",
-                (hash_key(raw_key), label, self.now()),
-            ).fetchone()
+            return self.create_key_in(con, label, account_id)
+
+    def create_key_in(self, con: Connection, label: str, account_id: int | None = None) -> tuple[int, str]:
+        """`create_key` inside a transaction the caller holds."""
+        raw_key = KEY_PREFIX + secrets.token_urlsafe(32)
+        row = con.execute(
+            "INSERT INTO keys (key_hash, label, created_at, account_id) VALUES (?, ?, ?, ?) RETURNING id",
+            (hash_key(raw_key), label, self.now(), account_id),
+        ).fetchone()
         return int(row[0]), raw_key
+
+    _KEY_COLUMNS = (
+        "SELECT k.id, k.label, k.created_at, w.balance_micro, k.account_id, w.trial_micro, w.id, k.key_hash, k.revoked_at"
+        " FROM keys k LEFT JOIN accounts a ON a.id = k.account_id"
+        " JOIN keys w ON w.id = COALESCE(a.wallet_key_id, k.id)"
+    )
+
+    @staticmethod
+    def _key_row(row: Any) -> KeyRow:
+        return KeyRow(
+            int(row[0]), str(row[1]), int(row[2]), int(row[3]), None if row[4] is None else int(row[4]), int(row[5]),
+            int(row[6]),
+        )  # fmt: skip
 
     def find_key(self, raw_key: str) -> KeyRow | None:
         """Lookup by hash. The secret is never compared byte by byte against stored secrets."""
         digest = hash_key(raw_key)
         with self._db.begin(False) as con:
-            row = con.execute(
-                "SELECT id, label, created_at, balance_micro, key_hash FROM keys"
-                " WHERE key_hash = ? AND revoked_at IS NULL",
-                (digest,),
-            ).fetchone()
-        if row is None or not hmac.compare_digest(str(row[4]), digest):
+            row = con.execute(self._KEY_COLUMNS + " WHERE k.key_hash = ? AND k.revoked_at IS NULL", (digest,)).fetchone()
+        if row is None or not hmac.compare_digest(str(row[7]), digest):
             return None
-        return KeyRow(int(row[0]), str(row[1]), int(row[2]), int(row[3]))
+        return self._key_row(row)
 
     def get_key(self, key_id: int) -> KeyRow | None:
         with self._db.begin(False) as con:
-            row = con.execute(
-                "SELECT id, label, created_at, balance_micro FROM keys WHERE id = ?", (key_id,)
-            ).fetchone()
-        return None if row is None else KeyRow(int(row[0]), str(row[1]), int(row[2]), int(row[3]))
+            row = con.execute(self._KEY_COLUMNS + " WHERE k.id = ?", (key_id,)).fetchone()
+        return None if row is None else self._key_row(row)
 
-    def list_keys(self) -> list[tuple[KeyRow, bool]]:
+    def list_keys(self, account_id: int | None = None) -> list[tuple[KeyRow, bool]]:
+        """Every key (or an account's keys), with whether it is revoked."""
+        where, params = ("", ()) if account_id is None else (" WHERE k.account_id = ?", (account_id,))
         with self._db.begin(False) as con:
-            rows = con.execute(
-                "SELECT id, label, created_at, balance_micro, revoked_at FROM keys ORDER BY id"
-            ).fetchall()
-        return [(KeyRow(int(r[0]), str(r[1]), int(r[2]), int(r[3])), r[4] is not None) for r in rows]
+            rows = con.execute(self._KEY_COLUMNS + where + " ORDER BY k.id", params).fetchall()
+        return [(self._key_row(r), r[8] is not None) for r in rows]
 
     def revoke_key(self, key_id: int) -> bool:
         with self._db.begin(True) as con:
@@ -216,43 +262,123 @@ class Store:
             )
             return cursor.rowcount == 1
 
-    # ---- ledger ------------------------------------------------------------------------
+    def account_key_ids(self, key_id: int) -> list[int]:
+        """Every key of the account `key_id` belongs to (revoked ones too); just `key_id` for a key of no account."""
+        with self._db.begin(False) as con:
+            rows = con.execute(
+                "SELECT o.id FROM keys k JOIN keys o ON o.account_id = k.account_id WHERE k.id = ? AND k.account_id IS NOT NULL",
+                (key_id,),
+            ).fetchall()
+        return sorted({int(r[0]) for r in rows} | {key_id})
 
-    def credit(self, key_id: int, amount_micro: int, reference: str) -> int:
-        """Adds credit and returns the new balance. Raises KeyError for an unknown key."""
-        with self._db.begin(True) as con:
-            self.credit_in(con, key_id, amount_micro, reference)
-            row = con.execute("SELECT balance_micro FROM keys WHERE id = ?", (key_id,)).fetchone()
+    # ---- ledger ------------------------------------------------------------------------
+    #
+    # A key's money lives in its wallet: the account's wallet key for a key of an account, else the key itself.
+    # Every ledger row is written against the wallet. Trial credit is tracked as a part of the balance
+    # (`keys.trial_micro`) and spent first; a credit that gives back an earlier debit (`source`) restores the
+    # trial part that debit took, so a released hold returns trial credit as trial credit.
+
+    def wallet_in(self, con: Connection, key_id: int) -> int:
+        row = con.execute(
+            "SELECT COALESCE(a.wallet_key_id, k.id) FROM keys k LEFT JOIN accounts a ON a.id = k.account_id WHERE k.id = ?",
+            (key_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(key_id)
         return int(row[0])
 
-    def credit_in(self, con: Connection, key_id: int, amount_micro: int, reference: str) -> None:
+    def credit(
+        self, key_id: int, amount_micro: int, reference: str, *, funding: str | None = None, source: str | None = None
+    ) -> int:
+        """Adds credit and returns the new balance. Raises KeyError for an unknown key. `funding` is "trial" or
+        "paid" for new money and None for money given back; `source` names the debit being given back."""
+        with self._db.begin(True) as con:
+            wallet = self.credit_in(con, key_id, amount_micro, reference, funding=funding, source=source)
+            row = con.execute("SELECT balance_micro FROM keys WHERE id = ?", (wallet,)).fetchone()
+        return int(row[0])
+
+    def credit_in(
+        self, con: Connection, key_id: int, amount_micro: int, reference: str, *, funding: str | None = None,
+        source: str | None = None,
+    ) -> int:  # fmt: skip
         """`credit` inside a transaction the caller holds, so that the credit and whatever it belongs to
-        (a job marked rejected, say) are written together or not at all."""
+        (a job marked rejected, say) are written together or not at all. Returns the wallet's id."""
         if amount_micro <= 0:
             raise ValueError("credit must be a positive integer of micro-dollars")
-        cursor = con.execute("UPDATE keys SET balance_micro = balance_micro + ? WHERE id = ?", (amount_micro, key_id))
+        if funding not in (None, "trial", "paid"):
+            raise ValueError("funding must be 'trial', 'paid' or None")
+        wallet = self.wallet_in(con, key_id)
+        trial = amount_micro if funding == "trial" else 0
+        if source is not None and funding is None:
+            taken, given = con.execute(
+                "SELECT COALESCE(-SUM(CASE WHEN kind = 'debit' AND reference = ? THEN trial_micro END), 0),"
+                " COALESCE(SUM(CASE WHEN kind = 'credit' AND source = ? THEN trial_micro END), 0)"
+                " FROM ledger WHERE key_id = ?",
+                (source, source, wallet),
+            ).fetchone()
+            trial = max(0, min(amount_micro, int(taken) - int(given)))
+            if trial:
+                # Trial credit given back was never really spent today.
+                con.execute(
+                    "UPDATE spend SET nano = CASE WHEN nano > ? THEN nano - ? ELSE 0 END WHERE day = ? AND bucket = ?",
+                    (trial * 1000, trial * 1000, self.today(), TRIAL_SPEND_BUCKET),
+                )
+        cursor = con.execute(
+            "UPDATE keys SET balance_micro = balance_micro + ?, trial_micro = trial_micro + ? WHERE id = ?",
+            (amount_micro, trial, wallet),
+        )
         if cursor.rowcount != 1:
             raise KeyError(key_id)
         con.execute(
-            "INSERT INTO ledger (key_id, kind, amount_micro, reference, created_at) VALUES (?, 'credit', ?, ?, ?)",
-            (key_id, amount_micro, reference, self.now()),
+            "INSERT INTO ledger (key_id, kind, amount_micro, reference, created_at, funding, trial_micro, source)"
+            " VALUES (?, 'credit', ?, ?, ?, ?, ?, ?)",
+            (wallet, amount_micro, reference, self.now(), funding, trial, source),
         )
+        if funding is not None:
+            # New money: the credit notices start over, measured against this grant.
+            con.execute(
+                "UPDATE accounts SET last_grant_micro = ?, low_notified_at = NULL, exhausted_notified_at = NULL"
+                " WHERE wallet_key_id = ?",
+                (amount_micro, wallet),
+            )
+        return wallet
 
-    def debit(self, key_id: int, amount_micro: int, reference: str) -> bool:
-        """Takes `amount_micro` if the balance covers it, in one transaction. False (nothing changed) if not."""
+    def debit(self, key_id: int, amount_micro: int, reference: str, *, trial_daily_cap_micro: int | None = None) -> bool:
+        """Takes `amount_micro` if the balance covers it, in one transaction. False (nothing changed) if not.
+        Trial credit is spent first; with `trial_daily_cap_micro`, only as much trial credit as is left of that
+        cap today (all wallets together) may be spent, and the rest must be paid credit."""
         if amount_micro <= 0:
             raise ValueError("debit must be a positive integer of micro-dollars")
         with self._db.begin(True) as con:
-            cursor = con.execute(
-                "UPDATE keys SET balance_micro = balance_micro - ? WHERE id = ? AND balance_micro >= ?",
-                (amount_micro, key_id, amount_micro),
-            )
-            if cursor.rowcount != 1:
+            wallet = self.wallet_in(con, key_id)
+            balance, trial = (int(v) for v in con.execute(
+                "SELECT balance_micro, trial_micro FROM keys WHERE id = ?", (wallet,)
+            ).fetchone())  # fmt: skip
+            usable_trial = trial
+            if trial_daily_cap_micro is not None:
+                spent = con.execute(
+                    "SELECT nano FROM spend WHERE day = ? AND bucket = ?", (self.today(), TRIAL_SPEND_BUCKET)
+                ).fetchone()
+                left = trial_daily_cap_micro - (0 if spent is None else int(spent[0]) // 1000)
+                usable_trial = max(0, min(trial, left))
+            from_trial = min(usable_trial, amount_micro)
+            if balance - trial < amount_micro - from_trial:
                 return False
             con.execute(
-                "INSERT INTO ledger (key_id, kind, amount_micro, reference, created_at) VALUES (?, 'debit', ?, ?, ?)",
-                (key_id, -amount_micro, reference, self.now()),
+                "UPDATE keys SET balance_micro = balance_micro - ?, trial_micro = trial_micro - ? WHERE id = ?",
+                (amount_micro, from_trial, wallet),
             )
+            con.execute(
+                "INSERT INTO ledger (key_id, kind, amount_micro, reference, created_at, trial_micro)"
+                " VALUES (?, 'debit', ?, ?, ?, ?)",
+                (wallet, -amount_micro, reference, self.now(), -from_trial),
+            )
+            if from_trial:
+                con.execute(
+                    "INSERT INTO spend (day, bucket, nano) VALUES (?, ?, ?)"
+                    " ON CONFLICT (day, bucket) DO UPDATE SET nano = spend.nano + excluded.nano",
+                    (self.today(), TRIAL_SPEND_BUCKET, from_trial * 1000),
+                )
         return True
 
     def balance(self, key_id: int) -> int:
@@ -262,21 +388,51 @@ class Store:
         return row.balance_micro
 
     def ledger_entries(self, key_id: int) -> list[tuple[str, int, str]]:
-        """(kind, signed amount, reference), oldest first."""
+        """(kind, signed amount, reference) of the key's wallet, oldest first."""
         with self._db.begin(False) as con:
+            wallet = self.wallet_in(con, key_id)
             rows = con.execute(
-                "SELECT kind, amount_micro, reference FROM ledger WHERE key_id = ? ORDER BY id", (key_id,)
+                "SELECT kind, amount_micro, reference FROM ledger WHERE key_id = ? ORDER BY id", (wallet,)
             ).fetchall()
         return [(str(r[0]), int(r[1]), str(r[2])) for r in rows]
 
+    def ledger_detail(self, key_id: int) -> list[dict[str, Any]]:
+        """Every row of the key's wallet with its funding, trial part and time, oldest first."""
+        with self._db.begin(False) as con:
+            wallet = self.wallet_in(con, key_id)
+            rows = con.execute(
+                "SELECT kind, amount_micro, reference, created_at, funding, trial_micro, source FROM ledger"
+                " WHERE key_id = ? ORDER BY id",
+                (wallet,),
+            ).fetchall()
+        return [
+            {
+                "kind": str(r[0]), "amount": int(r[1]), "reference": str(r[2]), "created_at": int(r[3]),
+                "funding": None if r[4] is None else str(r[4]), "trial": int(r[5]), "source": None if r[6] is None else str(r[6]),
+            }
+            for r in rows
+        ]  # fmt: skip
+
+    def spent_since(self, key_id: int, since: int) -> tuple[int, int]:
+        """(net micro-dollars spent, of which trial) by the key's wallet since `since`: debits less money given back."""
+        with self._db.begin(False) as con:
+            wallet = self.wallet_in(con, key_id)
+            row = con.execute(
+                "SELECT COALESCE(-SUM(amount_micro), 0), COALESCE(-SUM(trial_micro), 0) FROM ledger"
+                " WHERE key_id = ? AND created_at >= ? AND (kind = 'debit' OR funding IS NULL)",
+                (wallet, since),
+            ).fetchone()
+        return max(0, int(row[0])), max(0, int(row[1]))
+
     def usage(self, key_id: int) -> dict[str, Any]:
         with self._db.begin(False) as con:
+            wallet = self.wallet_in(con, key_id)
             credited, debited, baselines = con.execute(
                 "SELECT COALESCE(SUM(CASE WHEN kind = 'credit' THEN amount_micro END), 0),"
                 " COALESCE(-SUM(CASE WHEN kind = 'debit' THEN amount_micro END), 0),"
                 " COALESCE(-SUM(CASE WHEN kind = 'debit' AND reference LIKE 'baseline:%' THEN amount_micro END), 0)"
                 " FROM ledger WHERE key_id = ?",
-                (key_id,),
+                (wallet,),
             ).fetchone()
             by_status = con.execute(
                 "SELECT status, COUNT(*) FROM receipts WHERE key_id = ? GROUP BY status", (key_id,)
@@ -289,6 +445,17 @@ class Store:
             "charged_total": int(debited),
             "baseline_charged_total": int(baselines),
         }
+
+    def grants(self, key_id: int) -> dict[str, int]:
+        """Credit granted to the key's wallet, trial and paid apart (ledger entry types 'trial' and 'paid')."""
+        with self._db.begin(False) as con:
+            wallet = self.wallet_in(con, key_id)
+            trial, paid = con.execute(
+                "SELECT COALESCE(SUM(CASE WHEN funding = 'trial' THEN amount_micro END), 0),"
+                " COALESCE(SUM(CASE WHEN funding = 'paid' THEN amount_micro END), 0) FROM ledger WHERE key_id = ?",
+                (wallet,),
+            ).fetchone()
+        return {"trial": int(trial), "paid": int(paid)}
 
     # ---- receipts ----------------------------------------------------------------------
 

@@ -177,6 +177,7 @@ class MarketResult:
     charged: int
     lines: list[dict[str, Any]]
     decided_by: str = "nobody"  # low_cost | mid | trusted | nobody: the rung whose answer is the final one
+    attempts: list[str] = field(default_factory=list)  # receipt ids of every attempt of the request, this one last
 
 
 ENDPOINT_UNUSABLE = (
@@ -237,6 +238,9 @@ class Relayer:
         self._admitted_budget: dict[Address, int] = {}
         self._admitted_keys: set[bytes] = set()
         self._quotes: dict[tuple[str, str], Quote] = {}
+        # Set by the app when keyed jobs are billed per job: gives a rejected job's price back, in the transaction
+        # that marks it rejected. Returns False for a receipt that was not billed that way.
+        self.refund_hook: Callable[[Connection, str], bool] | None = None
         # (caller, spec hash) -> when first noted, and the low-cost providers known to have no answer for it.
         self._no_answer: dict[tuple[Address, bytes], tuple[int, set[Address]]] = {}
         self._unsigned: dict[Address, list[int]] = {}  # caller -> times of prepared proposals not yet signed
@@ -882,18 +886,23 @@ class Relayer:
 
     def answer_custodial(
         self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,
-        train: bool = False,
+        train: bool = False, debit: bool = True,
     ) -> MarketResult:  # fmt: skip
         """A request paid from an API key's credit. The service signs the job authorization with a
         caller key it holds: custodial. The key is debited `budget` before any provider works and gets
         back whatever the job does not charge, so two requests can never spend the same credit."""
         hold = f"hold:{secrets.token_urlsafe(9)}"
-        if key_id is not None and not self.store.debit(key_id, budget, hold):
+        if not debit:
+            key_id_to_debit = None  # billed per job by the caller of this method (billing.py)
+        else:
+            key_id_to_debit = key_id
+        if key_id_to_debit is not None and not self.store.debit(key_id_to_debit, budget, hold):
             raise ApiError(
                 402, "insufficient_credit", "the key's credit does not cover this job's budget",
-                required=budget, balance=self.store.balance(key_id),
+                required=budget, balance=self.store.balance(key_id_to_debit),
             )  # fmt: skip
         result: MarketResult | None = None
+        attempts: list[str] = []
         try:
             failed: set[Address] = set()
             # A job in which a provider did not commit cannot settle: propose again. A provider that declined
@@ -903,14 +912,16 @@ class Relayer:
                 auth = proposal.authorization
                 signature = signer.sign_digest(self.domain.digest(auth.job_key()))
                 result = self.run(prompt, task_class, auth, signature, origin=origin, custody="custodial", key_id=key_id)
+                attempts.append(result.receipt_id)
                 if result.settlement_status != "abandoned":
                     break
                 failed |= set(result.attempt.failed)
         finally:
             charged = result.charged if result is not None else 0
-            if key_id is not None and budget > charged:
-                self.store.credit(key_id, budget - charged, f"release:{hold}")
+            if key_id_to_debit is not None and budget > charged:
+                self.store.credit(key_id_to_debit, budget - charged, f"release:{hold}", source=hold)
         assert result is not None
+        result.attempts = attempts
         self._finish(result, prompt, key_id, train=train and origin == "third_party")
         return result
 
@@ -1272,6 +1283,8 @@ class Relayer:
             return []
 
         def refund(con: Connection, job: QueuedJob) -> None:
+            if self.refund_hook is not None and self.refund_hook(con, job.receipt_id):
+                return  # billed per job: the price comes back (billing.py)
             debited = job.charged - job.absorbed  # what the key paid for this job
             if job.key_id is not None and debited > 0:
                 self.store.credit_in(con, job.key_id, debited, f"refund:{job.receipt_id}")

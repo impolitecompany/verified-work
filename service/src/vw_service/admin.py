@@ -1,7 +1,10 @@
-"""Operator CLI. Stands in for signup and checkout, neither of which is built.
+"""Operator CLI: keys, paid credit (checkout is not built), benchmarks, payments, billing, the market.
 
     python -m vw_service.admin create-key --label X
-    python -m vw_service.admin add-credit --key-id N --usd 5
+    python -m vw_service.admin add-credit --key-id N --usd 5      # paid credit (manual invoicing); or --account-id N
+    python -m vw_service.admin list-accounts                # id, keys, balance (trial and paid), last grant
+    python -m vw_service.admin billing-report [--days 30]   # price against execution cost, over-price jobs, settlement
+    python -m vw_service.admin dashboard --account-id N [--days 30]   # the customer's dashboard, with our cost
     python -m vw_service.admin list-keys
     python -m vw_service.admin revoke-key --key-id N
     python -m vw_service.admin list-benchmarks              # id, key, status, examples done, paid or unpaid
@@ -50,10 +53,18 @@ def main(argv: list[str]) -> int:
     create = commands.add_parser("create-key", help="create an API key; the key is printed once")
     create.add_argument("--label", required=True)
     credit = commands.add_parser("add-credit", help="manual credit, standing in for checkout")
-    credit.add_argument("--key-id", type=int, required=True)
+    credit_target = credit.add_mutually_exclusive_group(required=True)
+    credit_target.add_argument("--key-id", type=int)
+    credit_target.add_argument("--account-id", type=int)
     credit.add_argument("--usd", required=True, help="decimal USD, at most 6 decimal places")
     credit.add_argument("--note", default="")
     commands.add_parser("list-keys")
+    commands.add_parser("list-accounts")
+    report = commands.add_parser("billing-report", help="price against execution cost per kind and class, and over-price jobs")
+    report.add_argument("--days", type=int, default=30)
+    board = commands.add_parser("dashboard", help="an account's dashboard as JSON, with our execution cost")
+    board.add_argument("--account-id", type=int, required=True)
+    board.add_argument("--days", type=int, default=30, choices=(7, 30))
     revoke = commands.add_parser("revoke-key")
     revoke.add_argument("--key-id", type=int, required=True)
     commands.add_parser("list-benchmarks")
@@ -99,21 +110,53 @@ def main(argv: list[str]) -> int:
         print(f"api_key: {raw_key}")
         print("Store the key now. Only its SHA-256 hash is kept; it cannot be shown again.")
     elif args.command == "add-credit":
+        credit_key: int | None = args.key_id if args.account_id is None else wallet_of(store, args.account_id)
+        if credit_key is None:
+            print(f"error: no account {args.account_id}", file=sys.stderr)
+            return 2
         try:
             amount = usd_to_micro(args.usd)
-            grant = ManualPayments(store).add_credit(args.key_id, amount, args.note)
+            grant = ManualPayments(store).add_credit(credit_key, amount, args.note)
         except ConfigError as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
         except (KeyError, ValueError):
-            print(f"error: no key {args.key_id}, or the amount is not above zero", file=sys.stderr)
+            print(f"error: no key {credit_key}, or the amount is not above zero", file=sys.stderr)
             return 2
-        print(f"credited {micro_to_usd_str(grant.amount_micro)} USD to key {grant.key_id}")
+        print(f"credited {micro_to_usd_str(grant.amount_micro)} USD of paid credit to key {grant.key_id}")
         print(f"balance: {micro_to_usd_str(grant.balance_micro)} USD ({grant.balance_micro} micro-dollars)")
     elif args.command == "list-keys":
         for key, revoked in store.list_keys():
             state = "revoked" if revoked else "active"
             print(f"{key.id}\t{state}\t{micro_to_usd_str(key.balance_micro)}\t{key.label}")
+    elif args.command == "list-accounts":
+        with store.database.begin(False) as con:
+            rows = con.execute("SELECT id, wallet_key_id, last_grant_micro, created_at FROM accounts ORDER BY id").fetchall()
+        for account_id, wallet, last_grant, created in rows:
+            keys = store.list_keys(int(account_id))
+            active = sum(1 for _, revoked in keys if not revoked)
+            current = store.get_key(int(wallet)) if wallet is not None else None
+            balance = f"{micro_to_usd_str(current.balance_micro)}\ttrial={micro_to_usd_str(current.trial_micro)}" if current else "-"
+            print(f"{account_id}\tkeys={active}/{len(keys)}\t{balance}\tlast_grant={micro_to_usd_str(int(last_grant))}\tcreated_at={created}")
+    elif args.command == "billing-report":
+        from .billing import Billing
+        from .config import SignupSettings
+        from .mailer import NullMailer
+
+        billing = Billing(Settings.from_env({}).billing, SignupSettings(), store, NullMailer())
+        print(json.dumps(billing.report(store.now() - args.days * 86_400), indent=1))
+    elif args.command == "dashboard":
+        from .benchmarks import data_cipher_from_env
+        from .dashboard import dashboard_data
+        from .shadow import ShadowStore
+
+        wallet = wallet_of(store, args.account_id)
+        owner = store.get_key(wallet) if wallet is not None else None
+        if owner is None:
+            print(f"error: no account {args.account_id}", file=sys.stderr)
+            return 2
+        shadows = ShadowStore(store, data_cipher_from_env(BenchmarkSettings()), 30, fresh=False)
+        print(json.dumps(dashboard_data(store, shadows, owner, args.days, include_cost=True), indent=1))
     elif args.command in ("list-benchmarks", "mark-benchmark-paid"):
         from .benchmarks import BenchmarkStore
 
@@ -155,6 +198,12 @@ def main(argv: list[str]) -> int:
     else:
         return market_command(args, store)
     return 0
+
+
+def wallet_of(store: Store, account_id: int) -> int | None:
+    with store.database.begin(False) as con:
+        row = con.execute("SELECT wallet_key_id FROM accounts WHERE id = ?", (account_id,)).fetchone()
+    return None if row is None or row[0] is None else int(row[0])
 
 
 def market_command(args: argparse.Namespace, store: Store) -> int:

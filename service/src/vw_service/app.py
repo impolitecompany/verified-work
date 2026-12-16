@@ -22,17 +22,26 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from vw_client.canonical import canonical
 
 from . import __version__
-from .benchmarks import ACCESS_TOKEN_PREFIX, BenchmarkSetup, add_benchmark_routes, setup_from_env
+from .accounts import Accounts, add_account_routes
+from .benchmarks import ACCESS_TOKEN_PREFIX, BenchmarkSetup, add_benchmark_routes, data_cipher_from_env, setup_from_env
+from .billing import Billing, Hold
+from .checked import CheckedRun, MarketRunner, PipelineRunner, Runner
 from .config import TASK_CLASS_PATTERN, Settings, micro_to_usd_str, nano_to_usd
+from .dashboard import add_dashboard_routes
 from .discovery import PaymentInfo, install_discovery
 from .errors import ApiError, error_body
 from .evaluations import EvalItem, item_reservation, new_evaluation_id, run_evaluation
 from .logs import configure, log
+from .mailer import Mailer, mailer_from
 from .market_api import MarketRuntime, add_market_routes, build_market
 from .mpp_gateway import MppGateway, add_payment_routes
 from .pipeline import JobReport, Pipeline
 from .providers import LiveProviders, Providers, ProvidersUnavailable, RecordedProviders
+from .sessions import COOKIE as SESSION_COOKIE
+from .sessions import Sessions, add_session_routes, origin_of
+from .shadow import ShadowQueue, ShadowStore, add_shadow_routes
 from .store import DAY, KeyRow, Store, subject_for_ip
+from .token_vault import TokenCipher
 
 logger = logging.getLogger("vw_service")
 MINUTE = 60
@@ -55,6 +64,24 @@ class EvaluationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     items: list[EvalItemIn]
     task_class: str | None = Field(default=None, pattern=TASK_CLASS_PATTERN)
+
+
+class LedgerEntryOut(BaseModel):
+    kind: str = Field(description="credit or debit")
+    amount: int = Field(description="signed micro-dollars")
+    reference: str
+    created_at: int
+    funding: str | None = Field(description="trial or paid for granted credit; null for a debit or money given back")
+    trial: int = Field(description="the signed part that moved trial credit")
+    source: str | None = Field(description="for money given back: the debit it gives back")
+
+
+class LedgerOut(BaseModel):
+    balance: int
+    trial: int
+    paid: int
+    unit: str
+    entries: list[LedgerEntryOut]
 
 
 class Envelope:
@@ -139,9 +166,12 @@ def create_app(
     store: Store | None = None,
     benchmark: BenchmarkSetup | None = _DEFAULT,
     payments: MppGateway | None = _DEFAULT,
+    mailer: Mailer | None = None,
+    data_cipher: TokenCipher | None = _DEFAULT,
+    runner: Runner | None = None,
 ) -> FastAPI:
-    """`providers`, `rng`, `market`, `store`, `benchmark` and `payments` are injection points for tests; by
-    default all follow `settings`."""
+    """`providers`, `rng`, `market`, `store`, `benchmark`, `payments`, `mailer`, `data_cipher` and `runner` are
+    injection points for tests; by default all follow `settings`."""
     configure()
     settings = settings or Settings.from_env(os.environ)
     store = store or Store(settings.database)
@@ -171,13 +201,52 @@ def create_app(
     app.state.store = store
     app.state.pipeline = pipeline
     if settings.cors_origins:
+        # Only the listed frontend origins, and credentials (the session cookie) only for them: an unlisted
+        # origin gets no CORS headers, so a browser lets it read nothing.
         app.add_middleware(
             CORSMiddleware,
             allow_origins=list(settings.cors_origins),
-            allow_methods=["GET", "POST"],
-            allow_headers=["Authorization", "Content-Type"],
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "DELETE"],
+            allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
         )
     app.add_middleware(Envelope, max_body_bytes=settings.max_body_bytes)
+
+    # ---- accounts, billing, shadow jobs ------------------------------------------------------
+    # The data key seals benchmark reports, shadow job content and account addresses.
+    if data_cipher is _DEFAULT:
+        data_cipher = benchmark.cipher if isinstance(benchmark, BenchmarkSetup) else data_cipher_from_env(settings.benchmark)
+    mailer = mailer or mailer_from(settings.signup)
+    billing = Billing(settings.billing, settings.signup, store, mailer)
+    accounts = Accounts(settings.signup, store, mailer, data_cipher)
+    own_origins = tuple(origin_of(url) for url in (settings.signup.public_url, settings.signup.frontend_url) if url)
+    sessions = Sessions(
+        store, settings.signup.session_seconds, settings.signup.link_seconds, secure=True,
+        allowed_origins=(*settings.cors_origins, *own_origins),
+    )  # fmt: skip
+    app.state.sessions = sessions
+    shadows = ShadowStore(store, data_cipher, settings.shadow.retention_days)
+    shadow_queue = ShadowQueue(settings.shadow)
+    app.state.billing, app.state.accounts, app.state.shadows, app.state.shadow_queue = billing, accounts, shadows, shadow_queue
+    app.state.mailer = mailer
+    gas = settings.billing.gas_nano_per_job
+
+    def runner_for() -> Runner:
+        if runner is not None:
+            return runner
+        if market is not None:
+            return MarketRunner(market, settings, gas)
+        return PipelineRunner(pipeline, gas)
+
+    def origin_for(key: KeyRow, hold: Hold) -> str:
+        """Market origin of a billed job: the operator's own keys, jobs paid wholly from trial credit (the
+        operator's money), or third-party traffic."""
+        if settings.market is not None and key.id in settings.market.operator_key_ids:
+            return "operator"
+        return "trial" if hold.trial >= hold.price else "third_party"
+
+    if market is not None and settings.billing.per_job:
+        market.relayer.refund_hook = billing.refund_rejected_in
 
     # ---- errors ------------------------------------------------------------------------
 
@@ -242,6 +311,7 @@ def create_app(
         key = store.find_key(raw_key.strip()) if scheme.lower() == "bearer" and raw_key.strip() else None
         if key is None:
             raise ApiError(401, "invalid_api_key", "the API key is not valid")
+        request.state.key_id = key.id
         if not store.window_hit("key", str(key.id), MINUTE, settings.rate_per_key_per_minute):
             raise ApiError(429, "rate_limited", "too many requests for this key", retry_after=_seconds_left(MINUTE))
         return key
@@ -255,6 +325,21 @@ def create_app(
             raise ApiError(401, "missing_api_key", "send the API key as 'Authorization: Bearer <key>'")
         return key
 
+    def require_account(request: Request, subject: Annotated[str, Depends(limit_ip)]) -> KeyRow:
+        """Account-scoped endpoints: an API key, or a signed-in session (whose account acts through its wallet
+        key; a cookie-authenticated change must pass the CSRF check). Job endpoints never use this."""
+        if request.headers.get("authorization"):
+            return require_key(request, subject)
+        key = sessions.principal(request)
+        if key is None:
+            raise ApiError(401, "missing_api_key", "send the API key as 'Authorization: Bearer <key>', or sign in")
+        return key
+
+    def optional_account(request: Request, subject: Annotated[str, Depends(limit_ip)]) -> KeyRow | None:
+        if request.headers.get("authorization"):
+            return _key_from(request)
+        return sessions.principal(request)
+
     def require_benchmark_reader(request: Request, subject: Annotated[str, Depends(limit_ip)]) -> KeyRow | str:
         """For reading or deleting one benchmark only: an API key, or that benchmark's access token (returned
         as it was sent, for the route to compare with the hash on the benchmark's row). No other route uses
@@ -262,11 +347,12 @@ def create_app(
         scheme, _, value = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() == "bearer" and value.strip().startswith(ACCESS_TOKEN_PREFIX):
             return value.strip()
-        return require_key(request, subject)
+        return require_account(request, subject)
 
     IpSubject = Annotated[str, Depends(limit_ip)]
     Key = Annotated[KeyRow, Depends(require_key)]
     MaybeKey = Annotated[KeyRow | None, Depends(optional_key)]
+    Account = Annotated[KeyRow, Depends(require_account)]
 
     def check_prompt(prompt: str, field: str = "prompt") -> None:
         if len(prompt) > settings.max_prompt_chars:
@@ -335,6 +421,66 @@ def create_app(
             model_cost_nano=report.model_cost_nano,
         )
 
+    def run_billed(key: KeyRow, prompt: str, task_class: str | None, kind: str = "answer") -> tuple[CheckedRun, Hold]:
+        """One job billed per job: held, run through the service's checked path, then kept or given back."""
+        job_runner = runner_for()
+        prepared, resolved = job_runner.prepare(prompt, task_class, key.id)
+        holder: dict[str, Hold] = {}
+
+        def run() -> CheckedRun:
+            return job_runner.run(prepared, prompt, resolved, key.id, kind=kind, origin=origin_for(key, holder["hold"]))
+
+        hold = billing.hold(key, resolved, kind)
+        holder["hold"] = hold
+        try:
+            result = run()
+        except BaseException:
+            billing.release(hold)
+            raise
+        if result.completed:
+            billing.record(hold, result.receipt_id, result.decided_by, result.cost)
+        else:
+            billing.release(hold)
+        return result, hold
+
+    def metered(body: dict[str, Any], run: CheckedRun, hold: Hold) -> dict[str, Any]:
+        """The customer's view of a job billed per job: what it was charged, never what it cost to run."""
+        price = hold.price if run.completed else 0
+        shown = {k: v for k, v in body.items() if k not in ("fee", "flat_fee", "model_cost_usd", "baseline")}
+        shown["providers"] = [{k: v for k, v in line.items() if k not in ("paid", "charged")} for line in body.get("providers", [])]
+        current = store.get_key(hold.key_id)
+        return shown | {
+            "charged": price, "price": hold.price, "pricing": "per_job", "decided_by": run.decided_by,
+            "balance": current.balance_micro if current else None,
+        }
+
+    def start_session(account_id: int) -> tuple[Callable[[Any], None], dict[str, Any]]:
+        cookie, session = sessions.start(account_id)
+        return (lambda response: sessions.set_cookie(response, cookie)), {
+            "csrf_token": session.csrf_token, "session_expires_at": session.expires_at,
+        }
+
+    add_account_routes(
+        app, accounts=accounts, store=store, limit_ip=limit_ip, require_account=require_account, start_session=start_session
+    )
+    if settings.signup.enabled:
+        add_session_routes(
+            app, sessions=sessions, accounts=accounts, store=store, limit_ip=limit_ip, link_base=settings.signup.frontend_url
+        )
+    add_shadow_routes(
+        app, settings=settings.shadow, store=store, shadows=shadows, queue=shadow_queue, runner_for=runner_for,
+        billing=billing, require_key=require_key, require_account=require_account, check_prompt=check_prompt,
+        origin_for=origin_for,
+    )  # fmt: skip
+
+    def key_from_text(raw: str) -> KeyRow | None:
+        return store.find_key(raw)
+
+    add_dashboard_routes(
+        app, store=store, shadows=shadows, recent=settings.shadow.recent_changed, require_account=require_account,
+        limit_ip=limit_ip, key_from_text=key_from_text, session_cookie=SESSION_COOKIE,
+    )  # fmt: skip
+
     # ---- routes ------------------------------------------------------------------------
 
     def route(method: str, path: str, **options: Any) -> Callable[[Handler], Handler]:
@@ -359,9 +505,10 @@ def create_app(
     paid_operations: dict[str, PaymentInfo] = {}
     benchmark_info = add_benchmark_routes(
         app, settings=settings.benchmark, database=store.database, clock=store.now,
-        setup=setup_from_env(settings.benchmark) if benchmark is _DEFAULT else benchmark, require_key=require_key,
+        setup=setup_from_env(settings.benchmark) if benchmark is _DEFAULT else benchmark, require_key=require_account,
         max_input_chars=settings.max_prompt_chars, live_terms=contract_terms if market is not None else None,
-        optional_key=optional_key, gateway=gateway, require_reader=require_benchmark_reader, paid_operations=paid_operations,
+        optional_key=optional_account, gateway=gateway, require_reader=require_benchmark_reader, paid_operations=paid_operations,
+        account_keys=store.account_key_ids,
     )  # fmt: skip
     add_payment_routes(app, gateway, limit_ip)
     if gateway is not None:
@@ -375,6 +522,7 @@ def create_app(
             app, settings=settings, store=store, runtime=market, limit_ip=limit_ip, optional_key=optional_key,
             check_prompt=check_prompt, take_trial_runs=take_trial_runs, request_id=_request_id,
             benchmark_info=benchmark_info, gateway=gateway, paid_operations=paid_operations,
+            billed=run_billed if settings.billing.per_job else None, metered=metered,
         )  # fmt: skip
 
     @app.get("/healthz")
@@ -439,6 +587,10 @@ def create_app(
     @route("post", "/v1/answers")
     def answers(request: Request, body: AnswerRequest, key: Key) -> dict[str, Any]:
         check_prompt(body.prompt)
+        if settings.billing.per_job:
+            run, hold = run_billed(key, body.prompt, body.task_class)
+            log_job(request, run.raw, key.id)
+            return metered(answer_body(run.raw), run, hold)
         pipeline.task_class_for(body.task_class)
         calls = pipeline.begin(body.prompt, key.id)
         # The only route whose jobs add to the shared selection statistics.
@@ -557,6 +709,14 @@ def create_app(
         if found is None:
             raise ApiError(404, "not_found", "no such receipt")
         _owned(found[0], key, "receipt")
+        with store.database.begin(False) as con:
+            priced = con.execute("SELECT price_micro FROM job_costs WHERE receipt_id = ?", (receipt_id,)).fetchone()
+        if priced is not None:
+            # Billed per job: the customer sees the price, not the execution cost.
+            hidden = ("fee", "flat_fee", "model_cost_usd", "baseline", "budget", "refund", "caller")
+            body = {k: v for k, v in found[1].items() if k not in hidden}
+            body["providers"] = [{k: v for k, v in line.items() if k not in ("paid", "charged", "upstream")} for line in body.get("providers", [])]
+            return body | {"charged": int(priced[0]), "pricing": "per_job"}
         if market is not None:
             # What proves the receipt on-chain: job keys, channel, settlement batch and transaction, upstream payments.
             # For a job paid with an MPP credential: that payment, and any refund owed for it.
@@ -567,8 +727,20 @@ def create_app(
             }
         return found[1]
 
+    @app.get("/v1/ledger", response_model=LedgerOut)
+    def ledger(key: Account, limit: Annotated[int, Query(ge=1, le=1000)] = 200) -> dict[str, Any]:
+        """The account's credit ledger, newest first: grants (`funding` trial or paid), job debits, holds given
+        back. API key or session."""
+        current = store.get_key(key.id)
+        assert current is not None
+        entries = list(reversed(store.ledger_detail(key.id)))[:limit]
+        return {
+            "balance": current.balance_micro, "trial": current.trial_micro, "paid": current.paid_micro,
+            "unit": "micro-dollars (1 USD = 1000000)", "entries": entries,
+        }
+
     @app.get("/v1/account")
-    def account(key: Key) -> dict[str, Any]:
+    def account(key: Account) -> dict[str, Any]:
         current = store.get_key(key.id)
         assert current is not None
         return {
@@ -579,6 +751,18 @@ def create_app(
             "balance_usd": micro_to_usd_str(current.balance_micro),
             "unit": "micro-dollars (1 USD = 1000000)",
             "usage": store.usage(current.id),
+            "account_id": current.account_id,
+            "credit": {
+                "trial": current.trial_micro,
+                "paid": current.paid_micro,
+                "granted": store.grants(current.id),
+            },
+            "pricing": {
+                "billing": settings.billing.mode,
+                "job_price": settings.billing.job_price_micro,
+                "class_prices": dict(settings.billing.class_prices),
+                "shadow_price": settings.billing.price(settings.task_classes[0], "shadow"),
+            },
         }
 
     install_discovery(app, paid_operations, ["ai", "compute"] if in_market else ["ai"])
