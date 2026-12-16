@@ -19,6 +19,8 @@ job count, and split into unpaid and paid. `paid` is set by the operator (`admin
 No `from __future__ import annotations` here, for the reason given in `app.py`.
 """
 
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -29,8 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Query
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi import BackgroundTasks, Depends, FastAPI, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 from vw_client.benchmark import (
     MAX_EXAMPLES,
@@ -53,6 +55,7 @@ from .config import BenchmarkSettings, ConfigError, micro_to_usd_str
 from .db import Database
 from .errors import ApiError
 from .logs import log
+from .mpp_gateway import MppGateway, Paid, failed_after_payment
 from .store import DAY, KeyRow
 from .token_vault import TokenCipher, TokenKeyError, is_sealed
 
@@ -75,9 +78,20 @@ CREATE TABLE IF NOT EXISTS benchmarks (
     spent_nano BIGINT NOT NULL DEFAULT 0,
     stored TEXT NOT NULL,
     report TEXT,
-    error TEXT
+    error TEXT,
+    access_hash TEXT
 )
 """
+# What a buyer who paid with an MPP credential reads and deletes the benchmark with: a secret for this one
+# benchmark, kept only as its SHA-256. It is not an API key: nothing else in the service accepts it.
+ACCESS_TOKEN_PREFIX = "vwb_"
+NO_KEY = 0  # key_id of a benchmark that belongs to no API key (no key has this id)
+
+
+def new_access_token() -> tuple[str, str]:
+    """(the token, shown once; its hash, stored)."""
+    token = ACCESS_TOKEN_PREFIX + secrets.token_urlsafe(32)
+    return token, hashlib.sha256(token.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -94,6 +108,13 @@ class BenchmarkRow:
     stored: str  # "encrypted"
     report: dict[str, Any] | None
     error: str | None
+    access_hash: str | None = None
+
+    def opened_by(self, token: str) -> bool:
+        """Whether `token` is this benchmark's access token."""
+        if self.access_hash is None or not token.startswith(ACCESS_TOKEN_PREFIX):
+            return False
+        return hmac.compare_digest(self.access_hash, hashlib.sha256(token.encode()).hexdigest())
 
 
 class BenchmarkStore:
@@ -112,6 +133,11 @@ class BenchmarkStore:
                     " WHERE status IN ('queued', 'running')",
                     (self._now(),),
                 )
+            # A table made before access tokens existed gets the column.
+            if self._db.kind == "postgres":
+                con.execute("ALTER TABLE benchmarks ADD COLUMN IF NOT EXISTS access_hash TEXT")
+            elif not any(str(column[1]) == "access_hash" for column in con.execute("PRAGMA table_info(benchmarks)").fetchall()):
+                con.execute("ALTER TABLE benchmarks ADD COLUMN access_hash TEXT")
         self.purge()
 
     @property
@@ -137,8 +163,12 @@ class BenchmarkStore:
         threading.Thread(target=loop, daemon=True, name="benchmark-retention").start()
         return stop
 
-    def create(self, key_id: int, examples_total: int, unpaid_limit: int) -> str | None:
-        """A new benchmark, or None when the key already has `unpaid_limit` unpaid ones within the retention period."""
+    def create(
+        self, key_id: int, examples_total: int, unpaid_limit: int, paid: bool = False, access_hash: str | None = None
+    ) -> str | None:
+        """A new benchmark, or None when the key already has `unpaid_limit` unpaid ones within the retention
+        period. `paid`: the payment was verified before this call (an MPP credential), so no limit applies;
+        such a benchmark belongs to no key (`NO_KEY`) and is read with the token whose hash is `access_hash`."""
         self.purge()
         benchmark_id = "bench_" + secrets.token_urlsafe(16)
         now = self._now()
@@ -147,12 +177,15 @@ class BenchmarkStore:
                 "SELECT COUNT(*) FROM benchmarks WHERE key_id = ? AND paid = 0 AND status != 'failed' AND created_at > ?",
                 (key_id, now - self._retention * DAY),
             ).fetchone()
-            if int(unpaid[0]) >= unpaid_limit:
+            if not paid and int(unpaid[0]) >= unpaid_limit:
                 return None
             con.execute(
-                "INSERT INTO benchmarks (id, key_id, status, examples_total, created_at, expires_at, stored)"
-                " VALUES (?, ?, 'queued', ?, ?, ?, ?)",
-                (benchmark_id, key_id, examples_total, now, now + self._retention * DAY, self.stored),
+                "INSERT INTO benchmarks (id, key_id, status, examples_total, created_at, expires_at, stored, paid, paid_at,"
+                " access_hash) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    benchmark_id, key_id, examples_total, now, now + self._retention * DAY, self.stored, int(paid),
+                    now if paid else None, access_hash,
+                ),
             )
         return benchmark_id
 
@@ -215,7 +248,7 @@ class BenchmarkStore:
         with self._db.begin(False) as con:
             row = con.execute(
                 "SELECT id, key_id, status, examples_total, examples_done, created_at, finished_at, expires_at, paid,"
-                " stored, report, error FROM benchmarks WHERE id = ?",
+                " stored, report, error, access_hash FROM benchmarks WHERE id = ?",
                 (benchmark_id,),
             ).fetchone()
         if row is None:
@@ -236,7 +269,7 @@ class BenchmarkStore:
         return BenchmarkRow(
             str(row[0]), int(row[1]), status, int(row[3]), int(row[4]), int(row[5]),
             None if row[6] is None else int(row[6]), int(row[7]), bool(row[8]), str(row[9]), report,
-            None if row[11] is None else str(row[11]),
+            None if row[11] is None else str(row[11]), None if row[12] is None else str(row[12]),
         )  # fmt: skip
 
     def raw_report(self, benchmark_id: str) -> str | None:
@@ -353,9 +386,10 @@ class BenchmarkRequest(BaseModel):
 def run_benchmark(
     store: BenchmarkStore, setup: BenchmarkSetup, terms: ContractTerms, benchmark_id: str, task: Task,
     examples: Sequence[Example], excluded: Sequence[Exclusion], submitted: int, ceiling_nano: int,
-    current_cost_nano: int | None, key_id: int,
+    current_cost_nano: int | None, key_id: int, on_failed: Callable[[str], None] | None = None,
 ) -> None:  # fmt: skip
-    """The background job. Whatever happens it leaves a final status, and it logs no content."""
+    """The background job. Whatever happens it leaves a final status, and it logs no content. `on_failed` is
+    told when the run fails (a run paid for with an MPP credential then has a refund owed)."""
     try:
         config = setup.config
         runner = RunConfig(
@@ -371,6 +405,8 @@ def run_benchmark(
     except Exception as error:  # noqa: BLE001 - a background job must always leave a final status
         store.fail(benchmark_id, type(error).__name__)
         log(logger, "benchmark_failed", benchmark_id=benchmark_id, key_id=key_id, error_type=type(error).__name__)
+        if on_failed is not None:
+            on_failed(benchmark_id)
 
 
 def add_benchmark_routes(
@@ -383,6 +419,10 @@ def add_benchmark_routes(
     require_key: Callable[..., KeyRow],
     max_input_chars: int,
     live_terms: Callable[[], tuple[int, int, str]] | None = None,
+    optional_key: Callable[..., KeyRow | None] | None = None,
+    gateway: MppGateway | None = None,
+    require_reader: Callable[..., KeyRow | str] | None = None,
+    paid_operations: dict[str, Callable[[], dict[str, Any] | None]] | None = None,
 ) -> Callable[[], dict[str, Any]]:
     """Registers the benchmark routes (every mode) and returns the function that describes the offer for
     `/v1/info`. `live_terms` gives (fee_bps, flat_fee_units, source) read from the settlement contract; in
@@ -393,8 +433,38 @@ def add_benchmark_routes(
         f"no report could be stored: the service has no data key ({settings.data_key_env} is not set), and a "
         "report is never stored unsealed. No benchmark is accepted until the operator sets it"
     )
-    Key = Annotated[KeyRow, Depends(require_key)]
+    MaybeKey = Annotated[KeyRow | None, Depends(optional_key or require_key)]
     limit = min(settings.max_examples, MAX_EXAMPLES)
+    # A benchmark is bought with an MPP credential when the service takes them and the price is above zero.
+    mpp_on = gateway is not None and require_reader is not None and optional_key is not None and settings.price_micro > 0
+    # Who may read or delete one benchmark: the API key it belongs to, or the holder of its access token.
+    Reader = Annotated[KeyRow | str, Depends(require_reader or require_key)]
+
+    def refund_failed_run(benchmark_id: str) -> None:
+        if gateway is not None:
+            gateway.ledger.owe_refund_for(benchmark_id, "the benchmark run failed")
+
+    def payment_of(benchmark_id: str) -> dict[str, Any] | None:
+        row = gateway.ledger.by_receipt(benchmark_id) if gateway is not None else None
+        return None if row is None else row.public()
+
+    def benchmark_payment_info() -> dict[str, Any] | None:
+        if not mpp_on or setup is None or not store.can_store:
+            return None
+        assert gateway is not None
+        return {
+            "offers": [
+                gateway.offer(
+                    settings.price_micro,
+                    f"One benchmark of up to {limit} labelled examples: scorecard, changed answers and a decision "
+                    "summary. Fixed price.",
+                )
+            ],
+            "network": f"eip155:{gateway.settings.chain_id}", "recipient": gateway.settings.recipient, "unitType": "benchmark",
+        }  # fmt: skip
+
+    if paid_operations is not None:
+        paid_operations["/v1/benchmarks"] = benchmark_payment_info
 
     def terms() -> ContractTerms:
         assert setup is not None
@@ -427,7 +497,13 @@ def add_benchmark_routes(
             "unavailable_reason": None if setup is not None and store.can_store else "not configured" if setup is None else storage_off,
             "contract_terms": current_terms(),
             "price_usd": micro_to_usd_str(settings.price_micro),
-            "payment": "invoiced by the operator; a run is marked paid by hand",
+            "payment": (
+                "an MPP credential (POST without an API key answers 402 with the challenge), or an API key and an "
+                "invoice from the operator, who then marks the run paid by hand"
+                if mpp_on
+                else "invoiced by the operator; a run is marked paid by hand"
+            ),
+            "mpp": mpp_on,
             "max_examples": limit,
             "max_budget_usd": usd(settings.max_budget_nano),
             "max_input_chars": max_input_chars,
@@ -441,9 +517,13 @@ def add_benchmark_routes(
             "stats": store.stats(),
         }
 
-    @app.post("/v1/benchmarks", status_code=202)
-    def create_benchmark(body: BenchmarkRequest, background: BackgroundTasks, key: Key) -> dict[str, Any]:
-        """Runs up to 100 reviewed examples through the arms, within the budget, and stores the report."""
+    @app.post("/v1/benchmarks", status_code=202, response_model=None)
+    def create_benchmark(request: Request, body: BenchmarkRequest, background: BackgroundTasks, key: MaybeKey) -> Any:
+        """Runs up to 100 reviewed examples through the arms, within the budget, and stores the report. With
+        an API key the run is invoiced; without one the answer is a 402 with an MPP challenge for the fixed
+        price, and the run starts when the request comes back with the credential."""
+        if key is None and not mpp_on:
+            raise ApiError(401, "missing_api_key", "send the API key as 'Authorization: Bearer <key>'")
         if setup is None:
             raise ApiError(501, "benchmarks_off", "this service is not configured to run benchmarks")
         if not store.can_store:
@@ -474,7 +554,29 @@ def add_benchmark_routes(
             reasons = sorted({item.reason.split(":")[0] for item in excluded})
             raise ApiError(422, "no_eligible_examples", "every example was excluded", reasons=reasons)
         contract = terms()
-        benchmark_id = store.create(key.id, len(examples), settings.unpaid_per_key)
+        # Everything above is checked before a price is asked, so a request that cannot run is never paid for.
+        paid: Paid | None = None
+        access_token: str | None = None
+        if key is None:
+            assert gateway is not None
+            outcome = gateway.charge(
+                request, product="benchmark", price=lambda: settings.price_micro,
+                description=f"One benchmark of up to {limit} examples",
+            )  # fmt: skip
+            if not isinstance(outcome, Paid):
+                return outcome
+            paid = outcome
+            try:
+                key_id = NO_KEY
+                access_token, access_hash = new_access_token()
+                benchmark_id = store.create(key_id, len(examples), 0, paid=True, access_hash=access_hash)
+                assert benchmark_id is not None
+            except Exception as error:  # noqa: BLE001 - the payment was taken: say what is owed
+                row = gateway.owe_refund(paid, f"the benchmark could not be queued ({type(error).__name__})")
+                return failed_after_payment(paid, row, "benchmark_failed_after_payment", "The benchmark could not be queued.")
+        else:
+            key_id = key.id
+            benchmark_id = store.create(key_id, len(examples), settings.unpaid_per_key)
         if benchmark_id is None:
             raise ApiError(
                 402, "benchmark_unpaid",
@@ -484,31 +586,47 @@ def add_benchmark_routes(
         current_cost = None if body.current_cost_usd_per_call is None else usd_to_nano(body.current_cost_usd_per_call)
         background.add_task(
             run_benchmark, store, setup, contract, benchmark_id, task, examples, excluded, len(rows), ceiling,
-            current_cost, key.id,
+            current_cost, key_id, refund_failed_run if paid is not None else None,
         )  # fmt: skip
         log(
-            logger, "benchmark_queued", benchmark_id=benchmark_id, key_id=key.id, origin=ORIGIN, examples=len(examples),
-            excluded=len(excluded),
+            logger, "benchmark_queued", benchmark_id=benchmark_id, key_id=key_id, origin=ORIGIN, examples=len(examples),
+            excluded=len(excluded), paid=paid is not None,
         )  # fmt: skip
-        return {
+        queued = {
             "id": benchmark_id, "status": "queued", "examples_total": len(examples), "excluded": len(excluded),
-            "budget_usd": usd(ceiling), "price_usd": micro_to_usd_str(settings.price_micro), "paid": False,
+            "budget_usd": usd(ceiling), "price_usd": micro_to_usd_str(settings.price_micro), "paid": paid is not None,
             "status_url": f"/v1/benchmarks/{benchmark_id}", "report_stored": store.stored,
             "retention_days": settings.retention_days,
         }  # fmt: skip
+        if paid is None:
+            return queued
+        assert gateway is not None
+        row = gateway.deliver(paid, benchmark_id)
+        queued |= {
+            "access_token": access_token,
+            "access": "keep access_token: it is shown once. Send it as 'Authorization: Bearer <access_token>' to GET "
+            "status_url (status and report) and to DELETE it. It opens this benchmark and nothing else. If the run "
+            "fails, a refund of the payment is recorded as owed.",
+            "payment": row.public(),
+        }
+        return paid.receipt(JSONResponse(queued, status_code=202))
 
-    def owned(benchmark_id: str, key: KeyRow) -> BenchmarkRow:
+    def owned(benchmark_id: str, reader: KeyRow | str) -> BenchmarkRow:
         row = store.get(benchmark_id)
-        if row is None or row.key_id != key.id:
+        if isinstance(reader, str):
+            allowed = row is not None and row.opened_by(reader)
+        else:
+            allowed = row is not None and row.key_id != NO_KEY and row.key_id == reader.id
+        if row is None or not allowed:
             raise ApiError(404, "not_found", "no such benchmark")
         return row
 
     @app.get("/v1/benchmarks/{benchmark_id}", response_model=None)
     def get_benchmark(
-        benchmark_id: str, key: Key, format: Annotated[str, Query(pattern="^(json|markdown|html)$")] = "json"
+        benchmark_id: str, reader: Reader, format: Annotated[str, Query(pattern="^(json|markdown|html)$")] = "json"
     ) -> Any:
         """Status, and once done the report: JSON by default, `?format=markdown` or `?format=html` for the pages."""
-        row = owned(benchmark_id, key)
+        row = owned(benchmark_id, reader)
         if format != "json":
             if row.report is None:
                 raise ApiError(404, "no_report", "there is no report for this benchmark (not done, deleted or expired)")
@@ -519,14 +637,15 @@ def add_benchmark_routes(
             "id": row.id, "status": row.status, "examples_total": row.examples_total, "examples_done": row.examples_done,
             "created_at": row.created_at, "finished_at": row.finished_at, "expires_at": row.expires_at, "paid": row.paid,
             "report_stored": row.stored, "error": row.error, "report": row.report,
+            "payment": payment_of(row.id),
         }  # fmt: skip
 
     @app.delete("/v1/benchmarks/{benchmark_id}")
-    def delete_benchmark(benchmark_id: str, key: Key) -> dict[str, Any]:
+    def delete_benchmark(benchmark_id: str, reader: Reader) -> dict[str, Any]:
         """Removes the report now. A run in progress is abandoned: its result is not stored."""
-        owned(benchmark_id, key)
+        owned(benchmark_id, reader)
         store.delete(benchmark_id)
-        log(logger, "benchmark_deleted", benchmark_id=benchmark_id, key_id=key.id)
+        log(logger, "benchmark_deleted", benchmark_id=benchmark_id, key_id=NO_KEY if isinstance(reader, str) else reader.id)
         return {"id": benchmark_id, "status": "deleted"}
 
     return info

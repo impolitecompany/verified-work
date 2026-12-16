@@ -42,10 +42,10 @@ from vw_client.provider_server import (
 )
 from vw_client.settlement import (
     JobAuthorization,
+    LocalSigner,
     Outcome,
     Reason,
     Settlement,
-    Signer,
     commit_hash,
     mid_hash,
     to_hex,
@@ -62,7 +62,7 @@ from vw_client.settlement_backend import (
 )
 
 TOKEN = bytes.fromhex(OUSD[2:])
-KEYS = {name: Signer(keccak256(f"provider-test-{name}".encode())) for name in ("caller", "a", "b", "mid", "trusted", "treasury", "x")}
+KEYS = {name: LocalSigner(keccak256(f"provider-test-{name}".encode())) for name in ("caller", "a", "b", "mid", "trusted", "treasury", "x")}
 ADDRESS = {name: signer.address for name, signer in KEYS.items()}
 PROMPT = "What is 2+2?"
 

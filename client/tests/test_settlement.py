@@ -30,10 +30,10 @@ from vw_client.settlement import (
     Domain,
     JobAuthorization,
     JobSettled,
+    LocalSigner,
     Outcome,
     Reason,
     Settlement,
-    Signer,
     authorization_typed_data,
     budget_for,
     commit_hash,
@@ -74,7 +74,7 @@ from vw_client.settlement_backend import (
 )
 
 TOKEN = bytes.fromhex("20c0000000000000000000006a37da5c996874be")
-KEYS = {name: Signer(keccak256(f"test-{name}".encode())) for name in ("caller", "a", "b", "mid", "trusted", "treasury", "other")}
+KEYS = {name: LocalSigner(keccak256(f"test-{name}".encode())) for name in ("caller", "a", "b", "mid", "trusted", "treasury", "other")}
 ADDRESS = {name: signer.address for name, signer in KEYS.items()}
 WINDOW = 300
 

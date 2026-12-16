@@ -5,7 +5,9 @@
     python -m vw_service.admin list-keys
     python -m vw_service.admin revoke-key --key-id N
     python -m vw_service.admin list-benchmarks              # id, key, status, examples done, paid or unpaid
-    python -m vw_service.admin mark-benchmark-paid --id bench_.. [--unpaid]   # stands in for checkout
+    python -m vw_service.admin mark-benchmark-paid --id bench_.. [--unpaid]   # for a buyer who paid by invoice or card
+    python -m vw_service.admin list-mpp-payments [--refunds]   # payments by MPP credential; --refunds: owed or sent
+    python -m vw_service.admin mark-refund-paid --payment-id pay_.. --tx 0x..   # after the operator sent the refund
 
 Market mode (the provider market):
 
@@ -16,8 +18,11 @@ Market mode (the provider market):
     python -m vw_service.admin show-batch --id N            # the unsigned transaction, as JSON
     python -m vw_service.admin flush                        # simulate and store the next settlement batch
     python -m vw_service.admin confirm-batch --id N --tx 0x..   # after the operator sent it: read the events back
+    python -m vw_service.admin send-status                  # with VW_MARKET_SEND=1: what the service sent, its gas spend
+    python -m vw_service.admin retry-batch --id N           # let the sender try again a batch it left for the operator
 
-None of these sends a transaction. `flush` and `confirm-batch` read the market settings from the
+None of these sends a transaction (with VW_MARKET_SEND=1 it is the running service that sends, never this
+program). `flush` and `confirm-batch` read the market settings from the
 environment (VW_MODE=market and the VW_MARKET_* variables) and only call `eth_call`,
 `eth_estimateGas` and `eth_getLogs`.
 
@@ -55,6 +60,11 @@ def main(argv: list[str]) -> int:
     paid = commands.add_parser("mark-benchmark-paid", help="record that a benchmark was paid for (or undo it)")
     paid.add_argument("--id", required=True)
     paid.add_argument("--unpaid", action="store_true")
+    mpp_list = commands.add_parser("list-mpp-payments", help="payments taken by MPP credential, and refunds owed")
+    mpp_list.add_argument("--refunds", action="store_true", help="only payments with a refund owed or sent")
+    refund = commands.add_parser("mark-refund-paid", help="record a refund the operator sent by hand (sends nothing)")
+    refund.add_argument("--payment-id", required=True)
+    refund.add_argument("--tx", required=True, help="hash of the refund transfer")
     commands.add_parser("list-providers")
     provider = commands.add_parser("set-provider", help="approve or suspend a provider, or mark it wrapped")
     provider.add_argument("--address", required=True)
@@ -72,6 +82,9 @@ def main(argv: list[str]) -> int:
     confirm = commands.add_parser("confirm-batch")
     confirm.add_argument("--id", type=int, required=True)
     confirm.add_argument("--tx", required=True)
+    commands.add_parser("send-status", help="what the sender sent, what is in flight, today's gas spend (reads only)")
+    retry = commands.add_parser("retry-batch", help="clear a batch's failure count so that the running sender tries it again")
+    retry.add_argument("--id", type=int, required=True)
     args = parser.parse_args(argv)
 
     target = args.db or database_url_from(os.environ) or os.environ.get("VW_DB_PATH") or Settings.db_path
@@ -113,6 +126,27 @@ def main(argv: list[str]) -> int:
             return 2
         else:
             print(f"{args.id}: {'unpaid' if args.unpaid else 'paid'}")
+    elif args.command in ("list-mpp-payments", "mark-refund-paid"):
+        from .mpp_gateway import PaymentLedger
+
+        ledger = PaymentLedger(store.database, store.now)
+        if args.command == "list-mpp-payments":
+            ledger.reconcile()
+            owed = 0
+            for row in ledger.listing(refunds_only=args.refunds):
+                owed += row.refund_amount if row.status == "refund_owed" else 0
+                refund_text = f"\trefund={row.refund_amount}\tto={row.payer}\treason={row.refund_reason}" if row.refund_amount else ""
+                print(
+                    f"{row.payment_id}\t{row.status}\t{row.product}\tamount={row.amount}\tpayer={row.payer}"
+                    f"\ttx={row.reference}\tbought={row.receipt_id}\tpaid_at={row.created_at}{refund_text}"
+                    f"{chr(9) + 'refund_tx=' + row.refund_reference if row.refund_reference else ''}"
+                )
+            print(f"refunds owed, base units: {owed}", file=sys.stderr)
+        elif not ledger.mark_refunded(args.payment_id, args.tx.lower()):
+            print(f"error: no payment {args.payment_id} with a refund owed", file=sys.stderr)
+            return 2
+        else:
+            print(f"{args.payment_id}: refund recorded as sent in {args.tx.lower()}")
     elif args.command == "revoke-key":
         if not store.revoke_key(args.key_id):
             print(f"error: no active key {args.key_id}", file=sys.stderr)
@@ -147,6 +181,20 @@ def market_command(args: argparse.Namespace, store: Store) -> int:
         for batch in market.batches(unsent_only=not args.all):
             purpose = batch["transaction"].get("purpose", "settle")
             print(f"{batch['id']}\t{purpose}\tjobs={batch['jobs']}\ttx={batch['tx_hash'] or 'not sent'}")
+    elif args.command in ("send-status", "retry-batch"):
+        import time
+
+        from .sender import SendLedger
+
+        ledger = SendLedger(store.database, time.time)
+        if args.command == "retry-batch":
+            ledger.retry(args.id)
+            print(f"batch {args.id}: failure count cleared")
+        else:
+            for send in reversed(ledger.recent(50)):
+                print(json.dumps(send.public()))
+            failures = {str(batch): value for batch, value in ledger.failures().items()}
+            print(json.dumps({"gas_spent_today_micro_usd": ledger.spent_today(), "stopped": ledger.halted(), "failures": failures}), file=sys.stderr)
     elif args.command == "show-batch":
         found_batch = [batch for batch in market.batches() if batch["id"] == args.id]
         if not found_batch:

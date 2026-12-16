@@ -22,6 +22,10 @@ market = [
 mpp = [
     "pympp[tempo]>=0.32,<0.33",
 ]
+# Keys in AWS KMS (vw_client.signers.KmsSigner). Credentials come from the AWS default chain, never from settings.
+kms = [
+    "boto3>=1.34",
+]
 
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14.0"]
@@ -39,7 +43,12 @@ dev = [
     "pympp[tempo]>=0.32,<0.33",
     "mypy>=1.11",
     "ruff>=0.6",
+    "pytest-timeout>=2.4.0",
 ]
+
+[tool.pytest.ini_options]
+# A test that hangs fails after this many seconds instead of stalling `make ci`.
+timeout = 60
 
 [tool.ruff]
 line-length = 120

@@ -110,6 +110,15 @@ class LiveSettings:
     timeout_seconds: float = 60.0
 
 
+DEFAULT_CHAINS = (31337, 42431)  # a local node, Tempo testnet
+TEMPO_MAINNET = 4217
+MAX_GAS_PER_TRANSACTION = 30_000_000  # Tempo's cap on one transaction
+KMS_KEY = re.compile(
+    r"arn:aws[a-z-]*:kms:[a-z0-9-]+:\d{12}:(key|alias)/[A-Za-z0-9/_+=,.@:-]+"
+    r"|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|mrk-[0-9a-f]{32}|alias/[A-Za-z0-9/_-]+"
+)
+
+
 @dataclass(frozen=True)
 class MarketConfig:
     """The provider market (`VW_MODE=market`). Holds no secret: the custodial caller key is named by
@@ -135,8 +144,57 @@ class MarketConfig:
     operator_key_ids: tuple[int, ...] = ()  # API keys that are the operator's own (demo, measurement)
     operator_callers: tuple[str, ...] = ()  # caller addresses that are the operator's own
     stats_cache_seconds: int = 60
+    # Keys by role. A role's key is a local key in the variable its `*_key_env` names, or a key in AWS KMS named
+    # by id, alias or ARN: one or the other, and never the same key for two roles. The contract OWNER key has no
+    # setting here on purpose: upgrades, fees, caps and allowlists are never done by the service.
+    custodial_kms_key: str = ""
+    relayer_key_env: str = "VW_MARKET_RELAYER_KEY"  # the NAME of the variable holding the relayer's local key
+    relayer_kms_key: str = ""
+    # Chains. `chain_id` is the chain the node must be on (0: any allowed chain, only while sending is off).
+    chain_id: int = 0
+    allowed_chains: tuple[int, ...] = DEFAULT_CHAINS
+    allow_mainnet: bool = False
+    # Sending (off by default): the service signs with the relayer key and submits its own transactions.
+    send: bool = False
+    send_seconds: int = 10  # how often unsent batches are looked at
+    fee_token: str = ""  # the stablecoin gas is paid in (a Tempo transaction); empty: a plain EIP-1559 transaction
+    max_fee_per_gas: int = 0  # refuse to send above this
+    max_priority_fee_per_gas: int = 0  # 0: no separate cap below max_fee_per_gas
+    max_gas: int = MAX_GAS_PER_TRANSACTION  # refuse a transaction that needs more
+    daily_gas_usd_micro: int = 0  # stop sending for the day once this much was spent on gas
+    stuck_seconds: int = 60  # a transaction with no receipt after this long is replaced
+    send_attempts: int = 3  # failed dry runs or reverts after which a batch is left for the operator
 
     def __post_init__(self) -> None:
+        if self.custodial_kms_key and not KMS_KEY.fullmatch(self.custodial_kms_key):
+            raise ConfigError("VW_MARKET_CUSTODIAL_KMS_KEY must be a KMS key id, alias or ARN")
+        if self.relayer_kms_key and not KMS_KEY.fullmatch(self.relayer_kms_key):
+            raise ConfigError("VW_MARKET_RELAYER_KMS_KEY must be a KMS key id, alias or ARN")
+        if self.custodial_kms_key and self.custodial_kms_key == self.relayer_kms_key:
+            raise ConfigError("the custodial caller and the relayer must use different KMS keys")
+        if not self.allowed_chains or any(chain <= 0 for chain in self.allowed_chains):
+            raise ConfigError("VW_MARKET_ALLOWED_CHAINS must be a comma-separated list of chain ids")
+        if TEMPO_MAINNET in self.allowed_chains and not self.allow_mainnet:
+            raise ConfigError("mainnet (4217) among VW_MARKET_ALLOWED_CHAINS additionally needs VW_MARKET_ALLOW_MAINNET=1")
+        if self.chain_id and self.chain_id not in self.allowed_chains:
+            raise ConfigError("VW_MARKET_CHAIN_ID is not among VW_MARKET_ALLOWED_CHAINS")
+        if self.fee_token and not re.fullmatch(r"0x[0-9a-fA-F]{40}", self.fee_token):
+            raise ConfigError("VW_MARKET_FEE_TOKEN must be an address, or 'none'")
+        if not 0 < self.max_gas <= MAX_GAS_PER_TRANSACTION:
+            raise ConfigError(f"VW_MARKET_MAX_GAS must be at most {MAX_GAS_PER_TRANSACTION}")
+        if self.send:
+            if self.backend != "chain":
+                raise ConfigError("VW_MARKET_SEND needs the chain backend")
+            if not self.chain_id:
+                raise ConfigError("VW_MARKET_SEND needs VW_MARKET_CHAIN_ID: the one chain transactions may go to")
+            if self.max_fee_per_gas <= 0 or self.daily_gas_usd_micro <= 0:
+                raise ConfigError("VW_MARKET_SEND needs VW_MARKET_MAX_FEE_PER_GAS and VW_MARKET_DAILY_GAS_USD, both above zero")
+            if self.max_priority_fee_per_gas < 0 or self.max_priority_fee_per_gas > self.max_fee_per_gas:
+                raise ConfigError("VW_MARKET_MAX_PRIORITY_FEE_PER_GAS must be between 0 and VW_MARKET_MAX_FEE_PER_GAS")
+            if self.stuck_seconds < 5 or self.send_seconds < 1 or self.send_attempts < 1:
+                raise ConfigError("VW_MARKET_STUCK_SECONDS, VW_MARKET_SEND_SECONDS or VW_MARKET_SEND_ATTEMPTS out of range")
+            if not (self.relayer_kms_key or self.relayer_key_env):
+                raise ConfigError("VW_MARKET_SEND needs a relayer key: VW_MARKET_RELAYER_KMS_KEY or VW_MARKET_RELAYER_KEY")
         if self.backend not in MARKET_BACKENDS:
             raise ConfigError(f"VW_MARKET_BACKEND must be one of {MARKET_BACKENDS}")
         for name, value in (("VW_MARKET_SETTLEMENT_ADDRESS", self.settlement_address), ("VW_MARKET_TOKEN", self.token)):
@@ -169,6 +227,41 @@ class BenchmarkSettings:
             raise ConfigError("the benchmark's example limit must be within 1..100")
         if self.price_micro < 0 or self.max_budget_nano <= 0 or self.retention_days < 1 or self.unpaid_per_key < 1 or self.purge_seconds < 0:
             raise ConfigError("benchmark price, budget, retention or unpaid limit out of range")
+
+
+@dataclass(frozen=True)
+class MppSettings:
+    """Payment by a stock MPP client (`Authorization: Payment`, Tempo `charge`). Off while `recipient` is
+    empty. Holds no secret: the key that signs challenges is named by an environment variable."""
+
+    recipient: str = ""  # the account that receives payments, 0x + 40 hex; empty: MPP payment is off
+    currency: str = OUSD  # the TIP-20 token charged
+    chain_id: int = 4217  # Tempo mainnet; 42431 is the Moderato testnet
+    rpc_url: str = field(default="", repr=False)  # read-only use: a payment is looked up, nothing is sent
+    realm: str = "verified-work"  # set it to the public host name of the service
+    signing_key_env: str = "MPP_SECRET_KEY"  # the NAME of the variable holding the key that signs challenges
+    challenge_seconds: int = 300  # how long a challenge, and with it its price, can be paid
+    margin_bps: int = 1000  # added to the worst-case cost of an answer to make its price
+    decimals: int = 6
+
+    def __post_init__(self) -> None:
+        if not self.recipient:
+            return
+        for name, value in (("VW_MPP_RECIPIENT", self.recipient), ("VW_MPP_CURRENCY", self.currency)):
+            if not re.fullmatch(r"0x[0-9a-fA-F]{40}", value):
+                raise ConfigError(f"{name} must be an address: 0x and 40 hex digits")
+        if int(self.recipient, 16) == 0:
+            raise ConfigError("VW_MPP_RECIPIENT must not be the zero address")
+        if not self.rpc_url:
+            raise ConfigError("MPP payment needs VW_MPP_RPC_URL (in market mode VW_MARKET_RPC_URL is used when it is unset)")
+        if self.chain_id < 1 or not 30 <= self.challenge_seconds <= 3600 or not 0 <= self.margin_bps <= 10_000:
+            raise ConfigError("VW_MPP_CHAIN_ID, VW_MPP_CHALLENGE_SECONDS (30..3600) or VW_MPP_MARGIN_BPS (0..10000) out of range")
+        if not self.realm or not self.signing_key_env or self.decimals != 6:
+            raise ConfigError("VW_MPP_REALM and VW_MPP_SECRET_KEY_ENV must not be empty")
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.recipient)
 
 
 @dataclass(frozen=True)
@@ -218,6 +311,7 @@ class Settings:
     live: LiveSettings | None = None
     market: MarketConfig | None = None
     benchmark: BenchmarkSettings = field(default_factory=BenchmarkSettings)
+    mpp: MppSettings = field(default_factory=MppSettings)
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -311,6 +405,17 @@ class Settings:
             recorded_low_cost_models=_list(env.get("VW_RECORDED_LOW_COST_MODELS", "")),
             live=_live_from_env(env) if mode == "live" else None,
             market=_market_from_env(env) if mode == "market" else None,
+            mpp=MppSettings(
+                recipient=env.get("VW_MPP_RECIPIENT", "").strip(),
+                # In market mode a payment is, unless said otherwise, in the market's token and read through its node.
+                currency=env.get("VW_MPP_CURRENCY", "").strip() or (env.get("VW_MARKET_TOKEN", "").strip() if mode == "market" else "") or OUSD,
+                chain_id=_int(env, "VW_MPP_CHAIN_ID", MppSettings.chain_id),
+                rpc_url=env.get("VW_MPP_RPC_URL", "").strip() or (env.get("VW_MARKET_RPC_URL", "").strip() if mode == "market" else ""),
+                realm=env.get("VW_MPP_REALM", MppSettings.realm).strip(),
+                signing_key_env=env.get("VW_MPP_SECRET_KEY_ENV", "MPP_SECRET_KEY").strip(),
+                challenge_seconds=_int(env, "VW_MPP_CHALLENGE_SECONDS", MppSettings.challenge_seconds),
+                margin_bps=_int(env, "VW_MPP_MARGIN_BPS", MppSettings.margin_bps),
+            ),
             benchmark=BenchmarkSettings(
                 config_path=env.get("VW_BENCHMARK_CONFIG", "").strip(),
                 price_micro=usd_to_micro(env.get("VW_BENCHMARK_PRICE_USD", "49")),
@@ -332,6 +437,16 @@ def _market_from_env(env: Mapping[str, str]) -> MarketConfig:
         key_ids = tuple(int(part) for part in _list(env.get("VW_MARKET_OPERATOR_KEY_IDS", "")))
     except ValueError:
         raise ConfigError("VW_MARKET_OPERATOR_KEY_IDS must be a comma-separated list of key ids") from None
+    try:
+        chains = tuple(int(part) for part in _list(env.get("VW_MARKET_ALLOWED_CHAINS", ""))) or DEFAULT_CHAINS
+    except ValueError:
+        raise ConfigError("VW_MARKET_ALLOWED_CHAINS must be a comma-separated list of chain ids") from None
+    token = env.get("VW_MARKET_TOKEN", OUSD).strip()
+    fee_token = env.get("VW_MARKET_FEE_TOKEN", "").strip() or token  # Tempo: gas is paid in a stablecoin
+    try:
+        daily_gas = int(Decimal(env.get("VW_MARKET_DAILY_GAS_USD", "0").strip() or "0") * 1_000_000)
+    except ArithmeticError:
+        raise ConfigError("VW_MARKET_DAILY_GAS_USD must be a number of US dollars") from None
     return MarketConfig(
         settlement_address=address,
         backend=env.get("VW_MARKET_BACKEND", "chain").strip().lower(),
@@ -353,6 +468,21 @@ def _market_from_env(env: Mapping[str, str]) -> MarketConfig:
         operator_key_ids=key_ids,
         operator_callers=_list(env.get("VW_MARKET_OPERATOR_CALLERS", "")),
         stats_cache_seconds=_int(env, "VW_MARKET_STATS_CACHE_SECONDS", 60),
+        custodial_kms_key=env.get("VW_MARKET_CUSTODIAL_KMS_KEY", "").strip(),
+        relayer_key_env=env.get("VW_MARKET_RELAYER_KEY_ENV", "VW_MARKET_RELAYER_KEY").strip(),
+        relayer_kms_key=env.get("VW_MARKET_RELAYER_KMS_KEY", "").strip(),
+        chain_id=_int(env, "VW_MARKET_CHAIN_ID", 0),
+        allowed_chains=chains,
+        allow_mainnet=_flag(env, "VW_MARKET_ALLOW_MAINNET"),
+        send=_flag(env, "VW_MARKET_SEND"),
+        send_seconds=_int(env, "VW_MARKET_SEND_SECONDS", 10),
+        fee_token="" if fee_token.lower() == "none" else fee_token,
+        max_fee_per_gas=_int(env, "VW_MARKET_MAX_FEE_PER_GAS", 0),
+        max_priority_fee_per_gas=_int(env, "VW_MARKET_MAX_PRIORITY_FEE_PER_GAS", 0),
+        max_gas=_int(env, "VW_MARKET_MAX_GAS", MAX_GAS_PER_TRANSACTION),
+        daily_gas_usd_micro=daily_gas,
+        stuck_seconds=_int(env, "VW_MARKET_STUCK_SECONDS", 60),
+        send_attempts=_int(env, "VW_MARKET_SEND_ATTEMPTS", 3),
     )
 
 

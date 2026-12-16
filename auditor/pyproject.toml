@@ -14,6 +14,7 @@ dev = [
     "pytest>=8",
     "mypy>=1.11",
     "ruff>=0.6",
+    "pytest-timeout>=2.4.0",
 ]
 
 [build-system]
@@ -25,6 +26,8 @@ packages = ["vw_auditor"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A test that hangs fails after this many seconds instead of stalling `make ci`.
+timeout = 60
 
 [tool.ruff]
 line-length = 120

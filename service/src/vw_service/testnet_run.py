@@ -55,7 +55,7 @@ from vw_client.caller import JOB_SETTLED_TOPIC, decode_job_settled
 from vw_client.canonical import answer_hash, keccak256
 from vw_client.provider_cli import ConfigError, serve_in_thread
 from vw_client.provider_server import JobCheck, Limits, ProviderNode, RecordedAccess, WatchAlert, create_provider_app
-from vw_client.settlement import SETTLEMENT_ABI_TYPE, Domain, JobSettled, Outcome, Signer, from_hex, to_hex
+from vw_client.settlement import SETTLEMENT_ABI_TYPE, Domain, JobSettled, LocalSigner, Outcome, from_hex, to_hex
 from vw_client.settlement_backend import (
     DESCRIPTOR_ABI_TYPE,
     PULL_AND_SETTLE,
@@ -501,7 +501,7 @@ class Run:
                 "low3": args.low_cost[2], "middle": args.middle, "trusted": args.trusted,
             }  # fmt: skip
             accounts = load_keystores(names, args.keystore_dir, args.password_file)
-        self.signers = {role: Signer(bytes(account.key)) for role, account in accounts.items()}
+        self.signers = {role: LocalSigner(bytes(account.key)) for role, account in accounts.items()}
         senders = {role: from_hex(account.address, 20) for role, account in accounts.items()}
         senders.setdefault("owner", owner_on_record)
         self.address = senders

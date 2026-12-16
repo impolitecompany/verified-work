@@ -7,7 +7,9 @@
 The config names environment variables; it never holds a secret itself:
 
     {
-      "key_env": "VW_PROVIDER_KEY",              provider signing key (commit, reveal, quotes, registration)
+      "key_env": "VW_PROVIDER_KEY",              provider signing key (commit, reveal, quotes, registration),
+                                                 or instead "kms_key": a KMS key id, alias or ARN (signers.py)
+      "allow_mainnet": false,                    true to run on Tempo mainnet (4217); testnet and local otherwise
       "chain_id": 42431,
       "settlement": "0x...",                     the WorkSettlement proxy
       "token": "0x20c0000000000000000000006a37da5c996874be",
@@ -71,7 +73,8 @@ from .provider_server import (
     RecordedAccess,
     create_provider_app,
 )
-from .settlement import Domain, Signer, from_hex
+from .settlement import Domain, from_hex
+from .signers import KmsSigner, LocalSigner, Signer, SignerError
 
 DEFAULT_MAX_TOKENS = 1024
 
@@ -169,13 +172,16 @@ def build_access(access: Mapping[str, Any], env: Mapping[str, str], ledger: Any 
 
 def chain_reader(config: Mapping[str, Any], env: Mapping[str, str], rpc: Any = None) -> tuple[Any, Any]:
     """A read-only view of the settlement contract (`eth_call`, `eth_getLogs`), and the RPC function.
-    The node behind the URL must be on the configured chain, and that chain must be 31337 or 42431."""
-    from .settlement_backend import ChainSettlement, SettlementError, http_rpc
+    The node behind the URL must be on the configured chain, and that chain must be 31337 or 42431, or
+    mainnet (4217) when the config says `"allow_mainnet": true`."""
+    from .settlement_backend import ALLOWED_CHAIN_IDS, TEMPO_MAINNET, ChainSettlement, SettlementError, http_rpc
+
+    allowed = (*ALLOWED_CHAIN_IDS, TEMPO_MAINNET) if config.get("allow_mainnet") is True else ALLOWED_CHAIN_IDS
 
     if rpc is None:
         rpc = http_rpc(secret_from(env, str(_need(config, "rpc_url_env")), "the JSON-RPC URL"))
     try:
-        reader = ChainSettlement(rpc, from_hex(str(_need(config, "settlement")), 20))
+        reader = ChainSettlement(rpc, from_hex(str(_need(config, "settlement")), 20), allowed_chain_ids=allowed)
     except SettlementError as error:
         raise ConfigError(f"refusing to start: {error}") from None
     except Exception as error:  # noqa: BLE001 - an unreachable node; the URL may hold a key, so it is not printed
@@ -185,9 +191,23 @@ def chain_reader(config: Mapping[str, Any], env: Mapping[str, str], rpc: Any = N
     return reader, rpc
 
 
+def provider_signer(config: Mapping[str, Any], env: Mapping[str, str], kms_client: Any = None) -> Signer:
+    """The provider's key: in AWS KMS when the config names `kms_key`, else the local key in the variable
+    `key_env` names. One or the other."""
+    kms_key = str(config.get("kms_key") or "")
+    if kms_key and config.get("key_env"):
+        raise ConfigError("refusing to start: the config names both key_env and kms_key")
+    if kms_key:
+        try:
+            return KmsSigner(kms_key, kms_client)
+        except SignerError as error:
+            raise ConfigError(f"refusing to start: {error}") from None
+    return LocalSigner(secret_from(env, str(_need(config, "key_env")), "the provider signing key"))
+
+
 def build_node(config: Mapping[str, Any], env: Mapping[str, str], ledger: Any = None, rpc: Any = None) -> ProviderNode:
     """`rpc` replaces the JSON-RPC connection, for tests."""
-    signer = Signer(secret_from(env, str(_need(config, "key_env")), "the provider signing key"))
+    signer = provider_signer(config, env)
     settlement = from_hex(str(_need(config, "settlement")), 20)
     domain = Domain(int(_need(config, "chain_id")), settlement)
     unfunded = config.get("allow_unfunded_jobs") is True

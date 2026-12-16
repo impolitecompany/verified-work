@@ -12,8 +12,7 @@ from dataclasses import dataclass
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Request
-from fastapi.openapi.utils import get_openapi
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from vw_client.caller import find_settlement
 from vw_client.canonical import keccak256
@@ -34,13 +33,17 @@ from vw_client.settlement_backend import (
     SettlementBackend,
     http_rpc,
 )
+from vw_client.signers import SignerError, distinct_roles, signer_for
 
 from . import __version__
 from .config import TASK_CLASS_PATTERN, ConfigError, MarketConfig, Settings
+from .discovery import PaymentInfo
 from .errors import ApiError
 from .logs import log
 from .market_store import MarketStore
+from .mpp_gateway import MppGateway, Paid, failed_after_payment, refund_notice
 from .relayer import MarketResult, MarketSettings, Relayer
+from .sender import Sender, SendRefused
 from .store import DAY, KeyRow, Store
 from .token_vault import TokenCipher, TokenKeyError
 
@@ -55,23 +58,39 @@ class MarketRuntime:
     relayer: Relayer
     custodial: Signer | None  # the service-held caller key of the custodial path; never logged
     rpc: Callable[[str, list[Any]], Any] | None = None  # set with the chain backend
+    sender: Sender | None = None  # set with VW_MARKET_SEND=1: signs and submits the relayer's batches
 
 
-def build_market(settings: Settings, store: Store, rng: Any = None) -> MarketRuntime:
+def build_market(
+    settings: Settings, store: Store, rng: Any = None, *, rpc: Any = None, kms_client: Callable[[], Any] | None = None
+) -> MarketRuntime:
     """Builds the relayer from the settings. The chain backend can only simulate (see
     `vw_client.settlement_backend.ChainSettlement`); the memory backend is for local trials and
     settles nothing real."""
     config = settings.market
     assert config is not None
     address, token = from_hex(config.settlement_address, 20), from_hex(config.token, 20)
-    raw_key = os.environ.get(config.custodial_key_env, "") if config.custodial_key_env else ""
-    custodial = Signer(raw_key) if raw_key else None
-    del raw_key
-    rpc = None
+    # One key per role, each a local key or a key in AWS KMS (credentials from the default chain only).
+    # There is no owner role: the contract owner's key is never given to the service.
+    try:
+        custodial = signer_for("custodial caller", os.environ, key_env=config.custodial_key_env, kms_key=config.custodial_kms_key, kms_client=kms_client)
+        relayer_signer = (
+            signer_for("relayer", os.environ, key_env=config.relayer_key_env, kms_key=config.relayer_kms_key, kms_client=kms_client)
+            if config.send
+            else None
+        )
+        distinct_roles({"custodial caller": custodial, "relayer": relayer_signer})
+    except SignerError as error:
+        raise ConfigError(f"refusing to start: {error}") from None
+    if config.send and relayer_signer is None:
+        raise ConfigError("VW_MARKET_SEND needs a relayer key: VW_MARKET_RELAYER_KMS_KEY, or a local key in VW_MARKET_RELAYER_KEY")
     backend: SettlementBackend
     if config.backend == "chain":
-        rpc = http_rpc(config.rpc_url)
-        backend = ChainSettlement(rpc, address, custodial.address if custodial else bytes(20))
+        rpc = rpc or http_rpc(config.rpc_url)
+        simulate_from = relayer_signer or custodial
+        backend = ChainSettlement(rpc, address, simulate_from.address if simulate_from else bytes(20), config.allowed_chains)
+        if config.chain_id and backend.chain_id != config.chain_id:
+            raise ConfigError(f"refusing to start: the node is on chain {backend.chain_id}, VW_MARKET_CHAIN_ID says {config.chain_id}")
     else:
         memory = MemorySettlement(
             address=address, treasury=bytes.fromhex("fee0" * 10), fee_bps=config.memory_fee_bps, clock=time.time
@@ -89,7 +108,18 @@ def build_market(settings: Settings, store: Store, rng: Any = None) -> MarketRun
         backend=backend,
         rng=rng,
     )
-    return MarketRuntime(relayer, custodial, rpc)
+    runtime = MarketRuntime(relayer, custodial, rpc)
+    if config.send:
+        assert relayer_signer is not None and rpc is not None
+        try:
+            runtime.sender = Sender(
+                config, store.database, rpc, relayer_signer,
+                batches=lambda: relayer.db.batches(unsent_only=True),
+                confirm=lambda batch_id, tx_hash: confirm_batch(runtime, batch_id, tx_hash),
+            )  # fmt: skip
+        except SendRefused as refusal:
+            raise ConfigError(f"refusing to start: {refusal}") from None
+    return runtime
 
 
 def token_cipher(config: MarketConfig, env: Mapping[str, str] | None = None) -> TokenCipher | None:
@@ -202,6 +232,8 @@ def add_market_routes(
     take_trial_runs: Callable[[str], int],
     request_id: Callable[[Request], str],
     benchmark_info: Callable[[], dict[str, Any]] | None = None,
+    gateway: MppGateway | None = None,
+    paid_operations: dict[str, PaymentInfo] | None = None,
 ) -> None:
     config = settings.market
     assert config is not None
@@ -263,6 +295,47 @@ def add_market_routes(
             "custody": custody,
             "settlement": {"status": result.settlement_status, **relayer.db.proofs(result.receipt_id)},
         }
+
+    def answer_price(task_class: str) -> int:
+        """The price of one answer bought with an MPP credential, in base units of the token. A charge is a
+        fixed amount taken before the job runs, so it has to cover the most the job can cost the service's
+        caller account at the contract: every rung of the ladder, the percentage fee and the flat per-job fee
+        (`worst_case`). The margin is added to that."""
+        assert gateway is not None
+        return -(-relayer.worst_case(task_class) * (10_000 + gateway.settings.margin_bps) // 10_000)
+
+    def paid_answer(request: Request, body: MarketAnswerRequest, task_class: str) -> Response:
+        """An answer paid for with an MPP credential. Custodial for the length of one job: the payment goes
+        to the service's recipient account, and the job is signed and funded by the service's caller account."""
+        assert gateway is not None
+        if runtime.custodial is None:
+            raise ApiError(501, "custodial_path_off", "this service holds no caller account; sign the job yourself")
+        outcome = gateway.charge(
+            request, product="answer", price=lambda: answer_price(task_class),
+            description=f"One verified answer (task class {task_class})",
+        )  # fmt: skip
+        if not isinstance(outcome, Paid):
+            return outcome
+        paid = outcome
+        origin = "operator" if from_hex(paid.payer, 20) in relayer.market.operator_callers else "third_party"
+        try:
+            budget = relayer.worst_case(task_class)
+            result = relayer.answer_custodial(
+                runtime.custodial, body.prompt, task_class, budget, key_id=None, origin=origin
+            )
+        except Exception as error:  # noqa: BLE001 - whatever stopped the job, the payment was taken: say what is owed
+            code = error.code if isinstance(error, ApiError) else type(error).__name__
+            row = gateway.owe_refund(paid, f"the job could not be run ({code})")
+            log(logger, "market_job_failed_after_payment", request_id=request_id(request), payment_id=row.payment_id, error=code)
+            return failed_after_payment(paid, row, "job_failed_after_payment", "The job could not be run.")
+        log_job(request, result, None, origin)
+        if result.answer is None:
+            row = gateway.owe_refund(paid, "the job ended with no answer", result.receipt_id)
+            content = answer_body(result, "custodial", False) | {"payment": row.public(), "notice": refund_notice(row)}
+        else:
+            row = gateway.deliver(paid, result.receipt_id)
+            content = answer_body(result, "custodial", True) | {"payment": row.public()}
+        return paid.receipt(JSONResponse(content))
 
     def log_job(request: Request, result: MarketResult, key_id: int | None, origin: str) -> None:
         log(
@@ -337,8 +410,11 @@ def add_market_routes(
                 "ladder": relayer.market.ladder,
             },
             "benchmark": benchmark_info() if benchmark_info else None,
+            "mpp": mpp_info(),
             "paths": {
+                "mpp": gateway is not None and runtime.custodial is not None,
                 "custodial": runtime.custodial is not None,
+                "sending": runtime.sender.status() if runtime.sender is not None else {"sending": False},
                 "custodial_caller": to_hex(runtime.custodial.address) if runtime.custodial else None,
                 "non_custodial": True,
             },
@@ -351,6 +427,23 @@ def add_market_routes(
                 "trial_runs_per_ip_per_day": settings.trial_runs_per_ip_per_day,
             },
             "stats": stats_body(),
+        }
+
+    def mpp_info() -> dict[str, Any] | None:
+        if gateway is None:
+            return None
+        prices: dict[str, str | None] = {}
+        for task_class in settings.task_classes:
+            try:
+                prices[task_class] = str(answer_price(task_class))
+            except Exception:  # noqa: BLE001 - a class nobody quotes has no price; the description must still answer
+                prices[task_class] = None
+        return gateway.describe() | {
+            "answer_price": prices,
+            "answer_price_rule": "the most the job can cost at current quotes (every rung, the percentage fee and "
+            f"the flat fee), plus a margin of {gateway.settings.margin_bps} basis points",
+            "custody": "custodial for the duration of one job: the payment goes to the service, and the service's "
+            "own caller account signs and funds the job at the settlement contract",
         }
 
     @app.get("/v1/providers")
@@ -430,9 +523,10 @@ def add_market_routes(
 
     @app.post("/v1/answers", responses={402: {"description": "Payment required"}})
     def answers(request: Request, body: MarketAnswerRequest, key: MaybeKey) -> Any:
-        """A verified answer. Two ways to pay: an API key (custodial: the service signs the job from
-        an account it holds and debits the key's credit), or an `authorization` the caller signed itself
-        (non-custodial: the contract charges the caller's own channel credit)."""
+        """A verified answer. Three ways to pay: an `authorization` the caller signed itself (non-custodial:
+        the contract charges the caller's own channel credit); an API key (custodial: the service signs the job
+        from an account it holds and debits the key's credit); or neither, which gets a 402 with an MPP
+        challenge to pay with a stock MPP client (custodial for that one job; see mpp_gateway.py)."""
         check_prompt(body.prompt)
         task_class = task_class_of(body.task_class)
         if body.authorization is not None:
@@ -456,7 +550,7 @@ def add_market_routes(
                 )  # fmt: skip
             return answer_body(result, "non_custodial", False)
         if key is None:
-            return payment_required()
+            return payment_required() if gateway is None else paid_answer(request, body, task_class)
         if runtime.custodial is None:
             raise ApiError(501, "custodial_path_off", "this service holds no caller account; sign the job yourself")
         origin = "operator" if key.id in config.operator_key_ids else "third_party"
@@ -498,42 +592,40 @@ def add_market_routes(
 
     # ---- discovery ---------------------------------------------------------------------------
 
-    def openapi() -> dict[str, Any]:
-        """OpenAPI 3.1 with MPP discovery metadata: `x-service-info` at the root and `x-payment-info`
-        on the paid operation. The price is dynamic (it follows the providers' quotes), so no amount
-        is posted; the 402 and `/v1/jobs` give the figure for a request."""
-        if app.openapi_schema:
-            return app.openapi_schema
-        schema = get_openapi(title=app.title, version=app.version, openapi_version="3.1.0", routes=app.routes)
-        schema["x-service-info"] = {
-            "categories": ["ai", "compute"],
-            "docs": {
-                "homepage": "https://github.com/impolitecompany/verified-work",
-                "apiReference": "/openapi.json",
-                "llms": "https://github.com/impolitecompany/verified-work/blob/main/service/README.md",
-            },
-        }
-        operation = schema["paths"]["/v1/answers"]["post"]
-        operation["x-payment-info"] = {
+    def answer_payment_info() -> dict[str, Any]:
+        """`x-payment-info` of `POST /v1/answers` for `/openapi.json` (see discovery.py)."""
+        if gateway is None:
+            # Not payable by a stock client: the caller signs a job authorization against channel credit.
+            return {
+                "offers": [
+                    {
+                        "method": "tempo", "intent": "session", "currency": to_hex(relayer.market.token), "amount": None,
+                        "description": "Channel whose payee is the WorkSettlement contract; charged per job by the "
+                        "contract, only for answers that match the final answer. Nothing is charged for no answer.",
+                    }
+                ],
+                "network": f"eip155:{domain.chain_id}", "recipient": to_hex(domain.verifying_contract), "unitType": "request",
+            }  # fmt: skip
+        default = settings.task_classes[0]
+        try:
+            amount: int | None = answer_price(default)
+        except Exception:  # noqa: BLE001 - the description of the offer must not fail with the providers or the chain
+            amount = None
+        return {
             "offers": [
-                {
-                    "method": "tempo",
-                    "intent": "session",
-                    "currency": to_hex(relayer.market.token),
-                    "amount": None,
-                    "description": "Channel whose payee is the WorkSettlement contract; charged per job by the "
-                    "contract, only for answers that match the final answer. Nothing is charged for no answer.",
-                }
+                gateway.offer(
+                    amount,
+                    f"One verified answer. The amount is the price for task class '{default}' when this document "
+                    "was written; the price follows the providers' quotes and the task class, and the 402 challenge "
+                    "of a request states it.",
+                )
             ],
-            "network": f"eip155:{domain.chain_id}",
-            "recipient": to_hex(domain.verifying_contract),
-            "unitType": "request",
-        }
-        operation.setdefault("responses", {})["402"] = {"description": "Payment required"}
-        app.openapi_schema = schema
-        return schema
+            "network": f"eip155:{gateway.settings.chain_id}", "recipient": gateway.settings.recipient,
+            "unitType": "request", "dynamic": True,
+        }  # fmt: skip
 
-    app.openapi = openapi  # type: ignore[method-assign]
+    if paid_operations is not None:
+        paid_operations["/v1/answers"] = answer_payment_info
     app.state.market = runtime
 
 

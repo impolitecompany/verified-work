@@ -12,7 +12,7 @@ dependencies = [
     "pycryptodome>=3.20",
     "pydantic>=2.7",
     "uvicorn>=0.30",
-    "vw-client[market,mpp]",
+    "vw-client[market,mpp,kms]",  # kms: boto3, so that role keys can live in AWS KMS
 ]
 
 [build-system]
@@ -25,6 +25,7 @@ dev = [
     "pytest>=9.2.0",
     "mypy>=1.11",
     "ruff>=0.6",
+    "pytest-timeout>=2.4.0",
 ]
 
 [tool.uv.sources]
@@ -33,6 +34,8 @@ vw-client = { path = "../client", editable = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A test that hangs fails after this many seconds instead of stalling `make ci`.
+timeout = 60
 
 [tool.ruff]
 line-length = 120

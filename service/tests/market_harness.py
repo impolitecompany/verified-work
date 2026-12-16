@@ -19,7 +19,7 @@ import uvicorn
 from vw_client.bids import BidPolicy, StandingBid
 from vw_client.canonical import keccak256
 from vw_client.provider_server import JobCheck, Limits, ModelFailure, ModelReply, ProviderNode, create_provider_app
-from vw_client.settlement import Signer
+from vw_client.settlement import LocalSigner, Signer
 from vw_client.settlement_backend import MemorySettlement
 
 from vw_service.config import MarketConfig, Settings
@@ -47,7 +47,7 @@ class ManualClock:
 
 def key(name: str) -> Signer:
     """A throwaway key derived from a fixed string. Never funded anywhere."""
-    return Signer(keccak256(f"vw-market-test:{name}".encode()))
+    return LocalSigner(keccak256(f"vw-market-test:{name}".encode()))
 
 
 class TableAccess:

@@ -404,3 +404,74 @@ def test_market_columns_are_migrated_on_postgres_too(postgres_url: str) -> None:
     assert row.address == ADDRESS and row.access_token == ""
     assert [job.job_key for job in store.due()] == ["0x01"]
     assert MarketStore(database).migrated == []
+
+
+def test_mpp_payments_replay_sends_and_benchmark_tokens_on_both_engines(open_any: StoreFactory) -> None:
+    """The tables added with MPP payment and with sending, and the benchmark column added after its first
+    release, behave the same on SQLite and on Postgres."""
+    import asyncio
+
+    from vw_service import benchmarks
+    from vw_service.mpp_gateway import PaymentLedger, ReplayStore
+    from vw_service.sender import SendLedger, fee_micro
+
+    clock = Clock()
+    database = open_any().database
+    # A benchmarks table from before `access_hash` gets the column at start, once.
+    with database.begin(True) as con:
+        con.execute(benchmarks.SCHEMA.replace(",\n    access_hash TEXT", ""))
+    bench_store = benchmarks.BenchmarkStore(database, lambda: int(clock()), None, 30)
+    benchmarks.BenchmarkStore(database, lambda: int(clock()), None, 30)  # a second start adds nothing and does not fail
+    token, token_hash = benchmarks.new_access_token()
+    bench_id = bench_store.create(benchmarks.NO_KEY, 3, 1, paid=True, access_hash=token_hash)
+    assert bench_id is not None
+    row = bench_store.get(bench_id)
+    assert row is not None and row.opened_by(token) and not row.opened_by(benchmarks.new_access_token()[0])
+
+    # Payments: one transfer buys one thing, also for a second object on the same database.
+    ledger, other = PaymentLedger(database, lambda: int(clock())), PaymentLedger(open_any().database, lambda: int(clock()))
+    claim = {"challenge_id": "c1", "product": "answer", "payer": "0x" + "aa" * 20, "amount": 4_000, "currency": "0x" + "20" * 20, "chain_id": 4217}
+    first = ledger.claim(reference="0x" + "11" * 32, **claim)
+    assert first is not None and other.claim(reference="0x" + "11" * 32, **claim) is None
+    assert ledger.deliver(first.payment_id, "rcpt_1").status == "delivered"
+    second = ledger.claim(reference="0x" + "22" * 32, **claim)
+    assert second is not None
+    owed = ledger.owe_refund(second.payment_id, "no answer", "rcpt_2")
+    assert (owed.status, owed.refund_amount) == ("refund_owed", 4_000)
+    assert [r.payment_id for r in other.listing(refunds_only=True)] == [second.payment_id]
+    assert other.mark_refunded(second.payment_id, "0x" + "33" * 32) and not other.mark_refunded(second.payment_id, "0x" + "44" * 32)
+    found = ledger.by_reference("0x" + "22" * 32)
+    assert found is not None and found.status == "refunded" and ledger.by_receipt("rcpt_1") is not None
+    clock.time += 1_000
+    assert ledger.reconcile() == 0 and isinstance(ledger.totals(), dict)
+
+    async def replay() -> None:
+        store = ReplayStore(database, clock)
+        assert await store.put_if_absent("k", {"a": 1}) and not await store.put_if_absent("k", {"a": 2})
+        assert await store.get("k") == {"a": 1}
+        assert await store.put_if_absent_until("short", 1, clock() + 5)
+        clock.time += 6
+        assert await store.get("short") is None and await store.put_if_absent("short", 2)
+        await store.delete("k")
+        assert await store.get("k") is None
+
+    asyncio.run(replay())
+
+    # Sends: the lease, the record of a transaction, its replacement, the spend, the failure count, the halt.
+    sends = SendLedger(database, clock)
+    assert sends.lease("one") and not SendLedger(open_any().database, clock).lease("two") and sends.lease("one")
+    sent = sends.record(7, 0, "0x" + "55" * 32, 300_000, 20 * 10**9, 10**9)
+    assert sends.spent_today() == fee_micro(300_000, 20 * 10**9) and [r.id for r in sends.pending()] == [sent.id]
+    bumped = sends.replaced(sent, "0x" + "66" * 32, 25 * 10**9, 2 * 10**9)
+    assert bumped.hashes == ("0x" + "55" * 32, "0x" + "66" * 32) and bumped.max_fee == 25 * 10**9
+    sends.finish(bumped, "confirmed", 1_234, note="done")
+    assert sends.spent_today() == 1_234 and sends.pending() == [] and sends.recent()[0].status == "confirmed"
+    assert sends.failed(7, "reverted") == 1 and sends.failed(7, "reverted") == 2 and sends.attempts(7) == 2
+    assert sends.failures()[7]["attempts"] == 2
+    sends.retry(7)
+    assert sends.attempts(7) == 0 and sends.halted() is None
+    sends.halt("daily gas cap reached")
+    assert sends.halted() == "daily gas cap reached"
+    sends.release("one")
+    clock.time += 86_400
+    assert sends.halted() is None and sends.spent_today() == 0 and SendLedger(open_any().database, clock).lease("two")

@@ -22,12 +22,14 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from vw_client.canonical import canonical
 
 from . import __version__
-from .benchmarks import BenchmarkSetup, add_benchmark_routes, setup_from_env
+from .benchmarks import ACCESS_TOKEN_PREFIX, BenchmarkSetup, add_benchmark_routes, setup_from_env
 from .config import TASK_CLASS_PATTERN, Settings, micro_to_usd_str, nano_to_usd
+from .discovery import PaymentInfo, install_discovery
 from .errors import ApiError, error_body
 from .evaluations import EvalItem, item_reservation, new_evaluation_id, run_evaluation
 from .logs import configure, log
 from .market_api import MarketRuntime, add_market_routes, build_market
+from .mpp_gateway import MppGateway, add_payment_routes
 from .pipeline import JobReport, Pipeline
 from .providers import LiveProviders, Providers, ProvidersUnavailable, RecordedProviders
 from .store import DAY, KeyRow, Store, subject_for_ip
@@ -136,9 +138,10 @@ def create_app(
     market: MarketRuntime | None = None,
     store: Store | None = None,
     benchmark: BenchmarkSetup | None = _DEFAULT,
+    payments: MppGateway | None = _DEFAULT,
 ) -> FastAPI:
-    """`providers`, `rng`, `market`, `store` and `benchmark` are injection points for tests; by default all
-    follow `settings`."""
+    """`providers`, `rng`, `market`, `store`, `benchmark` and `payments` are injection points for tests; by
+    default all follow `settings`."""
     configure()
     settings = settings or Settings.from_env(os.environ)
     store = store or Store(settings.database)
@@ -153,6 +156,8 @@ def create_app(
             if settings.market is not None and settings.market.watch_seconds > 0:
                 # Jobs must settle, and trusted answers be posted, before their deadlines even when no request arrives.
                 market.relayer.watch_in_thread(settings.market.watch_seconds)
+            if market.sender is not None and settings.market is not None:
+                market.sender.watch_in_thread(settings.market.send_seconds)
     elif providers is _DEFAULT:
         providers, reason = build_providers(settings, store)
     pipeline = Pipeline(settings, store, providers, reason, rng)
@@ -232,6 +237,8 @@ def create_app(
         if header is None:
             return None
         scheme, _, raw_key = header.partition(" ")
+        if scheme.lower() == "payment":
+            return None  # an MPP credential, not an API key: the paid routes verify it (mpp_gateway.py)
         key = store.find_key(raw_key.strip()) if scheme.lower() == "bearer" and raw_key.strip() else None
         if key is None:
             raise ApiError(401, "invalid_api_key", "the API key is not valid")
@@ -247,6 +254,15 @@ def create_app(
         if key is None:
             raise ApiError(401, "missing_api_key", "send the API key as 'Authorization: Bearer <key>'")
         return key
+
+    def require_benchmark_reader(request: Request, subject: Annotated[str, Depends(limit_ip)]) -> KeyRow | str:
+        """For reading or deleting one benchmark only: an API key, or that benchmark's access token (returned
+        as it was sent, for the route to compare with the hash on the benchmark's row). No other route uses
+        this, so a token is an invalid API key everywhere else."""
+        scheme, _, value = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() == "bearer" and value.strip().startswith(ACCESS_TOKEN_PREFIX):
+            return value.strip()
+        return require_key(request, subject)
 
     IpSubject = Annotated[str, Depends(limit_ip)]
     Key = Annotated[KeyRow, Depends(require_key)]
@@ -336,11 +352,21 @@ def create_app(
         backend = market.relayer.backend
         return backend.fee_bps(), backend.flat_fee(), f"read from the settlement contract {settings.market.settlement_address}"  # type: ignore[union-attr]
 
+    gateway: MppGateway | None = (
+        MppGateway.from_env(settings.mpp, store.database, store.now, os.environ) if payments is _DEFAULT else payments
+    )
+    app.state.payments = gateway
+    paid_operations: dict[str, PaymentInfo] = {}
     benchmark_info = add_benchmark_routes(
         app, settings=settings.benchmark, database=store.database, clock=store.now,
         setup=setup_from_env(settings.benchmark) if benchmark is _DEFAULT else benchmark, require_key=require_key,
         max_input_chars=settings.max_prompt_chars, live_terms=contract_terms if market is not None else None,
+        optional_key=optional_key, gateway=gateway, require_reader=require_benchmark_reader, paid_operations=paid_operations,
     )  # fmt: skip
+    add_payment_routes(app, gateway, limit_ip)
+    if gateway is not None:
+        # After the benchmark table exists: a paid run that a restart cut off, or that failed, is a refund owed.
+        gateway.ledger.reconcile()
     if benchmark is _DEFAULT and settings.benchmark.purge_seconds > 0:
         # Retention must hold on an idle service too: expired reports go on a timer, like the market's watcher.
         app.state.benchmarks.watch_in_thread(settings.benchmark.purge_seconds)
@@ -348,7 +374,7 @@ def create_app(
         add_market_routes(
             app, settings=settings, store=store, runtime=market, limit_ip=limit_ip, optional_key=optional_key,
             check_prompt=check_prompt, take_trial_runs=take_trial_runs, request_id=_request_id,
-            benchmark_info=benchmark_info,
+            benchmark_info=benchmark_info, gateway=gateway, paid_operations=paid_operations,
         )  # fmt: skip
 
     @app.get("/healthz")
@@ -391,6 +417,7 @@ def create_app(
                 "trial_daily_spend_cap_usd": nano_to_usd(settings.trial_daily_spend_cap_nano),
             },
             "benchmark": benchmark_info(),
+            "mpp": gateway.describe() if gateway is not None else None,
         }
 
     @route("get", "/v1/examples")
@@ -532,7 +559,12 @@ def create_app(
         _owned(found[0], key, "receipt")
         if market is not None:
             # What proves the receipt on-chain: job keys, channel, settlement batch and transaction, upstream payments.
-            return found[1] | {"proofs": market.relayer.db.proofs(receipt_id)}
+            # For a job paid with an MPP credential: that payment, and any refund owed for it.
+            payment = gateway.ledger.by_receipt(receipt_id) if gateway is not None else None
+            return found[1] | {
+                "proofs": market.relayer.db.proofs(receipt_id),
+                "payment": payment.public() if payment else None,
+            }
         return found[1]
 
     @app.get("/v1/account")
@@ -549,6 +581,7 @@ def create_app(
             "usage": store.usage(current.id),
         }
 
+    install_discovery(app, paid_operations, ["ai", "compute"] if in_market else ["ai"])
     return app
 
 

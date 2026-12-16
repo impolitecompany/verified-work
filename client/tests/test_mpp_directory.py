@@ -229,7 +229,7 @@ def test_the_cli_refuses_to_build_a_provider_that_cannot_check_jobs() -> None:
 def test_the_cli_built_provider_reads_the_contract_before_any_model_call(reason: str, spoil: Any) -> None:
     from vw_client.canonical import keccak256, task_class_id
     from vw_client.provider_server import ProviderError
-    from vw_client.settlement import JobAuthorization, Signer
+    from vw_client.settlement import JobAuthorization, LocalSigner
 
     rpc = Rpc()
     node = build_node(CHAIN_CONFIG, ENV, rpc=rpc)
@@ -241,7 +241,7 @@ def test_the_cli_built_provider_reads_the_contract_before_any_model_call(reason:
             raise AssertionError("no model call may be made for a job that is not backed")
 
     node.access = Upstream()
-    caller = Signer("0x" + "22" * 32)
+    caller = LocalSigner("0x" + "22" * 32)
     auth = JobAuthorization(
         caller.address, 1, node.token, node.address, b"\x0b" * 20, bytes(20), b"\x0c" * 20, task_class_id("arith"),
         keccak256(b"q"), 1_000, 1_000, 0, 1_000, 200, 0, 5_000, 2**33, 2**33 + 600,

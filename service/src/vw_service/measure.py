@@ -37,7 +37,7 @@ from vw_client.provider_cli import ConfigError, build_access, serve_in_thread
 from vw_client.provider_server import JobCheck, Limits, ProviderNode, create_provider_app
 from vw_client.replay import TRUSTED_MODEL
 from vw_client.selection_eval import FAMILIES, MIDDLE_MODEL
-from vw_client.settlement import Signer, from_hex, to_hex
+from vw_client.settlement import LocalSigner, from_hex, to_hex
 from vw_client.settlement_backend import MemorySettlement
 
 from .config import OUSD, MarketConfig, Settings
@@ -105,7 +105,7 @@ def run(args: argparse.Namespace, env: Mapping[str, str]) -> dict[str, Any]:
         ledger = SpendLedger(SpendLimits(args.daily_cap_usd, args.per_call_max_usd, args.session_deposit_cap_usd))
 
     token = from_hex(OUSD, 20)
-    caller, treasury = Signer(os.urandom(32)), Signer(os.urandom(32))  # throwaway: exist only in this process
+    caller, treasury = LocalSigner(os.urandom(32)), LocalSigner(os.urandom(32))  # throwaway: exist only in this process
     clock = SkewedClock()
     backend = MemorySettlement(treasury=treasury.address, fee_bps=FEE_BPS, clock=clock)
     backend.set_token_allowed(token)
@@ -140,7 +140,7 @@ def run(args: argparse.Namespace, env: Mapping[str, str]) -> dict[str, Any]:
             access, start_nano, _ = build_access(access_config, env, ledger)
             role = "mid" if model == MIDDLE_MODEL else "trusted" if model == TRUSTED_MODEL else "low_cost"
             node = ProviderNode(
-                signer=Signer(os.urandom(32)), domain=backend.domain, token=token, task_classes=classes,
+                signer=LocalSigner(os.urandom(32)), domain=backend.domain, token=token, task_classes=classes,
                 roles=(role,), family=FAMILIES[model], access=access,
                 bid=StandingBid(FEE_BPS, start_nano), clock=clock, outcome_source=backend.settled_event,
                 funds_check=JobCheck(backend), limits=Limits(max_open_exposure=10**9, max_open_jobs=10**6),

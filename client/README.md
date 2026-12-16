@@ -271,17 +271,18 @@ Prices (cheap 10000, trusted 100000), budget (150000) and fee (250 bps) are repl
 
 ## The provider market (settlement through `WorkSettlement`)
 
-Installed with the extras `market` (signing, the provider protocol and server, the caller SDK) and `mpp`
-(buying answers from MPP directory services). The service's README describes the market as a whole
+Installed with the extras `market` (signing, the provider protocol and server, the caller SDK), `mpp`
+(buying answers from MPP directory services) and `kms` (boto3, for keys held in AWS KMS). The service's README describes the market as a whole
 (`../service/README.md`, "Market mode"); the pieces that live here:
 
 | Module | What it is |
 |---|---|
 | `settlement.py` | The contract's message formats and nothing else: domain, type hashes, job key, commitment, digests, fee, signature checks, `ASSUMPTIONS`. Domain version 3: 18-field `JobAuthorization` with `midProvider`, `maxPriceMid` and `maxFlatFee`, `MidAnswer`, outcome `MidDecided`, reasons 20 to 26, the flat fee in `expected_event` and `budget_for`. Checked against all four jobs of `../contracts/vectors.json` (decided by the mid provider, escalated past it, no mid provider, agreed with a flat fee) |
-| `settlement_backend.py` | `SettlementBackend`; `MemorySettlement`, a mirror of the contract's `_settleOne`; `ChainSettlement`, which works only on chains 31337 and 42431 and only calls `eth_call` and `eth_estimateGas`, returning unsigned transactions for an operator (`pullAndSettleBatch`, `pull`, `postTrustedAnswer`). It has no method that signs or sends; the only code that does is the service's testnet runner |
+| `signers.py` | Who signs. `Signer` is the one interface every signing site takes: `address`, `sign_digest` (the EIP-712 messages) and `sign_transaction` (an EIP-1559 dict or a `pytempo.TempoTransaction`). `LocalSigner` holds a key in the process (tests, local trials, testnet keystores). `KmsSigner` uses a key in AWS KMS (key spec `ECC_SECG_P256K1`, `kms:Sign` with `MessageType=DIGEST`, `kms:GetPublicKey`): the address is derived from the DER public key, the DER signature is parsed, `s` is put in the low half of the curve order, and `v` is found by recovering with both parities against the known address; a reply that recovers to another address is refused. boto3 is created with no credentials passed, so they come from the AWS default chain (on ECS the task role). Tested against a fake KMS client only (`tests/test_signers.py`), never against AWS |
+| `settlement_backend.py` | `SettlementBackend`; `MemorySettlement`, a mirror of the contract's `_settleOne`; `ChainSettlement`, which by default works only on chains 31337 and 42431 (mainnet, 4217, only when whoever constructs it names it in `allowed_chain_ids`; the provider CLI does so on `"allow_mainnet": true` in its config) and only calls `eth_call` and `eth_estimateGas`, returning unsigned transactions for an operator (`pullAndSettleBatch`, `pull`, `postTrustedAnswer`). It has no method that signs or sends; the only code that does is the service's testnet runner |
 | `provider_protocol.py` | The provider protocol `vw-provider/2` (low-cost, mid and trusted roles; `prepare` before a job exists, and a commit that is declined when there is no answer): its specification, messages and the client a relayer uses |
 | `provider_server.py` | The reference provider: `ProviderNode` and its HTTP app; model access is pluggable (`RecordedAccess`, `OpenAICompatibleAccess`, `mpp_access.MppAccess`) |
-| `provider_cli.py` | `python -m vw_client.provider_cli check|serve|register --config provider.json` |
+| `provider_cli.py` | `python -m vw_client.provider_cli check|serve|register --config provider.json`. The provider's signing key is a local key (`"key_env"`: the name of a variable) or a KMS key (`"kms_key"`: id, alias or ARN), never both. The payer key of its upstream MPP payments (`"payer_key_env"`) can only be local: pympp 0.32 signs Tempo transactions from the raw key (`TempoAccount.private_key`) and offers no signer hook, so keep that account's balance small |
 | `bids.py` | A provider's standing bid per task class: rolling upstream cost and pass rate, a margin, and a floor at expected cost |
 | `mpp_access.py` | Buys one model answer over MPP with pympp. Refuses to start without a daily cap, a per-call maximum and a session deposit cap; intent `charge` (default) or `session` per upstream service |
 | `mpp_directory.py` | The cached directory listing, its refresh, unpaid 402 quotes, and the pricing table. Cannot pay |

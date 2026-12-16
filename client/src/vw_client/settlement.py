@@ -18,6 +18,10 @@ from typing import Any
 
 from .canonical import keccak256
 from .model import Address
+from .signers import KmsSigner as KmsSigner  # noqa: PLC0414 - re-exported: the signer names are imported from here
+from .signers import LocalSigner as LocalSigner  # noqa: PLC0414 - re-exported: the signer names are imported from here
+from .signers import Signer as Signer  # noqa: PLC0414 - re-exported: the signer names are imported from here
+from .signers import SignerError as SignerError  # noqa: PLC0414 - re-exported: the signer names are imported from here
 
 ASSUMPTIONS = (
     "EIP-712 domain: name 'WorkSettlement', version '3', chainId, verifyingContract = the proxy address.",
@@ -376,24 +380,6 @@ def budget_for(prices: Iterable[int], fee_bps: int, flat_fee: int = 0) -> int:
 
 
 # ---- signatures ------------------------------------------------------------------------------
-
-
-class Signer:
-    """A secp256k1 key that signs 32-byte digests. The key never appears in a repr."""
-
-    def __init__(self, private_key: bytes | str) -> None:
-        from eth_account import Account
-
-        self._account = Account.from_key(private_key)
-        self.address: Address = bytes.fromhex(self._account.address[2:])
-
-    def __repr__(self) -> str:
-        return f"Signer({to_hex(self.address)})"
-
-    def sign_digest(self, digest: bytes) -> bytes:
-        """65 bytes: r || s || v, v in {27, 28}, low s."""
-        signed = self._account.unsafe_sign_hash(digest)
-        return bytes(signed.signature)
 
 
 def recover(digest: bytes, signature: bytes) -> Address | None:

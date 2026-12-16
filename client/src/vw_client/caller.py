@@ -4,7 +4,7 @@ This SDK opens nothing on-chain and sends no transaction. It produces the EIP-71
 wallet signs (one JobAuthorization per request, a channel voucher to fund them), signs them when given a
 key, and verifies that the settlement recorded for a job is the one the caller authorized.
 
-    account = CallerAccount(Signer(key), Domain(chain_id, settlement_address))
+    account = CallerAccount(LocalSigner(key), Domain(chain_id, settlement_address))
     request = account.sign_request(prompt, task_class, now)        # proves the caller is the one asking
     proposal = market.propose(prompt, task_class, budget, request) # the relayer picks the pair and the rungs
     auth = proposal.authorization                                   # one job per request

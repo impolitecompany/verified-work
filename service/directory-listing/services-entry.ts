@@ -1,8 +1,8 @@
 // DRAFT. Not submitted. Entry for `schemas/services.ts` in github.com/tempoxyz/mpp, written against the
-// `ServiceDef` type as it was in that file on 2026-12-15.
+// `ServiceDef` and `EndpointDef` types as they were in that file at commit b5ee8cd.
 //
-// Before this can be submitted (see PR.md): the service must be live on Tempo mainnet, the placeholders
-// marked TODO must be filled in, and the inbound payment path must be one a stock MPP client can complete.
+// Before this can be submitted (see PR.md): the service must be live on Tempo mainnet and the placeholders
+// marked TODO must be filled in. The amounts below must be read again from the live `/openapi.json`.
 
   // ── Verified Work ─────────────────────────────────────────
   {
@@ -12,10 +12,10 @@
     url: "https://github.com/impolitecompany/verified-work",
     serviceUrl: "https://TODO.example", // TODO: the public host of the service
     description:
-      "Answers checked by agreement. Two low-cost models answer independently behind a commit and reveal; if they agree you pay only those two, and if they disagree a stronger model decides. A settlement contract on Tempo pays each model provider only when its answer equals the final answer, and charges nothing when a job ends with no answer.",
+      "Answers checked by agreement. Two low-cost models answer independently behind a commit and reveal; if they agree the job is done, and if they disagree a stronger model decides. A settlement contract on Tempo pays each model provider only when its answer equals the final answer. Also sells a fixed-price benchmark of that method on your own examples.",
     categories: ["ai"],
     integration: "first-party",
-    tags: ["llm", "verification", "agreement", "pay-on-agreement", "chat", "ai"],
+    tags: ["llm", "verification", "agreement", "benchmark", "chat"],
     status: "beta",
     docs: {
       homepage: "https://github.com/impolitecompany/verified-work",
@@ -27,22 +27,35 @@
       name: "Impolite Company",
       url: "https://github.com/impolitecompany",
     },
-    realm: "verified-work",
-    intent: "session",
+    realm: "TODO.example", // TODO: must equal VW_MPP_REALM on the live service
+    intent: "charge",
     payments: [{ method: "tempo", currency: ousd(4217).address, decimals: 6 }],
     endpoints: [
       {
         route: "POST /v1/answers",
-        desc: "One verified answer. Paid from a Tempo channel whose payee is the WorkSettlement contract; the contract charges per job, only for answers that match the final answer.",
+        desc: "One verified answer to a prompt. One charge per request; the answer comes back with a Payment-Receipt and a receipt id. If the job ends with no answer the full amount is owed back and the response says so.",
         dynamic: true,
         amountHint:
-          "Follows the providers' signed quotes; about $0.002 to $0.004 per answer on the measured task set, never above the max_price you send",
+          "TODO: read from the live /openapi.json. The most the job can cost at the providers' current quotes plus a 10% margin, fixed per request before the job runs",
         unitType: "request",
+        // An unpaid POST answers 402 and starts no work, so it is safe to repeat.
+        healthCheck: { body: { prompt: "What is 17 + 25? Answer with the number only." } },
+      },
+      {
+        route: "POST /v1/benchmarks",
+        desc: "A benchmark of agreement-checked answers against single models on up to 100 of your own examples, with three reports. Returns an access token for the result.",
+        amount: "49000000", // TODO: must equal VW_BENCHMARK_PRICE_USD on the live service
+        unitType: "request",
+        healthCheck: false, // the body is a full benchmark request
+      },
+      {
+        route: "GET /v1/benchmarks/{id}",
+        desc: "Free. Status and reports of a benchmark, with the access token returned at purchase",
         healthCheck: false,
       },
       {
-        route: "POST /v1/jobs",
-        desc: "Free. Returns the job authorizations (EIP-712 typed data) for a prompt, for the caller to check and sign",
+        route: "GET /v1/payments/{payment_id}",
+        desc: "Free. What an MPP payment bought, and whether a refund is owed or was sent",
         healthCheck: false,
       },
       {
@@ -51,7 +64,7 @@
       },
       {
         route: "GET /v1/info",
-        desc: "Free. Chain, settlement contract, token, fee, task classes and limits",
+        desc: "Free. Chain, settlement contract, token, fee, task classes, limits and current MPP prices",
       },
     ],
   },

@@ -50,7 +50,8 @@ from .settlement import (
 RESERVE_ADDRESS = bytes.fromhex("4d50500000000000000000000000000000000000")  # TIP-1034 precompile
 ROLE_A, ROLE_B, ROLE_TRUSTED, ROLE_MID = 0, 1, 2, 3
 DEFAULT_ADDRESS = bytes.fromhex("5e771e000000000000000000000000000000beef")  # in-memory only
-ALLOWED_CHAIN_IDS = (31337, 42431)  # a local node, Tempo testnet. Mainnet (4217) is refused on purpose.
+ALLOWED_CHAIN_IDS = (31337, 42431)  # the default: a local node, Tempo testnet
+TEMPO_MAINNET = 4217  # allowed only when the caller of `ChainSettlement` names it (see `allowed_chain_ids`)
 VOUCHER_TYPEHASH = keccak256(b"Voucher(bytes32 channelId,uint96 cumulativeAmount)")
 _RESERVE_DOMAIN_TYPEHASH = keccak256(
     b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
@@ -768,14 +769,18 @@ def _descriptor_tuple(descriptor: ChannelDescriptor) -> tuple[Any, ...]:
 class ChainSettlement:
     """Reads the contract, simulates settlements, returns unsigned transactions. It cannot send.
 
-    There is no method here that signs or broadcasts, and the constructor refuses every chain except
-    31337 and 42431, whatever the node says it is.
+    There is no method here that signs or broadcasts, and the constructor refuses every chain that is
+    not in `allowed_chain_ids`, whatever the node says it is. By default those are 31337 and 42431;
+    mainnet (4217) has to be named by whoever constructs this, which the service and the provider do only
+    on an explicit setting.
     """
 
-    def __init__(self, rpc: Rpc, address: Address, sender: Address = ZERO_ADDRESS) -> None:
+    def __init__(
+        self, rpc: Rpc, address: Address, sender: Address = ZERO_ADDRESS, allowed_chain_ids: Sequence[int] = ALLOWED_CHAIN_IDS
+    ) -> None:
         chain_id = int(rpc("eth_chainId", []), 16)
-        if chain_id not in ALLOWED_CHAIN_IDS:
-            raise SettlementError(f"chain {chain_id} is not allowed: only {ALLOWED_CHAIN_IDS}")
+        if chain_id not in allowed_chain_ids:
+            raise SettlementError(f"chain {chain_id} is not allowed: only {tuple(allowed_chain_ids)}")
         self._rpc = rpc
         self.chain_id = chain_id
         self.address = address

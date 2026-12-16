@@ -1,0 +1,553 @@
+"""Paying with a stock MPP client. The client here is pympp's own (`mpp.client.PaymentTransport` with the
+Tempo `charge` method): it is given a URL and a body and nothing else, reads the 402, pays and retries. The
+service runs in-process, the chain is `fake_mpp_rpc.FakeTempoNode`, the provider market is the localhost one
+of `market_harness`, and benchmark models are scripted. Nothing is paid and nothing leaves the machine.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import dataclasses
+import json
+from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fake_mpp_rpc import FakeTempoNode
+from market_harness import TOKEN, Market, running_market
+from mpp import Credential, Receipt
+from mpp.client import PaymentTransport
+from mpp.discovery import validate
+from mpp.methods.tempo import TempoAccount
+from mpp.methods.tempo import client as tempo_client
+from test_benchmarks import KEY, setup_for
+from test_market_api import AGREE, NOBODY, specs
+from vw_client.benchmark_demo import demo_set
+from vw_client.settlement import to_hex
+
+from vw_service import admin
+from vw_service.app import create_app
+from vw_service.config import BenchmarkSettings, ConfigError, MppSettings, Settings
+from vw_service.market_api import MarketRuntime
+from vw_service.mpp_gateway import MppGateway
+
+CHAIN = 42431
+OUSD = to_hex(TOKEN)
+RECIPIENT = "0x" + "5e" * 20
+RPC = "https://rpc.fake.test"
+BASE = "https://service.test"
+BENCHMARK_PRICE = 49_000_000
+PAYER = TempoAccount.from_key("0x" + "11" * 32)  # a throwaway key that exists only on the fake chain
+
+
+@dataclasses.dataclass
+class Shop:
+    world: Market
+    node: FakeTempoNode
+    app: Any
+    gateway: MppGateway
+    demo: Any
+    benchmark_runs: list[int]
+    seen: list[httpx.Request] = dataclasses.field(default_factory=list)  # every request the service received
+
+    @property
+    def payer(self) -> str:
+        return str(PAYER.address).lower()
+
+    def stock_client(self, before_paid_retry: Callable[[httpx.Request], Awaitable[httpx.Response | None]] | None = None) -> httpx.AsyncClient:
+        """An httpx client with pympp's payment transport, as a buyer's agent would have it. The hook, for
+        tests, runs when the client sends its paid retry; it may answer in the service's place."""
+        inner = httpx.ASGITransport(app=self.app)
+        shop = self
+
+        class Wire(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                await request.aread()
+                shop.seen.append(request)
+                if before_paid_retry is not None and request.headers.get("authorization", "").startswith("Payment "):
+                    answered = await before_paid_retry(request)
+                    if answered is not None:
+                        return answered
+                return await inner.handle_async_request(request)
+
+        method = tempo_client.charge(
+            account=PAYER, chain_id=CHAIN, rpc_url=RPC, currencies=[OUSD],
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(self.node.handle)),
+        )  # fmt: skip
+        return httpx.AsyncClient(transport=PaymentTransport(methods=[method], inner=Wire()), base_url=BASE, timeout=60)
+
+    def plain_client(self) -> httpx.AsyncClient:
+        """No payment transport: what the service answers to a client that cannot pay."""
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url=BASE, timeout=60)
+
+    def benchmark_body(self, count: int = 30) -> dict[str, Any]:
+        task = {k: v for k, v in self.demo.task.items() if k != "catalog_file"}
+        task["catalog"] = [{"id": item, "description": text} for item, text in self.demo.catalog]
+        rows = [{k: v for k, v in row.items() if k != "kind"} for row in self.demo.rows[:count]]
+        return {"task": task, "examples": rows, "current_cost_usd_per_call": "0.004"}
+
+    def jobs(self) -> int:
+        with self.world.store.database.begin(False) as con:
+            return int(con.execute("SELECT COUNT(DISTINCT receipt_id) FROM market_jobs").fetchone()[0])
+
+
+@pytest.fixture
+def shop(tmp_path: Path) -> Iterator[Shop]:
+    with running_market(tmp_path, specs(), task_classes=("arith", "trace")) as world:
+        node = FakeTempoNode(CHAIN)
+        node.mint(OUSD, str(PAYER.address), 200_000_000)
+        mpp = MppSettings(recipient=RECIPIENT, currency=OUSD, chain_id=CHAIN, rpc_url=RPC, realm="service.test")
+        settings = dataclasses.replace(world.settings, mpp=mpp, benchmark=BenchmarkSettings(), rate_per_ip_per_minute=100_000)
+        gateway = MppGateway(
+            mpp, world.store.database, world.store.now, secret_key="k" * 32,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(node.handle)),
+        )  # fmt: skip
+        demo, runs = demo_set("orders"), []
+        app = create_app(
+            settings, market=MarketRuntime(world.relayer, world.caller), store=world.store,
+            benchmark=setup_for(demo, KEY, runs), payments=gateway,
+        )  # fmt: skip
+        yield Shop(world, node, app, gateway, demo, runs)
+
+
+def run(scenario: Awaitable[Any]) -> Any:
+    return asyncio.run(scenario)  # type: ignore[arg-type]
+
+
+def capture() -> tuple[list[httpx.Request], Callable[[httpx.Request], Awaitable[httpx.Response | None]]]:
+    """A hook that keeps the client's paid retry from reaching the service, so a test can send it itself."""
+    held: list[httpx.Request] = []
+
+    async def hook(request: httpx.Request) -> httpx.Response | None:
+        held.append(request)
+        return httpx.Response(200, json={"held": True})
+
+    return held, hook
+
+
+async def paid_request(shop: Shop, path: str, body: dict[str, Any]) -> tuple[bytes, str]:
+    """Lets the stock client answer the 402 and pay on the fake chain, and returns (body, Authorization) of
+    its paid retry without delivering it."""
+    held, hook = capture()
+    async with shop.stock_client(hook) as client:
+        assert (await client.post(path, json=body)).json() == {"held": True}
+    return held[0].content, held[0].headers["authorization"]
+
+
+async def send(shop: Shop, path: str, content: bytes, authorization: str) -> httpx.Response:
+    async with shop.plain_client() as client:
+        return await client.post(path, content=content, headers={"Authorization": authorization, "Content-Type": "application/json"})
+
+
+# ---- the two purchases, with a client that knows nothing but the URL --------------------------------
+
+
+def test_a_stock_client_buys_an_answer_from_the_402_alone(shop: Shop) -> None:
+    async def scenario() -> None:
+        async with shop.stock_client() as client:
+            response = await client.post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"})
+        body = response.json()
+        assert response.status_code == 200, body
+        assert (body["answer"], body["status"], body["custody"]) == ("42", "agreed", "custodial")
+        # The 402 it was first answered with is a standard challenge, bound to the request's body.
+        first, retry = shop.seen[0], shop.seen[1]
+        assert "authorization" not in first.headers and retry.headers["authorization"].startswith("Payment ")
+        price = int(body["payment"]["amount"])
+        echoed = Credential.from_authorization(retry.headers["authorization"]).challenge
+        assert echoed.realm == "service.test" and echoed.intent == "charge" and echoed.method == "tempo"
+        # The price is the most the job can cost at current quotes, with the flat fee, plus the margin.
+        worst = shop.world.relayer.worst_case("arith")
+        assert price == -(-worst * 11_000 // 10_000) and worst > shop.world.backend.flat_fee() >= 0
+        # The payer's transfer is on the chain, to the configured recipient, for exactly that amount.
+        assert shop.node.balance(OUSD, RECIPIENT) == price and shop.node.balance(OUSD, shop.payer) == 200_000_000 - price
+        payment = body["payment"]
+        assert (payment["status"], payment["product"], payment["payer"], payment["refund"]) == ("delivered", "answer", shop.payer, None)
+        assert payment["reference"] == shop.node.sent[0] and payment["receipt_id"] == body["receipt_id"]
+        # The standard receipt header, naming the same transfer, and our receipt with the payment on it.
+        receipt = Receipt.from_payment_receipt(response.headers["payment-receipt"])
+        assert (receipt.status, receipt.method, receipt.reference) == ("success", "tempo", shop.node.sent[0])
+        async with shop.plain_client() as plain:
+            ours = (await plain.get(f"/v1/receipts/{body['receipt_id']}")).json()
+            assert ours["payment"]["payment_id"] == payment["payment_id"] and ours["proofs"]["jobs"]
+            assert (await plain.get(payment["status_url"])).json() == payment
+        # The job was signed and funded by the service's caller account, and counts as customer traffic.
+        assert body["charged"] > 0 and body["charged"] <= worst
+        with shop.world.store.database.begin(False) as con:
+            assert con.execute("SELECT origin, custody, key_id FROM market_jobs").fetchall() == [("third_party", "custodial", None)]
+        # The service only read from the chain: the one transaction was the payer's own.
+        assert len(shop.node.sent) == 1 and shop.node.calls.count("eth_sendRawTransactionSync") == 1
+
+    run(scenario())
+
+
+def test_a_stock_client_buys_a_benchmark_and_reads_it_with_the_access_token(shop: Shop) -> None:
+    async def scenario() -> None:
+        async with shop.stock_client() as client:
+            response = await client.post("/v1/benchmarks", json=shop.benchmark_body(30))
+        queued = response.json()
+        assert response.status_code == 202, queued
+        assert queued["paid"] is True and queued["payment"]["amount"] == str(BENCHMARK_PRICE)
+        assert queued["payment"]["product"] == "benchmark" and queued["payment"]["receipt_id"] == queued["id"]
+        assert shop.node.balance(OUSD, RECIPIENT) == BENCHMARK_PRICE and shop.benchmark_runs == [30]
+        assert Receipt.from_payment_receipt(response.headers["payment-receipt"]).reference == shop.node.sent[0]
+        token = queued["access_token"]
+        assert token.startswith("vwb_") and "api_key" not in queued
+        async with shop.plain_client() as plain:
+            done = (await plain.get(queued["status_url"], headers={"Authorization": f"Bearer {token}"})).json()
+            assert (done["status"], done["paid"], done["report"]["counts"]["completed"]) == ("done", True, 30)
+            assert done["payment"]["status"] == "delivered"
+            page = await plain.get(queued["status_url"] + "?format=markdown", headers={"Authorization": f"Bearer {token}"})
+            assert page.status_code == 200 and "Decision" in page.text
+            info = (await plain.get("/v1/info")).json()
+            assert info["benchmark"]["stats"]["paid"]["runs"] == 1 and info["benchmark"]["stats"]["unpaid"]["runs"] == 0
+            assert info["benchmark"]["mpp"] is True and info["mpp"]["recipient"] == RECIPIENT
+            deleted = await plain.delete(queued["status_url"], headers={"Authorization": f"Bearer {token}"})
+            assert deleted.json() == {"id": queued["id"], "status": "deleted"}
+        # Only the hash of the token is kept, and no API key was made for the buyer.
+        row = shop.app.state.benchmarks.get(queued["id"])
+        assert row.key_id == 0 and row.access_hash and token not in row.access_hash
+        assert shop.world.store.list_keys() == []
+
+    run(scenario())
+
+
+def test_what_a_purchase_hands_out_is_not_a_credential_for_anything_else(shop: Shop) -> None:
+    """The access token opens one benchmark; a receipt id and a payment id open one record each. None of
+    them is an API key, on any route that takes one."""
+
+    async def scenario() -> None:
+        async with shop.stock_client() as client:
+            first = (await client.post("/v1/benchmarks", json=shop.benchmark_body(20))).json()
+            second = (await client.post("/v1/benchmarks", json=shop.benchmark_body(21))).json()
+            answer = (await client.post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"})).json()
+        jobs, runs = shop.jobs(), list(shop.benchmark_runs)
+        handed_out = {
+            "access_token": first["access_token"], "benchmark_id": first["id"], "payment_id": first["payment"]["payment_id"],
+            "receipt_id": answer["receipt_id"], "answer_payment_id": answer["payment"]["payment_id"],
+        }  # fmt: skip
+        keyed = [
+            ("POST", "/v1/answers", {"prompt": AGREE, "task_class": "arith"}),
+            ("POST", "/v1/benchmarks", shop.benchmark_body(5)),
+            ("GET", "/v1/account", None),
+            ("GET", f"/v1/receipts/{answer['receipt_id']}", None),
+            ("GET", f"/v1/benchmarks/{second['id']}", None),
+            ("DELETE", f"/v1/benchmarks/{second['id']}", None),
+        ]
+        async with shop.plain_client() as plain:
+            for name, value in handed_out.items():
+                for method, path, body in keyed:
+                    response = await plain.request(method, path, json=body, headers={"Authorization": f"Bearer {value}"})
+                    refused = response.json()["error"]["code"]
+                    if name == "access_token" and "/v1/benchmarks/" in path:
+                        # The token of one benchmark does not open another.
+                        assert (response.status_code, refused) == (404, "not_found"), (name, method, path)
+                    else:
+                        assert (response.status_code, refused) == (401, "invalid_api_key"), (name, method, path)
+            # Every route of the service: the token gets exactly what a made-up key gets, so no handler reads
+            # it as anything but an invalid API key. The one exception is the route of its own benchmark.
+            routes = [(m, r.path) for r in shop.app.routes for m in getattr(r, "methods", ()) if m in ("GET", "POST", "DELETE")]
+            assert len(routes) > 15
+            for method, template in routes:
+                if template in ("/openapi.json", "/docs", "/redoc", "/docs/oauth2-redirect"):
+                    continue
+                path = template.replace("{benchmark_id}", second["id"]).replace("{", "").replace("}", "")
+                answers = []
+                for bearer in (first["access_token"], "vwk_" + "0" * 43):
+                    response = await plain.request(method, path, json={}, headers={"Authorization": f"Bearer {bearer}"})
+                    answers.append(response.status_code)
+                if template == "/v1/benchmarks/{benchmark_id}":
+                    assert answers == [404, 401], (method, template, answers)  # read as a token, and not this benchmark's
+                else:
+                    assert answers[0] == answers[1] and answers[0] not in (200, 201, 202) or answers == [200, 200], (method, template, answers)
+                    assert answers[0] != 200 or method == "GET", (method, template)
+            # It still opens its own benchmark, and nothing ran or was created by any of the refused requests.
+            own = await plain.get(first["status_url"], headers={"Authorization": f"Bearer {first['access_token']}"})
+            assert own.status_code == 200 and own.json()["id"] == first["id"]
+            # A benchmark bought with a credential cannot be read with an API key either.
+            _, raw = shop.world.store.create_key("someone")
+            assert (await plain.get(first["status_url"], headers={"Authorization": f"Bearer {raw}"})).status_code == 404
+        assert shop.jobs() == jobs and shop.benchmark_runs == runs
+
+    run(scenario())
+
+
+# ---- the 402 ---------------------------------------------------------------------------------------
+
+
+def test_the_unpaid_request_gets_a_standard_challenge_and_nothing_runs(shop: Shop) -> None:
+    async def scenario() -> None:
+        async with shop.plain_client() as plain:
+            response = await plain.post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"})
+            assert response.status_code == 402 and response.headers["cache-control"] == "no-store"
+            header = response.headers["www-authenticate"]
+            assert header.startswith("Payment ") and 'method="tempo"' in header and 'intent="charge"' in header
+            assert 'realm="service.test"' in header and "digest=" in header and "expires=" in header
+            problem = response.json()
+            offer = problem["offer"]
+            assert problem["status"] == 402 and problem["type"].endswith("/payment-required")
+            assert (offer["recipient"], offer["currency"], offer["chain_id"], offer["product"]) == (RECIPIENT, OUSD, CHAIN, "answer")
+            assert int(offer["amount"]) == -(-shop.world.relayer.worst_case("arith") * 11_000 // 10_000)
+            # A request that could not run is refused before any price is asked.
+            assert (await plain.post("/v1/answers", json={"prompt": AGREE, "task_class": "nope"})).status_code == 400
+            assert (await plain.post("/v1/benchmarks", json=shop.benchmark_body(30) | {"budget_usd": "0"})).status_code == 422
+            bench = await plain.post("/v1/benchmarks", json=shop.benchmark_body(30))
+            assert bench.status_code == 402 and bench.json()["offer"]["amount"] == str(BENCHMARK_PRICE)
+        assert shop.jobs() == 0 and shop.benchmark_runs == [] and shop.node.sent == [] and shop.gateway.ledger.listing() == []
+
+    run(scenario())
+
+
+def test_the_api_key_paths_still_work_next_to_mpp(shop: Shop) -> None:
+    async def scenario() -> None:
+        key_id, raw = shop.world.store.create_key("invoiced buyer")
+        shop.world.store.credit(key_id, 1_000_000, "test")
+        headers = {"Authorization": f"Bearer {raw}"}
+        async with shop.plain_client() as plain:
+            answer = await plain.post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"}, headers=headers)
+            assert answer.status_code == 200 and answer.json()["billed"] is True and "payment" not in answer.json()
+            queued = (await plain.post("/v1/benchmarks", json=shop.benchmark_body(20), headers=headers)).json()
+            assert queued["paid"] is False and "access_token" not in queued
+            assert admin.main(["--db", shop.world.settings.database, "mark-benchmark-paid", "--id", queued["id"]]) == 0
+            assert (await plain.get(queued["status_url"], headers=headers)).json()["paid"] is True
+        assert shop.node.sent == [] and shop.gateway.ledger.listing() == []
+
+    run(scenario())
+
+
+# ---- replay, concurrency, price, forgery -----------------------------------------------------------
+
+
+def test_a_credential_buys_one_job_however_often_and_however_fast_it_is_sent(shop: Shop) -> None:
+    async def scenario() -> None:
+        content, authorization = await paid_request(shop, "/v1/answers", {"prompt": AGREE, "task_class": "arith"})
+        together = await asyncio.gather(*(send(shop, "/v1/answers", content, authorization) for _ in range(6)))
+        statuses = sorted(r.status_code for r in together)
+        assert statuses.count(200) == 1 and all(code in (402, 409) for code in statuses if code != 200), statuses
+        again = await send(shop, "/v1/answers", content, authorization)
+        assert again.status_code in (402, 409) and "answer" not in again.json()
+        assert shop.jobs() == 1 and len(shop.gateway.ledger.listing()) == 1 and len(shop.node.sent) == 1
+        # The same transfer does not pay for a different request either.
+        other, _ = await paid_request(shop, "/v1/answers", {"prompt": "something else", "task_class": "arith"})
+        assert (await send(shop, "/v1/answers", other, authorization)).status_code in (400, 402, 409)
+        assert shop.jobs() == 1
+
+    run(scenario())
+
+
+def test_the_challenged_price_is_honoured_when_the_price_rises_before_payment(shop: Shop) -> None:
+    async def scenario() -> None:
+        old = -(-shop.world.relayer.worst_case("arith") * 11_000 // 10_000)
+
+        async def price_rises(request: httpx.Request) -> httpx.Response | None:
+            shop.world.backend.set_flat_fee(shop.world.backend.flat_fee() + 5_000)
+            return None
+
+        async with shop.stock_client(price_rises) as client:
+            response = await client.post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"})
+        new = -(-shop.world.relayer.worst_case("arith") * 11_000 // 10_000)
+        assert new > old
+        assert response.status_code == 200 and response.json()["payment"]["amount"] == str(old)
+        assert shop.node.balance(OUSD, RECIPIENT) == old
+        async with shop.plain_client() as plain:
+            fresh = await plain.post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"})
+            assert fresh.json()["offer"]["amount"] == str(new)
+
+    run(scenario())
+
+
+def edited(authorization: str, change: Callable[[dict[str, Any]], None]) -> str:
+    token = authorization.split(" ", 1)[1]
+    credential = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
+    change(credential)
+    return "Payment " + base64.urlsafe_b64encode(json.dumps(credential, separators=(",", ":")).encode()).rstrip(b"=").decode()
+
+
+def test_a_credential_is_refused_unless_the_service_signed_its_challenge_and_the_chain_shows_the_transfer(shop: Shop) -> None:
+    async def scenario() -> None:
+        body = {"prompt": AGREE, "task_class": "arith"}
+
+        def cheaper(credential: dict[str, Any]) -> None:
+            request = credential["challenge"]["request"]
+            decoded = json.loads(base64.urlsafe_b64decode(request + "=" * (-len(request) % 4)))
+            decoded["amount"] = "1"
+            credential["challenge"]["request"] = base64.urlsafe_b64encode(json.dumps(decoded, separators=(",", ":")).encode()).rstrip(b"=").decode()
+
+        def unknown_hash(credential: dict[str, Any]) -> None:
+            credential["payload"]["hash"] = "0x" + "ab" * 32
+
+        def lapsed(credential: dict[str, Any]) -> None:
+            credential["challenge"]["expires"] = "2020-01-01T00:00:00+00:00"
+
+        true_price = -(-shop.world.relayer.worst_case("arith") * 11_000 // 10_000)
+        for change in (cheaper, unknown_hash, lapsed):
+            content, authorization = await paid_request(shop, "/v1/answers", body)
+            assert Credential.from_authorization(authorization).payload["type"] == "hash"
+            refused = await send(shop, "/v1/answers", content, edited(authorization, change))
+            assert refused.status_code in (400, 402, 403, 503), (change.__name__, refused.status_code, refused.text)
+            assert (refused.status_code == 503) == (change is unknown_hash)  # the node knows no such transfer
+            assert "receipt_id" not in refused.text
+            if refused.status_code == 402:
+                # Whatever the forged credential claimed, the challenge that comes back is at the real price.
+                assert refused.json()["offer"]["amount"] == str(true_price)
+                from mpp import Challenge
+
+                offered = Challenge.from_www_authenticate(refused.headers["www-authenticate"]).request
+                assert int(offered["amount"]) == true_price
+        # The chain says the transfer reverted, or was for less than the price: no job.
+        content, authorization = await paid_request(shop, "/v1/answers", body)
+        receipt = shop.node.receipts[shop.node.sent[-1]]
+        kept = json.loads(json.dumps(receipt))
+        receipt["status"] = "0x0"
+        assert (await send(shop, "/v1/answers", content, authorization)).status_code == 402
+        receipt.update(json.loads(json.dumps(kept)))
+        for entry in receipt["logs"]:
+            entry["data"] = "0x" + (1).to_bytes(32, "big").hex()
+        assert (await send(shop, "/v1/answers", content, authorization)).status_code == 402
+        # A body other than the one the challenge was written for is not paid for by it.
+        receipt.update(json.loads(json.dumps(kept)))
+        swapped = json.dumps({"prompt": "another question", "task_class": "arith"}).encode()
+        assert (await send(shop, "/v1/answers", swapped, authorization)).status_code in (400, 402)
+        assert shop.jobs() == 0 and shop.gateway.ledger.listing() == []
+        # Untouched, the same credential is good.
+        good = await send(shop, "/v1/answers", content, authorization)
+        assert good.status_code == 200, good.text
+
+    run(scenario())
+
+
+# ---- paid and not delivered: a refund owed ---------------------------------------------------------
+
+
+def test_no_answer_after_payment_records_a_refund_owed_and_says_so(shop: Shop, capsys: pytest.CaptureFixture[str]) -> None:
+    async def scenario() -> dict[str, Any]:
+        async with shop.stock_client() as client:
+            response = await client.post("/v1/answers", json={"prompt": NOBODY, "task_class": "arith"})
+        body = response.json()
+        assert response.status_code == 200 and (body["answer"], body["status"], body["charged"]) == (None, "no_answer", 0)
+        payment = body["payment"]
+        assert payment["status"] == "refund_owed" and payment["refund"]["status"] == "owed"
+        assert payment["refund"]["amount"] == payment["amount"] and payment["refund"]["to"] == shop.payer
+        assert "not automatic" in body["notice"] and "cannot send a transaction" in body["notice"]
+        assert payment["amount"] in body["notice"] and payment["status_url"] in body["notice"]
+        assert "payment-receipt" in response.headers  # the payment did happen
+        async with shop.plain_client() as plain:
+            assert (await plain.get(payment["status_url"])).json()["refund"]["status"] == "owed"
+            assert (await plain.get(f"/v1/receipts/{body['receipt_id']}")).json()["payment"]["refund"]["reason"] == "the job ended with no answer"
+        # The service sent nothing: the payer's money is still with the recipient until the operator refunds it.
+        assert shop.node.balance(OUSD, RECIPIENT) == int(payment["amount"]) and len(shop.node.sent) == 1
+        return payment  # type: ignore[no-any-return]
+
+    payment = run(scenario())
+    db = ["--db", shop.world.settings.database]
+    assert admin.main([*db, "list-mpp-payments", "--refunds"]) == 0
+    listed = capsys.readouterr()
+    assert payment["payment_id"] in listed.out and f"refund={payment['amount']}" in listed.out and f"to={shop.payer}" in listed.out
+    assert f"refunds owed, base units: {payment['amount']}" in listed.err
+    assert admin.main([*db, "mark-refund-paid", "--payment-id", payment["payment_id"], "--tx", "0x" + "CD" * 32]) == 0
+    assert admin.main([*db, "mark-refund-paid", "--payment-id", payment["payment_id"], "--tx", "0x" + "cd" * 32]) == 2
+    row = shop.gateway.ledger.get(payment["payment_id"])
+    assert row is not None and row.public()["refund"] == payment["refund"] | {"status": "sent", "reference": "0x" + "cd" * 32}
+
+
+def test_a_job_that_cannot_run_after_payment_is_a_refund_owed(shop: Shop, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        def broken(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("providers unreachable")
+
+        content, authorization = await paid_request(shop, "/v1/answers", {"prompt": AGREE, "task_class": "arith"})
+        monkeypatch.setattr(shop.world.relayer, "answer_custodial", broken)
+        response = await send(shop, "/v1/answers", content, authorization)
+        error = response.json()["error"]
+        assert response.status_code == 502 and error["code"] == "job_failed_after_payment"
+        assert error["payment"]["status"] == "refund_owed" and "is recorded as owed" in error["message"]
+        assert "providers unreachable" not in response.text and "payment-receipt" in response.headers
+        # The credential is spent: sending it again does not run a job, and does not owe a second refund.
+        monkeypatch.undo()
+        assert (await send(shop, "/v1/answers", content, authorization)).status_code in (402, 409)
+        (row,) = shop.gateway.ledger.listing(refunds_only=True)
+        assert row.refund_amount == row.amount and shop.jobs() == 0
+
+    run(scenario())
+
+
+def test_a_paid_benchmark_that_fails_or_is_cut_off_is_a_refund_owed(shop: Shop, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        def broken(task: Any, examples: Any) -> Any:
+            raise RuntimeError("model keys missing")
+
+        monkeypatch.setattr(shop.app.state.benchmarks, "finish", broken)
+        async with shop.stock_client() as client:
+            queued = (await client.post("/v1/benchmarks", json=shop.benchmark_body(10))).json()
+        token = {"Authorization": f"Bearer {queued['access_token']}"}
+        async with shop.plain_client() as plain:
+            status = (await plain.get(queued["status_url"], headers=token)).json()
+            assert status["status"] == "failed" and status["payment"]["status"] == "refund_owed"
+            assert status["payment"]["refund"]["amount"] == str(BENCHMARK_PRICE)
+        monkeypatch.undo()
+        # A purchase cut off while it ran (a restart) is found by the next start, and by the admin list.
+        claimed = shop.gateway.ledger.claim(
+            reference="0x" + "77" * 32, challenge_id="c", product="answer", payer=shop.payer, amount=4_000, currency=OUSD, chain_id=CHAIN
+        )
+        assert claimed is not None and shop.gateway.ledger.reconcile() == 0  # still fresh: it may be running
+        shop.world.clock.advance(901)
+        assert shop.gateway.ledger.reconcile() == 1
+        cut_off = shop.gateway.ledger.get(claimed.payment_id)
+        assert cut_off is not None and (cut_off.status, cut_off.refund_amount) == ("refund_owed", 4_000)
+
+    run(scenario())
+
+
+# ---- discovery and configuration -------------------------------------------------------------------
+
+
+def test_the_discovery_document_passes_the_directory_validator_and_matches_the_challenges(shop: Shop) -> None:
+    async def scenario() -> None:
+        async with shop.plain_client() as plain:
+            served = await plain.get("/openapi.json")
+            document = served.json()
+            assert served.headers["cache-control"] == "public, max-age=60"
+            assert validate(document) == []  # pympp's validator: structure, 402 responses, request bodies
+            assert document["openapi"].startswith("3.1") and document["x-service-info"]["categories"] == ["ai", "compute"]
+            for path, product, status in (("/v1/answers", "answer", "200"), ("/v1/benchmarks", "benchmark", "202")):
+                operation = document["paths"][path]["post"]
+                (offer,) = operation["x-payment-info"]["offers"]
+                challenge = (await plain.post(path, json={"prompt": AGREE} if product == "answer" else shop.benchmark_body(5))).json()["offer"]
+                assert (offer["method"], offer["intent"], offer["currency"]) == ("tempo", "charge", OUSD)
+                assert offer["amount"] == challenge["amount"] and offer["amount"].isdigit() and offer["description"]
+                assert operation["x-payment-info"]["recipient"] == challenge["recipient"] == RECIPIENT
+                assert "402" in operation["responses"] and operation["requestBody"]
+                assert operation["responses"][status]["content"]["application/json"]["schema"]["properties"]
+            assert set(document["paths"]["/v1/answers"]["post"]["x-payment-info"]) >= {"offers", "dynamic"}
+            assert "x-payment-info" not in document["paths"]["/v1/jobs"]["post"]
+
+    run(scenario())
+
+
+def test_mpp_is_off_until_configured_and_refuses_to_start_half_configured(tmp_path: Path) -> None:
+    env = {"VW_DB_PATH": str(tmp_path / "x.sqlite3")}
+    settings = Settings.from_env(env)
+    assert settings.mpp.enabled is False
+    assert MppGateway.from_env(settings.mpp, None, lambda: 0, env) is None  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match="VW_MPP_RPC_URL"):
+        Settings.from_env(env | {"VW_MPP_RECIPIENT": RECIPIENT})
+    with pytest.raises(ConfigError, match="VW_MPP_RECIPIENT"):
+        Settings.from_env(env | {"VW_MPP_RECIPIENT": "0x" + "00" * 20, "VW_MPP_RPC_URL": RPC})
+    on = Settings.from_env(env | {"VW_MPP_RECIPIENT": RECIPIENT, "VW_MPP_RPC_URL": RPC, "VW_MPP_CHAIN_ID": "42431"})
+    assert (on.mpp.chain_id, on.mpp.currency.lower(), on.mpp.margin_bps, on.mpp.challenge_seconds) == (CHAIN, OUSD, 1000, 300)
+    assert RPC not in repr(on)  # an RPC URL may carry an API key
+    with pytest.raises(ConfigError, match="MPP_SECRET_KEY"):
+        MppGateway.from_env(on.mpp, None, lambda: 0, env)  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match="at least 32"):
+        MppGateway.from_env(on.mpp, None, lambda: 0, env | {"MPP_SECRET_KEY": "short"})  # type: ignore[arg-type]
+    # In market mode the token and the node default to the market's.
+    market = Settings.from_env(
+        env
+        | {
+            "VW_MODE": "market", "VW_MARKET_SETTLEMENT_ADDRESS": "0x" + "12" * 20, "VW_MARKET_RPC_URL": "https://node.test",
+            "VW_MARKET_TOKEN": "0x" + "34" * 20, "VW_MPP_RECIPIENT": RECIPIENT,
+        }
+    )
+    assert (market.mpp.rpc_url, market.mpp.currency) == ("https://node.test", "0x" + "34" * 20)

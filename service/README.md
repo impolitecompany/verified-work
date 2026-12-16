@@ -63,6 +63,9 @@ docker run -p 8000:8000 -e DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/NAM
 docker exec CONTAINER python -m vw_service.admin create-key --label first    # same environment, same database
 ```
 
+`../deploy/README.md` lists every variable and what a mainnet launch must set; `../deploy/aws/` is a Terraform
+module for one always-on instance on AWS (ECS Fargate, RDS PostgreSQL, keys in KMS).
+
 What a deployment has to provide:
 
 | Variable | Needed | Why |
@@ -243,6 +246,13 @@ curl -s http://127.0.0.1:8000/v1/account -H "Authorization: Bearer $VW_KEY"
 
 ## Benchmarks (`POST /v1/benchmarks`)
 
+Two ways to pay for one. With an API key, the operator marks the benchmark paid
+(`admin mark-benchmark-paid`, for buyers who pay by invoice or card outside the system). With
+`VW_MPP_RECIPIENT` set, no key is needed: the request answers `402` with an MPP `charge` challenge for `VW_BENCHMARK_PRICE_USD`, and
+a paid request is accepted with `paid` set, an `access_token` for that one benchmark, and a `Payment-Receipt`.
+The request is validated in full before the challenge, so nobody pays for a body that would be refused. See
+"Paying with a stock MPP client".
+
 The fixed-price benchmark, run by the service: up to 100 reviewed examples through the arms of
 `vw_client.benchmark` (see `../client/README.md`, "The benchmark"), within an inference budget, with the
 three reports. Available in every mode once `VW_BENCHMARK_CONFIG` names a benchmark configuration file
@@ -276,7 +286,7 @@ benchmark id, the key id and counts only. A restart fails the runs it interrupte
 
 **Payment and counting.** The price (`VW_BENCHMARK_PRICE_USD`, 49) is published on `/v1/info` under
 `benchmark`, with the limits, the retention terms, the counts, and `contract_terms`: the percentage fee and
-the flat fee a benchmark queued now would be costed at (in market mode read from the contract at that moment). Taking payment is not built: the operator
+the flat fee a benchmark queued now would be costed at (in market mode read from the contract at that moment). Taking payment by card or invoice is not built (payment by MPP is, see the top of this section): the operator
 invoices and runs `python -m vw_service.admin mark-benchmark-paid --id bench_...` (`list-benchmarks` shows
 them). A key may have `VW_BENCHMARK_UNPAID_PER_KEY` (1) unpaid benchmark within the retention period; the
 next one is `402 benchmark_unpaid`, and deleting the report does not change that. Benchmark runs are counted
@@ -444,8 +454,11 @@ Placeholder:
 In market mode the service is a relayer for an open provider market that settles through the
 `WorkSettlement` contract (`../contracts`). It holds no model keys and calls no model: registered
 providers answer, and the contract pays a provider only when its answer equals the final answer.
-Nothing in this package can send a transaction or make a payment for settlement; with the chain backend
-it builds and simulates transactions and hands them, unsigned, to an operator.
+By default nothing in this package sends a transaction or makes a payment for settlement: with the chain
+backend it builds and simulates transactions and hands them, unsigned, to an operator. With
+`VW_MARKET_SEND=1` the service signs those same stored transactions with the relayer role's key and submits
+them itself, inside the limits described under "Keys by role, and sending". The contract owner's key is never
+configured in the service, in either case.
 
 ```
 caller ── POST /v1/answers ──> relayer ── signed quotes, commit, reveal ──> providers (HTTP, vw-provider/2)
@@ -453,9 +466,10 @@ caller ── POST /v1/answers ──> relayer ── signed quotes, commit, rev
                                   │ pullAndSettleBatch (unsigned, simulated)  │ answer upstream over MPP
                                   ▼                                           ▼
                              operator sends ──> WorkSettlement on Tempo   MPP directory services
+                             (or the service, with VW_MARKET_SEND=1)
 ```
 
-### Two ways to pay
+### Three ways to pay
 
 1. **API key (custodial convenience).** `POST /v1/answers` with `Authorization: Bearer <key>`. The service
    signs the job authorization from a caller account whose key the service holds
@@ -470,10 +484,118 @@ caller ── POST /v1/answers ──> relayer ── signed quotes, commit, rev
    data, checks what the relayer proposed (`CallerAccount.check`), and verifies the `JobSettled` event
    against the authorization and the answer (`verify_settlement`). It opens nothing on-chain itself.
 
-A request with neither gets `402` with a `WWW-Authenticate: Payment` challenge (method `tempo`, intent
-`session`, recipient = the contract) and a pointer to `/v1/jobs`. Note that this challenge describes the
-channel to open; a stock MPP client cannot yet complete the payment with an `Authorization: Payment`
-credential (see `directory-listing/PR.md`).
+3. **MPP (a stock MPP client, no account, no walkthrough).** `POST /v1/answers` with no API key and no signed
+   authorization answers `402` with a standard MPP challenge: method `tempo`, intent `charge`, the amount,
+   currency and recipient from configuration. The client pays and repeats the request with
+   `Authorization: Payment <credential>`; the service verifies the credential with pympp, including a read of
+   the transfer on-chain, runs the job and returns the answer with a `Payment-Receipt` header and the
+   service's own `receipt_id`. **This path is custodial for the duration of one job**: the payment goes to the
+   service's recipient address, and the job is authorised and funded from the service's caller account
+   exactly as on the API-key path. See "Paying with a stock MPP client" below.
+
+With `VW_MPP_RECIPIENT` unset there is no MPP path, and a request with no key and no authorization gets the
+older `402` (intent `session`, recipient = the contract) that only describes the channel to open and points
+to `/v1/jobs`; a stock client cannot complete that one.
+
+### Paying with a stock MPP client
+
+Set `VW_MPP_RECIPIENT` (the address that receives payments) and `MPP_SECRET_KEY` (at least 32 characters; it
+binds the challenges this service issues). `VW_MPP_CURRENCY`, `VW_MPP_CHAIN_ID` and `VW_MPP_RPC_URL` say which
+token on which chain, and which node the service reads the transfer from; in market mode the currency and
+the node default to the market's. Two endpoints take the payment: `POST /v1/answers` and `POST /v1/benchmarks`.
+
+- **Price of an answer.** The most a job in the task class can cost at current quotes (the two dearest
+  low-cost quotes, the mid rung and the last rung, with the contract's percentage fee and flat fee) plus
+  `VW_MPP_MARGIN_BPS`
+  (default 1000, that is 10%), rounded up. It is one fixed amount per request, known before the job runs.
+  What the job then costs the service is usually less (an agreed job pays two low-cost providers); on this
+  path that difference stays with the service. A caller who wants to pay only what the contract charges uses
+  the caller-signed path. `GET /v1/info` (`mpp.answer_price`) and `/openapi.json` show the current amount.
+- **Price of a benchmark.** `VW_BENCHMARK_PRICE_USD` (default 49), fixed.
+- **Only the `push` mode is offered.** The client broadcasts its own transfer and sends the transaction hash
+  as the credential. The service never co-signs or submits a payer's transaction; verifying a payment costs
+  it three reads (`eth_chainId`, `eth_getTransactionReceipt`, `eth_getTransactionByHash`).
+- **Replay.** A transfer buys one thing once. The transaction hash is claimed in the database
+  (`mpp_payments`, primary key) before any work starts; a second request with the same credential gets
+  `409 credential_already_used`, also when both arrive at the same moment (tested with six at once: one
+  answer). A buyer whose connection broke after paying therefore cannot fetch the answer by repeating the
+  request: `GET /v1/payments/{payment_id}` shows what the payment bought, but the `payment_id` is in the lost
+  response, so in that case the operator looks the payment up by transaction hash
+  (`admin list-mpp-payments`).
+- **A price that changes between the challenge and the payment.** The challenge is valid for
+  `VW_MPP_CHALLENGE_SECONDS` (default 300). A credential for a challenge this service issued is honoured at
+  the amount that challenge named until it expires, whatever the price is by then. An expired or forged
+  challenge, or one for another request body, gets a fresh `402` at the current price.
+- **Paid, and the job ended with no answer** (or failed, or a benchmark failed or was cut off by a restart).
+  The service cannot send a refund itself. It records a **refund owed** for the full amount paid, says so in
+  the response (`payment.status: "refund_owed"` and a `notice` in plain words; a failed job answers `502
+  job_failed_after_payment` with the same), shows it on the receipt (`GET /v1/receipts/{id}`, `payment`) and
+  on `GET /v1/payments/{payment_id}`, and lists it for the operator: `admin list-mpp-payments --refunds`.
+  The operator sends the refund by hand to the payer's address and records it with
+  `admin mark-refund-paid --payment-id pay_.. --tx 0x..` (which sends nothing).
+- **What the payer gets to keep.** For an answer: the answer, the `receipt_id` and the `payment_id`. None of
+  them is a credential: no keyed route accepts a receipt id, a payment id or a payment credential in place of
+  an API key. For a benchmark: an `access_token` (`vwb_..`), shown once, stored hashed on that benchmark's
+  row, accepted only by `GET` and `DELETE /v1/benchmarks/{id}` of that one benchmark and by nothing else.
+- **A node that cannot be read** gives `503 payment_unverifiable` with `Retry-After`; the credential is not
+  consumed and can be sent again.
+
+Discovery: `GET /openapi.json` is OpenAPI 3.1 with `x-service-info` and, on both paid operations,
+`x-payment-info` (intent, method, currency, amount in base units or `dynamic`) and a `402` response. The test
+suite checks it with pympp's own validator (`mpp.discovery.validate`).
+
+Tested with pympp's stock client against the running app and a scripted Tempo node
+(`tests/test_mpp_payments.py`); never with a real payment. See "Not verified without a real payment" in
+`../deploy/README.md`.
+
+### Keys by role, and sending
+
+Every signature the service makes goes through one interface, `vw_client.signers.Signer` (address,
+`sign_digest`, `sign_transaction`), with two implementations: a local key (tests, local trials, testnet
+keystores) and a key in AWS KMS (key spec `ECC_SECG_P256K1`; the process may only call `kms:Sign` on a digest
+and `kms:GetPublicKey`; credentials come from the AWS default chain, on ECS the task role, and are never read
+from configuration). Each role has its own key, and the service refuses to start when two roles resolve to
+the same address:
+
+| Role | Signs | Local key | KMS key |
+|---|---|---|---|
+| custodial caller | job authorizations (and vouchers) of the API-key, trial and MPP paths | `VW_MARKET_CUSTODIAL_KEY` | `VW_MARKET_CUSTODIAL_KMS_KEY` |
+| relayer | settlement, `pull` and post transactions, only with `VW_MARKET_SEND=1` | `VW_MARKET_RELAYER_KEY` | `VW_MARKET_RELAYER_KMS_KEY` |
+| provider (a separate process, `vw_client.provider_cli`) | commits, reveals, answers, quotes, registration | `"key_env"` in its config | `"kms_key"` in its config |
+| upstream MPP payer of a wrapped provider | the provider's own payments to directory services | `"payer_key_env"` | not possible: pympp 0.32 signs with the raw key (`TempoAccount.private_key`), it has no signer hook |
+| contract owner | upgrade, fee, caps, allowlists | **never configured** | **never configured** |
+
+The owner's actions stay out of the service entirely. There is no setting, code path or deployment secret
+for the owner key; it belongs with whoever administers the contract.
+
+`VW_MARKET_SEND=1` turns on the sender (`sender.py`). It takes the batches the relayer stores and:
+
+- checks the node's chain id against `VW_MARKET_CHAIN_ID` at the start of every pass and again immediately
+  before every broadcast. Chains come from `VW_MARKET_ALLOWED_CHAINS` (default `31337,42431`); mainnet (4217)
+  additionally needs `VW_MARKET_ALLOW_MAINNET=1`;
+- sends only a stored batch, only to `VW_MARKET_SETTLEMENT_ADDRESS`, with no value;
+- dry-runs it first (`eth_call`, `eth_estimateGas`) from the relayer's address, and sends nothing when that
+  reverts;
+- reads the nonce from the node (`pending`) for every send, keeps one transaction in flight at a time, and
+  serialises sends with a lease row in the database on top of a process lock, so a restart or a second
+  process cannot reuse a nonce;
+- refuses a transaction whose fee is above `VW_MARKET_MAX_FEE_PER_GAS` or whose gas is above
+  `VW_MARKET_MAX_GAS` (default and maximum 30,000,000, Tempo's cap), and stops sending until the next UTC day
+  once the day's gas spend, counted with the worst case of what is in flight, would pass
+  `VW_MARKET_DAILY_GAS_USD`. Each of these is logged at CRITICAL with the prefix `ALERT sender:` and shown in
+  `GET /v1/info` (`paths.sending`) and `admin send-status`;
+- pays gas in a stablecoin (`VW_MARKET_FEE_TOKEN`, default the settlement token; a Tempo transaction), or with
+  `VW_MARKET_FEE_TOKEN=none` sends a plain EIP-1559 transaction (a local node);
+- records each transaction before broadcasting it, waits for the receipt and passes it to the same `confirm`
+  path the operator's `admin confirm-batch` uses, so jobs are marked settled only on what the chain shows;
+- replaces a transaction that has no receipt after `VW_MARKET_STUCK_SECONDS` (default 60): same nonce and
+  call, fee a quarter higher, still under the cap;
+- leaves a batch for the operator after `VW_MARKET_SEND_ATTEMPTS` (default 3) failed dry runs, refusals or
+  reverts (`admin retry-batch --id N` clears the count).
+
+`VW_MARKET_SEND`, `VW_MARKET_CHAIN_ID`, `VW_MARKET_MAX_FEE_PER_GAS` and `VW_MARKET_DAILY_GAS_USD` have no
+defaults: the service refuses to start with sending on and any of them missing. The sender has been run only
+against a scripted node (`tests/test_sender.py`); see `../deploy/README.md` for what that leaves unverified.
 
 ### What the caller is charged
 
@@ -736,7 +858,11 @@ recorded and its `JobSettled` event was read back from the chain. With the in-me
 | `VW_MODE=market` | turns market mode on |
 | `VW_MARKET_SETTLEMENT_ADDRESS` | the `WorkSettlement` proxy. Tempo testnet: `0x109dfe04AADf891C3F3445C5395B5577c0b58aAd` |
 | `VW_MARKET_BACKEND` | `chain` (default) or `memory` (local trials; settles nothing real) |
-| `VW_MARKET_RPC_URL` | JSON-RPC URL, chain backend. Only chains 31337 and 42431 are accepted; mainnet is refused in code |
+| `VW_MARKET_RPC_URL` | JSON-RPC URL, chain backend. The node must be on one of `VW_MARKET_ALLOWED_CHAINS` (default 31337 and 42431); mainnet (4217) is accepted only with `VW_MARKET_ALLOW_MAINNET=1` |
+| `VW_MARKET_CHAIN_ID` | the chain the node must be on. Optional while sending is off; required with `VW_MARKET_SEND=1` |
+| `VW_MARKET_CUSTODIAL_KMS_KEY`, `VW_MARKET_RELAYER_KMS_KEY`, `VW_MARKET_RELAYER_KEY_ENV` | role keys: see "Keys by role, and sending" |
+| `VW_MARKET_SEND` and the sender's limits | see "Keys by role, and sending" |
+| `VW_MPP_*` | see "Paying with a stock MPP client" |
 | `VW_MARKET_TOKEN` | settlement token, default OUSD `0x20c0000000000000000000006a37da5c996874be` |
 | `VW_MARKET_CUSTODIAL_KEY_ENV` | the NAME of the variable holding the custodial caller key (default `VW_MARKET_CUSTODIAL_KEY`). Unset key: no custodial path and no trials |
 | `VW_MARKET_AUTO_APPROVE` | approve registrations without an operator (default off) |
@@ -748,9 +874,11 @@ recorded and its `JobSettled` event was read back from the chain. With the in-me
 | `VW_MARKET_JOBS_PER_IP_PER_MINUTE` | proposals (`POST /v1/jobs`) per requester address per minute (default 20) |
 | `VW_MARKET_POST_MARGIN` | seconds before the end of a trusted window at which a still unsettled trusted answer is put on record (default 300) |
 | `VW_MARKET_ALLOW_LOOPBACK_HTTP` | local development only |
-| `MPP_SECRET_KEY` | binds the ids of the 402 challenges this service issues |
+| `MPP_SECRET_KEY` | binds the ids of the 402 challenges this service issues; at least 32 characters when `VW_MPP_RECIPIENT` is set |
 
-Operator loop with the chain backend: `admin list-batches` shows unsigned transactions (a
+Every variable, with what is required for a mainnet launch: `../deploy/README.md`.
+
+Operator loop with the chain backend and sending off: `admin list-batches` shows unsigned transactions (a
 `pullAndSettleBatch` per settlement batch, a `pull` per voucher); `admin show-batch --id N` prints one; the
 operator signs and sends it with their own tooling; `admin confirm-batch --id N --tx 0x..` reads the chain
 back and records the batch as sent only if the chain shows what it was for: the jobs' `JobSettled` events
