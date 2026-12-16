@@ -496,6 +496,7 @@ class ArmCase:
     calls: int = 0
     retries: int = 0
     fee_units: int = 0  # checked arm: the contract's fee for this job at the configured terms
+    flat_fee_units: int = 0  # the part of `fee_units` that is the flat per-job fee
     charged_units: int = 0  # checked arm: what the contract would charge the caller in the market
 
 
@@ -549,6 +550,7 @@ def settle_checked(
         answer=by_hash.get(event.final_hash), correct=False, cost_nano=sum(call.cost_nano for call in calls),
         rung=event.decided_by, pair_agreed=a.answer is not None and a.answer == b.answer, calls=sum(c.attempts for c in calls),
         retries=sum(c.attempts - 1 for c in calls), fee_units=event.fee, charged_units=event.charged,
+        flat_fee_units=event.flat_fee,
     )  # fmt: skip
 
 
@@ -727,6 +729,17 @@ def score_arm(
         settled = n - rungs.get("nobody", 0)
         out["market_charge_usd"] = usd(sum(arm.charged_units for _, arm in rows) * terms.nano_per_unit) if terms else None
         out["settlement_gas_usd"] = None if gas is None else usd(gas * settled)
+        flat = sum(arm.flat_fee_units for _, arm in rows) * terms.nano_per_unit if terms else 0
+        # What settling these jobs costs, part by part. The two fees are what the caller pays and are in
+        # the total; the gas is the relayer's cost, which the flat fee is there to cover, and is not added.
+        out["settlement_cost"] = {
+            "jobs_settled": settled,
+            "percentage_fee_usd": usd(fees - flat),
+            "flat_fee_usd": usd(flat),
+            "fees_total_usd": usd(fees),
+            "flat_fee_share_of_total_cost": _round(flat / total) if total else None,
+            "estimated_gas_usd": None if gas is None else usd(gas * settled),
+        }
     if name != "current" and has_current:
         pairs = [(case, case.arms["current"], arm) for case, arm in rows]
         fixed = sum(not before.correct and arm.correct for _, before, arm in pairs)

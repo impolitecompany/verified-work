@@ -265,13 +265,18 @@ run that reaches it ends with a report marked partial.
 **What is kept.** The submitted examples and task are held in memory for the run and never written. The
 finished report contains the changed examples, so it is stored sealed (AES-256-GCM, `token_vault.TokenCipher`,
 bound to the benchmark's id) under the key in `VW_BENCHMARK_DATA_KEY` (64 hex digits or base64 of 32 bytes).
-Without that key no example content is stored at all: only a redacted report (counts, scorecard, decision)
-is kept, and the two pages are not available. A report is removed `VW_BENCHMARK_RETENTION_DAYS` (30) after
-the benchmark was created, or at once by `DELETE`; the row that remains holds counts. Log lines carry the
+Without that key the service accepts no benchmark (`503 benchmark_storage_off`, with the reason, and
+`available: false` on `/v1/info`): a report is never stored unsealed, and a buyer gets the full report or
+nothing. A report is removed `VW_BENCHMARK_RETENTION_DAYS` (30) after the benchmark was created, or at once
+by `DELETE`; the row that remains holds counts. Removal does not wait for a reader: expired reports are
+removed on a timer (`VW_BENCHMARK_PURGE_SECONDS`, 3600; 0 turns the timer off), when the service starts, and
+on every create, read, listing and count; and a read never returns a report past its expiry even if the
+removal has not run yet. A run that finishes after its expiry stores no report. Log lines carry the
 benchmark id, the key id and counts only. A restart fails the runs it interrupted.
 
 **Payment and counting.** The price (`VW_BENCHMARK_PRICE_USD`, 49) is published on `/v1/info` under
-`benchmark`, with the limits, the retention terms and the counts. Taking payment is not built: the operator
+`benchmark`, with the limits, the retention terms, the counts, and `contract_terms`: the percentage fee and
+the flat fee a benchmark queued now would be costed at (in market mode read from the contract at that moment). Taking payment is not built: the operator
 invoices and runs `python -m vw_service.admin mark-benchmark-paid --id bench_...` (`list-benchmarks` shows
 them). A key may have `VW_BENCHMARK_UNPAID_PER_KEY` (1) unpaid benchmark within the retention period; the
 next one is `402 benchmark_unpaid`, and deleting the report does not change that. Benchmark runs are counted

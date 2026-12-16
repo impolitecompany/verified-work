@@ -162,11 +162,12 @@ class BenchmarkSettings:
     retention_days: int = 30  # a stored report is removed this long after the benchmark was created
     unpaid_per_key: int = 1  # how many unpaid benchmarks one key may have within the retention period
     data_key_env: str = "VW_BENCHMARK_DATA_KEY"  # the NAME of the variable holding the key that seals reports
+    purge_seconds: int = 3600  # how often expired reports are removed on a timer; 0: no timer
 
     def __post_init__(self) -> None:
         if not 1 <= self.max_examples <= 100:
             raise ConfigError("the benchmark's example limit must be within 1..100")
-        if self.price_micro < 0 or self.max_budget_nano <= 0 or self.retention_days < 1 or self.unpaid_per_key < 1:
+        if self.price_micro < 0 or self.max_budget_nano <= 0 or self.retention_days < 1 or self.unpaid_per_key < 1 or self.purge_seconds < 0:
             raise ConfigError("benchmark price, budget, retention or unpaid limit out of range")
 
 
@@ -318,6 +319,7 @@ class Settings:
                 retention_days=_int(env, "VW_BENCHMARK_RETENTION_DAYS", BenchmarkSettings.retention_days),
                 unpaid_per_key=_int(env, "VW_BENCHMARK_UNPAID_PER_KEY", BenchmarkSettings.unpaid_per_key),
                 data_key_env=env.get("VW_BENCHMARK_DATA_KEY_ENV", "VW_BENCHMARK_DATA_KEY").strip(),
+                purge_seconds=_int(env, "VW_BENCHMARK_PURGE_SECONDS", BenchmarkSettings.purge_seconds),
             ),
         )
 

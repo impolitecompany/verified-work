@@ -18,7 +18,7 @@ from vw_client.benchmark_demo import DemoSet, demo_set
 
 from vw_service import admin
 from vw_service.app import create_app
-from vw_service.benchmarks import BenchmarkSetup, redact, setup_from_env
+from vw_service.benchmarks import BenchmarkSetup, BenchmarkStore, setup_from_env
 from vw_service.config import BenchmarkSettings, ConfigError, Settings
 from vw_service.store import DAY, Store
 from vw_service.token_vault import TokenCipher
@@ -199,6 +199,7 @@ def test_a_run_deleted_while_it_is_under_way_stores_nothing(bench: Bench) -> Non
     bench.db.fail(benchmark_id, "Late")
     row = bench.db.get(benchmark_id)
     assert row.status == "deleted" and row.report is None and row.error is None
+    assert bench.db.raw_report(benchmark_id) is None
 
 
 def test_reports_are_removed_after_the_retention_period(tmp_path: Path) -> None:
@@ -215,28 +216,100 @@ def test_reports_are_removed_after_the_retention_period(tmp_path: Path) -> None:
     assert (unpaid["runs"], unpaid["examples"]) == (1, 30)  # the counts outlive the report
 
 
-def test_without_a_data_key_no_example_content_is_stored(tmp_path: Path) -> None:
+def test_without_a_data_key_no_benchmark_is_accepted(tmp_path: Path) -> None:
+    """A buyer gets the full report or nothing: with no key to seal it, nothing runs and nothing is stored."""
     bench = make(tmp_path, cipher=None)
     _, auth = bench.key()
-    queued = bench.client.post("/v1/benchmarks", json=bench.body(40), headers=auth).json()
-    assert queued["report_stored"] == "redacted"
-    done = bench.client.get(queued["status_url"], headers=auth).json()
-    report = done["report"]
-    assert done["status"] == "done" and report["changed_answers"] == [] and report["changed_answers_count"] > 0
-    assert report["scorecard"][0]["eligible"] == 40 and "excluded_ids" not in report and report["task"]["field"] == "(not stored)"
-    stored = bench.db.raw_report(queued["id"])
-    for needle in ("Order PO-", "OATMLK", "ord-0", "Mind the pack size"):
-        assert needle not in stored
-    assert bench.client.get(queued["status_url"] + "?format=html", headers=auth).status_code == 404
-    assert "input" not in json.dumps(redact({"task": {"rule": "exact"}, "changed_answers": [{"input": "secret"}], "excluded_ids": [{"id": "x"}]}))
-    assert bench.client.get("/v1/info").json()["benchmark"]["retention"]["report"] == "redacted"
+    refused = bench.client.post("/v1/benchmarks", json=bench.body(40), headers=auth)
+    error = refused.json()["error"]
+    assert refused.status_code == 503 and error["code"] == "benchmark_storage_off"
+    assert "VW_BENCHMARK_DATA_KEY is not set" in error["message"] and bench.calls == [] and bench.db.listing() == []
+    info = bench.client.get("/v1/info").json()["benchmark"]
+    assert info["available"] is False and "VW_BENCHMARK_DATA_KEY" in info["unavailable_reason"]
+    key_id, _ = bench.key("direct")
+    benchmark_id = bench.db.create(key_id, 1, 1)
+    with pytest.raises(Exception, match="never stored unsealed"):
+        bench.db.finish(benchmark_id, {"counts": {"completed": 1}}, 1)
+    assert bench.db.raw_report(benchmark_id) is None
+
+
+def stored_report(bench: Bench, count: int = 30) -> tuple[str, dict[str, str]]:
+    _, auth = bench.key()
+    queued = bench.client.post("/v1/benchmarks", json=bench.body(count), headers=auth).json()
+    assert bench.db.raw_report(queued["id"]) is not None
+    return queued["id"], auth
+
+
+def test_an_idle_service_removes_expired_reports_on_a_timer(tmp_path: Path) -> None:
+    """Nobody reads, lists or creates anything: the timer alone must remove the report once it has expired."""
+    import time
+
+    bench = make(tmp_path, retention_days=7)
+    benchmark_id, _ = stored_report(bench)
+    stop = bench.db.watch_in_thread(0.01)
+    try:
+        time.sleep(0.1)
+        assert bench.db.raw_report(benchmark_id) is not None  # not yet expired: the timer leaves it
+        bench.clock[0] += 7 * DAY
+        deadline = time.monotonic() + 5
+        while bench.db.raw_report(benchmark_id) is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert bench.db.raw_report(benchmark_id) is None
+    finally:
+        stop.set()
+
+
+def test_an_expired_report_is_never_served_even_before_the_purge_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bench = make(tmp_path, retention_days=7)
+    benchmark_id, auth = stored_report(bench)
+    monkeypatch.setattr(BenchmarkStore, "purge", lambda self: 0)  # the purge has not run
+    bench.clock[0] += 7 * DAY
+    assert bench.db.raw_report(benchmark_id) is not None  # still at rest
+    row = bench.db.get(benchmark_id)
+    assert row.status == "expired" and row.report is None
+    body = bench.client.get(f"/v1/benchmarks/{benchmark_id}", headers=auth).json()
+    assert body["status"] == "expired" and body["report"] is None
+    assert bench.client.get(f"/v1/benchmarks/{benchmark_id}?format=html", headers=auth).status_code == 404
+
+
+@pytest.mark.parametrize("touch", ["open", "create", "listing", "stats"])
+def test_every_way_into_the_store_purges_what_has_expired(tmp_path: Path, touch: str) -> None:
+    bench = make(tmp_path, retention_days=7)
+    benchmark_id, _ = stored_report(bench)
+    other, _ = bench.key("other")
+    bench.clock[0] += 7 * DAY
+    assert bench.db.raw_report(benchmark_id) is not None
+    if touch == "open":  # a restart, or the admin CLI opening the database
+        BenchmarkStore(bench.store.database, bench.store.now, None, 7, fresh=False)
+    elif touch == "create":
+        bench.db.create(other, 1, 1)
+    elif touch == "listing":
+        bench.db.listing()
+    else:
+        bench.client.get("/v1/info")
+    assert bench.db.raw_report(benchmark_id) is None
+    assert [row[2] for row in bench.db.listing() if row[0] == benchmark_id] == ["expired"]
+
+
+def test_a_run_that_finishes_after_its_expiry_leaves_no_report(tmp_path: Path) -> None:
+    bench = make(tmp_path, retention_days=1)
+    key_id, _ = bench.key()
+    benchmark_id = bench.db.create(key_id, 1, 1)
+    bench.clock[0] += DAY
+    bench.db.finish(benchmark_id, {"counts": {"completed": 1}}, 1)
+    assert bench.db.raw_report(benchmark_id) is None  # never written
+    row = bench.db.get(benchmark_id)
+    assert row.status == "expired" and row.report is None
 
 
 def test_unpaid_runs_are_limited_and_counted_apart_until_marked_paid(bench: Bench, capsys: pytest.CaptureFixture[str]) -> None:
     _, auth = bench.key()
     info = bench.client.get("/v1/info").json()["benchmark"]
     assert info["available"] is True and info["price_usd"] == "49.000000" and info["max_examples"] == 100
-    assert info["max_budget_usd"] == "5.000000" and info["retention"]["days"] == 30 and info["retention"]["report"] == "encrypted"
+    assert info["max_budget_usd"] == "5.000000" and info["retention"]["days"] == 30 and "encrypted" in info["retention"]["report"]
+    assert info["unavailable_reason"] is None
+    terms = info["contract_terms"]  # outside market mode: the configuration's terms
+    assert (terms["fee_bps"], terms["flat_fee_units"], terms["flat_fee_usd"]) == (200, 500, "0.000500")
     assert info["stats"]["origin"] == "benchmark" and info["stats"]["unpaid"]["runs"] == info["stats"]["paid"]["runs"] == 0
 
     first = bench.client.post("/v1/benchmarks", json=bench.body(30), headers=auth).json()
@@ -270,7 +343,8 @@ def test_benchmarks_are_off_unless_configured(tmp_path: Path) -> None:
     _, auth = bench.key()
     refused = bench.client.post("/v1/benchmarks", json=bench.body(5), headers=auth)
     assert refused.status_code == 501 and refused.json()["error"]["code"] == "benchmarks_off"
-    assert bench.client.get("/v1/info").json()["benchmark"]["available"] is False
+    info = bench.client.get("/v1/info").json()["benchmark"]
+    assert info["available"] is False and info["unavailable_reason"] == "not configured" and info["contract_terms"] is None
 
 
 def test_a_restart_fails_the_runs_it_interrupted(bench: Bench) -> None:

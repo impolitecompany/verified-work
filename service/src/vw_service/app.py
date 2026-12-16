@@ -341,6 +341,9 @@ def create_app(
         setup=setup_from_env(settings.benchmark) if benchmark is _DEFAULT else benchmark, require_key=require_key,
         max_input_chars=settings.max_prompt_chars, live_terms=contract_terms if market is not None else None,
     )  # fmt: skip
+    if benchmark is _DEFAULT and settings.benchmark.purge_seconds > 0:
+        # Retention must hold on an idle service too: expired reports go on a timer, like the market's watcher.
+        app.state.benchmarks.watch_in_thread(settings.benchmark.purge_seconds)
     if market is not None:
         add_market_routes(
             app, settings=settings, store=store, runtime=market, limit_ip=limit_ip, optional_key=optional_key,

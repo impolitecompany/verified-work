@@ -27,7 +27,7 @@ from vw_client.benchmark import (
     prepare,
 )
 from vw_client.benchmark_demo import demo_set, write_demo
-from vw_client.benchmark_report import render_html, render_markdown, render_scorecard_text
+from vw_client.benchmark_report import render_html, render_markdown, render_scorecard_text, scorecard_rows
 
 SNAPSHOT = Path(__file__).parent / "fixtures" / "benchmark_demo_snapshot.json"
 TERMS = ContractTerms(fee_bps=200, flat_fee_units=500, gas_per_job=100_000, base_fee_wei=600_000_000)
@@ -168,17 +168,17 @@ def hand_built() -> list[CaseResult]:
     """Six examples. Current: right on 1, 2, 3, 6; wrong on 4; missing on 5."""
     return [
         # 1: everyone right.
-        case("1", E, "normal", E, cheap_alone=arm(E, E, 100), checked=arm(E, E, 300, rung="low_cost", pair_agreed=True, calls=2, fee_units=500)),
+        case("1", E, "normal", E, cheap_alone=arm(E, E, 100), checked=arm(E, E, 300, rung="low_cost", pair_agreed=True, calls=2, fee_units=500, flat_fee_units=500)),
         # 2: critical; cheap wrong (new critical mistake); the pair agreed on the wrong answer.
-        case("2", C, "critical", C, cheap_alone=arm(E, C, 100), checked=arm(E, C, 300, rung="low_cost", pair_agreed=True, calls=2, fee_units=500)),
+        case("2", C, "critical", C, cheap_alone=arm(E, C, 100), checked=arm(E, C, 300, rung="low_cost", pair_agreed=True, calls=2, fee_units=500, flat_fee_units=500)),
         # 3: cheap gives no answer; the mid model decided, rightly.
-        case("3", C, "high", C, cheap_alone=arm(None, C, 150, calls=2, retries=1), checked=arm(C, C, 900, rung="mid", calls=4, retries=1, fee_units=520)),
+        case("3", C, "high", C, cheap_alone=arm(None, C, 150, calls=2, retries=1), checked=arm(C, C, 900, rung="mid", calls=4, retries=1, fee_units=520, flat_fee_units=500)),
         # 4: current wrong; both arms fix it; the trusted model decided.
-        case("4", R, "normal", E, cheap_alone=arm(R, R, 100), checked=arm(R, R, 2_000, rung="trusted", calls=4, fee_units=560)),
+        case("4", R, "normal", E, cheap_alone=arm(R, R, 100), checked=arm(R, R, 2_000, rung="trusted", calls=4, fee_units=560, flat_fee_units=500)),
         # 5: current missing; cheap right, checked unresolved.
         case("5", E, "low", None, cheap_alone=arm(E, E, 100), checked=arm(None, E, 2_500, rung="nobody", calls=4)),
         # 6: critical; cheap right, checked wrong after the mid model decided.
-        case("6", C, "critical", C, cheap_alone=arm(C, C, 100), checked=arm(E, C, 1_000, rung="mid", calls=3, fee_units=510)),
+        case("6", C, "critical", C, cheap_alone=arm(C, C, 100), checked=arm(E, C, 1_000, rung="mid", calls=3, fee_units=510, flat_fee_units=500)),
     ]
 
 
@@ -213,6 +213,17 @@ def test_every_scorecard_cell_on_hand_built_cases() -> None:
     assert versus["savings_usd"] == "0.021403" and versus["break_even_cost_of_a_new_error_usd"] == "0.010702"
     # Gas: 100,000 gas x 0.6 gwei = 0.00006 USD per settled job, five settled.
     assert checked["settlement_gas_usd"] == "0.000300"
+    # Settlement, part by part: five settled jobs at a flat fee of 500 units, and 90 units of percentage fee.
+    assert checked["settlement_cost"] == {
+        "jobs_settled": 5, "percentage_fee_usd": "0.000090", "flat_fee_usd": "0.002500", "fees_total_usd": "0.002590",
+        "flat_fee_share_of_total_cost": 0.9626, "estimated_gas_usd": "0.000300",
+    }  # fmt: skip
+    assert "settlement_cost" not in cheap
+    header, rows = scorecard_rows(report)
+    lines = {row[0]: row[header.index("Checked pipeline")] for row in rows}
+    assert lines["Settlement: percentage fee (estimate)"] == "$0.000090" and lines["Settlement: flat fee (estimate)"] == "$0.002500"
+    assert lines["Settlement: fees, total"] == "$0.002590" and lines["Settlement: gas (estimate, not in total)"] == "$0.000300"
+    assert lines["Flat fee as a share of total cost"] == "96.3%"
     assert report["decision"]["decision"] == "collect more evidence" and report["decision"]["rule"] == 1  # six examples
 
 
@@ -384,6 +395,7 @@ def test_fees_follow_the_configured_contract_terms() -> None:
     assert fee(TERMS) == (500 + 2 * half(price_a, 200) + 2 * half(price_b, 200), price_a + price_b + 500 + half(price_a, 200) + half(price_b, 200))
     assert fee(ContractTerms(fee_bps=0, flat_fee_units=0)) == (0, price_a + price_b)
     assert fee(ContractTerms(fee_bps=0, flat_fee_units=1200))[0] == 1200
+    assert runner(t, terms=ContractTerms(fee_bps=300, flat_fee_units=1200))._case(agree).arms["checked"].flat_fee_units == 1200
     assert fee(ContractTerms(fee_bps=1000, flat_fee_units=0))[0] == 2 * half(price_a, 1000) + 2 * half(price_b, 1000)
     # Nobody decided: the contract takes nothing.
     assert runner(t)._case(Example("nobody", "nobody", E, None)).arms["checked"].fee_units == 0

@@ -76,7 +76,17 @@ def scorecard_rows(report: Mapping[str, Any]) -> tuple[list[str], list[list[str]
         row("Unresolved", checked_only(lambda arm: str(arm["decided_by"]["nobody"]))),
         row("Model calls (retries)", lambda arm: "-" if arm["arm"] == "current" else f"{arm['calls']} ({arm['retries']})"),
         row("Model spend, every attempt", lambda arm: _money(arm["model_spend_usd"])),
-        row("Fees at contract terms (estimate)", checked_only(lambda arm: _money(arm["fees_usd"]))),
+        row("Settlement: percentage fee (estimate)", checked_only(lambda arm: _money(arm["settlement_cost"]["percentage_fee_usd"]))),
+        row("Settlement: flat fee (estimate)", checked_only(lambda arm: _money(arm["settlement_cost"]["flat_fee_usd"]))),
+        row("Settlement: fees, total", checked_only(lambda arm: _money(arm["fees_usd"]))),
+        row(
+            "Settlement: gas (estimate, not in total)",
+            checked_only(lambda arm: "n/a" if arm["settlement_cost"]["estimated_gas_usd"] is None else _money(arm["settlement_cost"]["estimated_gas_usd"])),
+        ),
+        row(
+            "Flat fee as a share of total cost",
+            checked_only(lambda arm: _percent(arm["settlement_cost"]["flat_fee_share_of_total_cost"])),
+        ),
         row("Total cost", lambda arm: _money(arm["total_cost_usd"])),
         row("Total cost per correct result", lambda arm: _money(arm["cost_per_correct_usd"])),
         row("Saving against current", versus("savings_usd", _money)),

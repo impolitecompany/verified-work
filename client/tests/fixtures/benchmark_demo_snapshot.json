@@ -91,6 +91,14 @@
     "missing": 0,
     "model_spend_usd": "0.013506",
     "retries": 3,
+    "settlement_cost": {
+     "estimated_gas_usd": "0.006178",
+     "fees_total_usd": "0.050136",
+     "flat_fee_share_of_total_cost": 0.7856,
+     "flat_fee_usd": "0.050000",
+     "jobs_settled": 100,
+     "percentage_fee_usd": "0.000136"
+    },
     "settlement_gas_usd": "0.006178",
     "total_cost_usd": "0.063642",
     "versus_current": {
@@ -238,6 +246,14 @@
     "missing": 0,
     "model_spend_usd": "0.026596",
     "retries": 2,
+    "settlement_cost": {
+     "estimated_gas_usd": "0.006178",
+     "fees_total_usd": "0.050266",
+     "flat_fee_share_of_total_cost": 0.6505,
+     "flat_fee_usd": "0.050000",
+     "jobs_settled": 100,
+     "percentage_fee_usd": "0.000266"
+    },
     "settlement_gas_usd": "0.006178",
     "total_cost_usd": "0.076862",
     "versus_current": {

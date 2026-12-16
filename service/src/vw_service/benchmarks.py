@@ -5,10 +5,12 @@ What is kept, and for how long:
 - The submitted examples and task are held in memory for the run and are never written anywhere.
 - The finished report contains the changed examples (input, label, answers). With a data key configured
   (`VW_BENCHMARK_DATA_KEY`, the same kind of key and the same AES-256-GCM sealing as provider tokens,
-  `token_vault.TokenCipher`) the report is stored sealed, bound to the benchmark's id. Without a key no
-  example content is stored at all: only the redacted report (counts, scorecard, decision) is kept.
+  `token_vault.TokenCipher`) the report is stored sealed, bound to the benchmark's id. Without a key the
+  service accepts no benchmark (`503 benchmark_storage_off`): a buyer gets the full report or nothing.
 - A report is removed `retention_days` after the benchmark was created, and at any time by
-  `DELETE /v1/benchmarks/{id}`. The row that remains holds counts only.
+  `DELETE /v1/benchmarks/{id}`. The row that remains holds counts only. Expired reports are removed by a
+  timer (`watch_in_thread`), when the store is opened and on every create, read, listing and count; and a
+  read never returns a report past its expiry, whether or not the removal has run yet.
 - Log lines carry the benchmark's id, the key's id and counts; never an input, a label or an answer.
 
 A benchmark is not customer traffic: its runs are counted under the origin `benchmark`, apart from every
@@ -21,6 +23,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,19 +91,9 @@ class BenchmarkRow:
     finished_at: int | None
     expires_at: int
     paid: bool
-    stored: str  # "encrypted" or "redacted"
+    stored: str  # "encrypted"
     report: dict[str, Any] | None
     error: str | None
-
-
-def redact(report: Mapping[str, Any]) -> dict[str, Any]:
-    """The report without any example content: no inputs, labels, answers, ids or task text."""
-    out = {key: value for key, value in report.items() if key not in ("changed_answers", "excluded_ids", "task")}
-    out["task"] = {"name": "(not stored)", "field": "(not stored)", "rule": report["task"]["rule"]}
-    out["changed_answers"] = []
-    out["changed_answers_count"] = len(report["changed_answers"])
-    out["redacted"] = "no data key is configured, so the changed examples were not stored"
-    return out
 
 
 class BenchmarkStore:
@@ -112,21 +105,41 @@ class BenchmarkStore:
         self._db, self._now, self._cipher, self._retention = database, clock, cipher, retention_days
         with self._db.begin(True) as con:
             con.execute(SCHEMA)
-            if not fresh:
-                return
-            # A run does not survive a restart: the examples were only in memory.
-            con.execute(
-                "UPDATE benchmarks SET status = 'failed', error = 'interrupted by a restart', finished_at = ?"
-                " WHERE status IN ('queued', 'running')",
-                (self._now(),),
-            )
+            if fresh:
+                # A run does not survive a restart: the examples were only in memory.
+                con.execute(
+                    "UPDATE benchmarks SET status = 'failed', error = 'interrupted by a restart', finished_at = ?"
+                    " WHERE status IN ('queued', 'running')",
+                    (self._now(),),
+                )
+        self.purge()
 
     @property
     def stored(self) -> str:
-        return "encrypted" if self._cipher is not None else "redacted"
+        return "encrypted"
+
+    @property
+    def can_store(self) -> bool:
+        return self._cipher is not None
+
+    def watch_in_thread(self, interval: float = 3600.0) -> threading.Event:
+        """Removes expired reports every `interval` seconds in a daemon thread, so that retention holds on
+        a service nobody is calling. Set the returned event to stop it."""
+        stop = threading.Event()
+
+        def loop() -> None:
+            while not stop.wait(interval):
+                try:
+                    self.purge()
+                except Exception:
+                    logger.exception("benchmark retention pass failed; expired reports are not being removed")
+
+        threading.Thread(target=loop, daemon=True, name="benchmark-retention").start()
+        return stop
 
     def create(self, key_id: int, examples_total: int, unpaid_limit: int) -> str | None:
         """A new benchmark, or None when the key already has `unpaid_limit` unpaid ones within the retention period."""
+        self.purge()
         benchmark_id = "bench_" + secrets.token_urlsafe(16)
         now = self._now()
         with self._db.begin(True) as con:
@@ -151,16 +164,17 @@ class BenchmarkStore:
             )
 
     def finish(self, benchmark_id: str, report: Mapping[str, Any], spent_nano: int) -> None:
-        """Stores the report, sealed or redacted. A benchmark deleted while it ran stays deleted."""
-        if self._cipher is not None:
-            text = self._cipher.seal(json.dumps(report, ensure_ascii=False), benchmark_id)
-        else:
-            text = json.dumps(redact(report), ensure_ascii=False)
+        """Stores the report sealed, or not at all. A benchmark deleted while it ran stays deleted, and one
+        that finishes past its expiry is stored without its report."""
+        if self._cipher is None:
+            raise TokenKeyError("no data key is configured: a benchmark report is never stored unsealed")
+        text = self._cipher.seal(json.dumps(report, ensure_ascii=False), benchmark_id)
         with self._db.begin(True) as con:
             con.execute(
-                "UPDATE benchmarks SET status = 'done', examples_done = ?, finished_at = ?, spent_nano = ?, report = ?"
+                "UPDATE benchmarks SET status = 'done', examples_done = ?, finished_at = ?, spent_nano = ?,"
+                " report = CASE WHEN expires_at > ? THEN ? ELSE NULL END"
                 " WHERE id = ? AND status IN ('queued', 'running')",
-                (int(report["counts"]["completed"]), self._now(), spent_nano, text, benchmark_id),
+                (int(report["counts"]["completed"]), self._now(), spent_nano, self._now(), text, benchmark_id),
             )
 
     def fail(self, benchmark_id: str, error: str) -> None:
@@ -174,7 +188,7 @@ class BenchmarkStore:
         """Removes every report past its retention. The counts stay."""
         with self._db.begin(True) as con:
             done = con.execute(
-                "UPDATE benchmarks SET report = NULL, status = 'expired' WHERE expires_at <= ? AND status = 'done'",
+                "UPDATE benchmarks SET report = NULL, status = 'expired' WHERE expires_at <= ? AND (status = 'done' OR report IS NOT NULL)",
                 (self._now(),),
             )
             return int(done.rowcount)
@@ -207,7 +221,12 @@ class BenchmarkStore:
         if row is None:
             return None
         report: dict[str, Any] | None = None
-        if row[10] is not None:
+        status = str(row[2])
+        # Never served past its expiry, whether or not the purge has got to it.
+        expired = int(row[7]) <= self._now()
+        if expired and status == "done":
+            status = "expired"
+        if row[10] is not None and not expired:
             text = str(row[10])
             if is_sealed(text):
                 if self._cipher is None:
@@ -215,7 +234,7 @@ class BenchmarkStore:
                 text = self._cipher.open(text, str(row[0]))
             report = json.loads(text)
         return BenchmarkRow(
-            str(row[0]), int(row[1]), str(row[2]), int(row[3]), int(row[4]), int(row[5]),
+            str(row[0]), int(row[1]), status, int(row[3]), int(row[4]), int(row[5]),
             None if row[6] is None else int(row[6]), int(row[7]), bool(row[8]), str(row[9]), report,
             None if row[11] is None else str(row[11]),
         )  # fmt: skip
@@ -227,6 +246,7 @@ class BenchmarkStore:
         return None if row is None or row[0] is None else str(row[0])
 
     def listing(self) -> list[tuple[str, int, str, int, bool, int]]:
+        self.purge()
         with self._db.begin(False) as con:
             rows = con.execute(
                 "SELECT id, key_id, status, examples_done, paid, created_at FROM benchmarks ORDER BY created_at, id"
@@ -235,6 +255,7 @@ class BenchmarkStore:
 
     def stats(self) -> dict[str, Any]:
         """Runs under the origin `benchmark`. Unpaid runs are the operator's cost, not customer traffic."""
+        self.purge()
         with self._db.begin(False) as con:
             rows = con.execute(
                 "SELECT paid, COUNT(*), COALESCE(SUM(examples_done), 0), COALESCE(SUM(spent_nano), 0) FROM benchmarks"
@@ -368,6 +389,10 @@ def add_benchmark_routes(
     its absence the terms are the ones in the benchmark configuration."""
     store = BenchmarkStore(database, clock, setup.cipher if setup else None, settings.retention_days)
     app.state.benchmarks = store
+    storage_off = (
+        f"no report could be stored: the service has no data key ({settings.data_key_env} is not set), and a "
+        "report is never stored unsealed. No benchmark is accepted until the operator sets it"
+    )
     Key = Annotated[KeyRow, Depends(require_key)]
     limit = min(settings.max_examples, MAX_EXAMPLES)
 
@@ -384,9 +409,23 @@ def add_benchmark_routes(
             configured.base_fee_wei if configured else None, source,
         )  # fmt: skip
 
+    def current_terms() -> dict[str, Any] | None:
+        """The fee terms a benchmark queued now would use; in market mode read from the contract."""
+        try:
+            if setup is not None:
+                return terms().to_json()
+            if live_terms is not None:
+                fee_bps, flat_fee, source = live_terms()
+                return ContractTerms(fee_bps, flat_fee, source=source).to_json()
+        except Exception:  # noqa: BLE001 - the description of the offer must not fail with the chain
+            return None
+        return None
+
     def info() -> dict[str, Any]:
         return {
-            "available": setup is not None,
+            "available": setup is not None and store.can_store,
+            "unavailable_reason": None if setup is not None and store.can_store else "not configured" if setup is None else storage_off,
+            "contract_terms": current_terms(),
             "price_usd": micro_to_usd_str(settings.price_micro),
             "payment": "invoiced by the operator; a run is marked paid by hand",
             "max_examples": limit,
@@ -395,7 +434,7 @@ def add_benchmark_routes(
             "rules": list(RULES),
             "retention": {
                 "days": settings.retention_days,
-                "report": store.stored,
+                "report": "encrypted at rest; never stored unsealed",
                 "submitted_examples": "held in memory for the run, never stored",
                 "delete": "DELETE /v1/benchmarks/{id}",
             },
@@ -407,6 +446,8 @@ def add_benchmark_routes(
         """Runs up to 100 reviewed examples through the arms, within the budget, and stores the report."""
         if setup is None:
             raise ApiError(501, "benchmarks_off", "this service is not configured to run benchmarks")
+        if not store.can_store:
+            raise ApiError(503, "benchmark_storage_off", storage_off)
         if not 1 <= len(body.examples) <= limit:
             raise ApiError(
                 422, "bad_example_count", f"send between 1 and {limit} examples", examples=len(body.examples), limit=limit
@@ -469,8 +510,8 @@ def add_benchmark_routes(
         """Status, and once done the report: JSON by default, `?format=markdown` or `?format=html` for the pages."""
         row = owned(benchmark_id, key)
         if format != "json":
-            if row.report is None or row.stored != "encrypted":
-                raise ApiError(404, "no_report", "there is no full report for this benchmark (not done, deleted, expired or redacted)")
+            if row.report is None:
+                raise ApiError(404, "no_report", "there is no report for this benchmark (not done, deleted or expired)")
             if format == "html":
                 return HTMLResponse(render_html(row.report), headers={"Cache-Control": "no-store"})
             return PlainTextResponse(render_markdown(row.report), media_type="text/markdown", headers={"Cache-Control": "no-store"})

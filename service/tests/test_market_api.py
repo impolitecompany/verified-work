@@ -1453,5 +1453,11 @@ def test_a_benchmark_in_market_mode_takes_its_fee_terms_from_the_contract(world:
     assert float(checked["fees_usd"]) >= settled * 700 / 1e6
     info = client.get("/v1/info").json()
     assert info["benchmark"]["available"] is True and info["benchmark"]["stats"]["unpaid"]["runs"] == 1
+    # The flat fee a benchmark would be charged now, read from the contract and not from the configuration.
+    world.backend.set_flat_fee(900)
+    live = client.get("/v1/info").json()
+    assert live["flat_fee"] == 900 and live["benchmark"]["contract_terms"]["flat_fee_units"] == 900
+    assert live["benchmark"]["contract_terms"]["flat_fee_usd"] == "0.000900"
+    assert live["benchmark"]["contract_terms"]["source"].startswith("read from the settlement contract 0x")
     # A benchmark opens no job: nothing is reserved, nothing settles, no job count moves.
     assert world.market_store.open_budget(to_hex(world.caller.address)) == 0 and world.backend.events == []
