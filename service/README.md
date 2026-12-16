@@ -241,6 +241,45 @@ curl -s http://127.0.0.1:8000/v1/account -H "Authorization: Bearer $VW_KEY"
 {"key_id":1,"label":"demo","created_at":1797354324,"balance":4959600,"balance_usd":"4.959600","unit":"micro-dollars (1 USD = 1000000)","usage":{"answers":2,"by_status":{"agreed":2,"resolved":0,"no_answer":0},"credited_total":5000000,"charged_total":40400}}
 ```
 
+## Benchmarks (`POST /v1/benchmarks`)
+
+The fixed-price benchmark, run by the service: up to 100 reviewed examples through the arms of
+`vw_client.benchmark` (see `../client/README.md`, "The benchmark"), within an inference budget, with the
+three reports. Available in every mode once `VW_BENCHMARK_CONFIG` names a benchmark configuration file
+(models, arms, posted prices; only OpenAI-compatible models, each key read from the variable the file names).
+Without it the endpoints answer `501 benchmarks_off`.
+
+| Request | What it does |
+|---|---|
+| `POST /v1/benchmarks` (API key) | Body: `task` (`instruction`, `field`, `answer_format`, `rule`, `tolerance` or `catalog`), `examples` (`id`, `input`, `label`, optional `current`, `severity`, `exclude`), optional `budget_usd` and `current_cost_usd_per_call`. Returns `202` with an id; the run happens in the background |
+| `GET /v1/benchmarks/{id}` (the same key) | Status, progress, `paid`, and once done the report as JSON. `?format=markdown` and `?format=html` return the two pages |
+| `DELETE /v1/benchmarks/{id}` (the same key) | Removes the report now; a run under way is abandoned and stores nothing |
+
+Limits, checked before anything runs: at most `VW_BENCHMARK_MAX_EXAMPLES` examples (100, the most the
+library runs; more is `422 bad_example_count`, not a silent cut), `budget_usd` at most
+`VW_BENCHMARK_MAX_BUDGET_USD` (5; the default budget of a run), each input at most `VW_MAX_PROMPT_CHARS`
+characters, and the whole body within `VW_MAX_BODY_BYTES`. The task may not name a file or carry a regular
+expression. The budget is enforced before every model call from the posted prices in the configuration; a
+run that reaches it ends with a report marked partial.
+
+**What is kept.** The submitted examples and task are held in memory for the run and never written. The
+finished report contains the changed examples, so it is stored sealed (AES-256-GCM, `token_vault.TokenCipher`,
+bound to the benchmark's id) under the key in `VW_BENCHMARK_DATA_KEY` (64 hex digits or base64 of 32 bytes).
+Without that key no example content is stored at all: only a redacted report (counts, scorecard, decision)
+is kept, and the two pages are not available. A report is removed `VW_BENCHMARK_RETENTION_DAYS` (30) after
+the benchmark was created, or at once by `DELETE`; the row that remains holds counts. Log lines carry the
+benchmark id, the key id and counts only. A restart fails the runs it interrupted.
+
+**Payment and counting.** The price (`VW_BENCHMARK_PRICE_USD`, 49) is published on `/v1/info` under
+`benchmark`, with the limits, the retention terms and the counts. Taking payment is not built: the operator
+invoices and runs `python -m vw_service.admin mark-benchmark-paid --id bench_...` (`list-benchmarks` shows
+them). A key may have `VW_BENCHMARK_UNPAID_PER_KEY` (1) unpaid benchmark within the retention period; the
+next one is `402 benchmark_unpaid`, and deleting the report does not change that. Benchmark runs are counted
+under the origin `benchmark`, split into unpaid and paid, and are in no job count: a benchmark opens no job
+and settles nothing. In market mode the fee terms of the checked arm (`feeBps`, `flatFee`) are read from the
+settlement contract when the benchmark is queued; elsewhere they are the `contract` block of the
+configuration file.
+
 ## Configuration
 
 Read once from the environment the process is started with. The service reads no `.env` file and never

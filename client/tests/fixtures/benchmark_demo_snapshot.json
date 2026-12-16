@@ -1,0 +1,296 @@
+{
+ "invoices": {
+  "counts": {
+   "completed": 100,
+   "eligible": 100,
+   "excluded": 0,
+   "exclusions": {},
+   "not_run": 0,
+   "submitted": 100
+  },
+  "decision": {
+   "decision": "collect more evidence",
+   "rule": 2
+  },
+  "scorecard": [
+   {
+    "accuracy": 0.95,
+    "accuracy_interval_95": [
+     0.8882,
+     0.9785
+    ],
+    "answered": 100,
+    "arm": "current",
+    "calls": 0,
+    "correct": 95,
+    "cost_per_correct_usd": "0.004211",
+    "critical_wrong": 1,
+    "eligible": 100,
+    "fees_usd": null,
+    "missing": 0,
+    "model_spend_usd": "0.400000",
+    "retries": 0,
+    "total_cost_usd": "0.400000",
+    "wrong": 5
+   },
+   {
+    "accuracy": 0.81,
+    "accuracy_interval_95": [
+     0.7222,
+     0.8749
+    ],
+    "answered": 98,
+    "arm": "cheap_alone",
+    "calls": 100,
+    "correct": 81,
+    "cost_per_correct_usd": "0.000031",
+    "critical_wrong": 6,
+    "eligible": 100,
+    "fees_usd": null,
+    "missing": 2,
+    "model_spend_usd": "0.002509",
+    "retries": 0,
+    "total_cost_usd": "0.002509",
+    "versus_current": {
+     "accuracy_difference": -0.14,
+     "break_even_cost_of_a_new_error_usd": "0.020921",
+     "changed_answers": 24,
+     "critical_new_mistakes": 7,
+     "difference_interval_95": [
+      -0.2323,
+      -0.0505
+     ],
+     "distinguishable": true,
+     "mistakes_fixed": 5,
+     "new_mistakes": 19,
+     "savings_usd": "0.397492"
+    },
+    "wrong": 17
+   },
+   {
+    "accuracy": 0.88,
+    "accuracy_interval_95": [
+     0.8019,
+     0.93
+    ],
+    "answered": 100,
+    "arm": "checked",
+    "calls": 220,
+    "correct": 88,
+    "cost_per_correct_usd": "0.000723",
+    "critical_wrong": 3,
+    "decided_by": {
+     "low_cost": 84,
+     "mid": 15,
+     "nobody": 0,
+     "trusted": 1
+    },
+    "eligible": 100,
+    "fees_usd": "0.050136",
+    "market_charge_usd": "0.063018",
+    "missing": 0,
+    "model_spend_usd": "0.013506",
+    "retries": 3,
+    "settlement_gas_usd": "0.006178",
+    "total_cost_usd": "0.063642",
+    "versus_current": {
+     "accuracy_difference": -0.07,
+     "break_even_cost_of_a_new_error_usd": "0.028030",
+     "changed_answers": 17,
+     "critical_new_mistakes": 3,
+     "difference_interval_95": [
+      -0.1531,
+      0.0095
+     ],
+     "distinguishable": false,
+     "mistakes_fixed": 5,
+     "new_mistakes": 12,
+     "savings_usd": "0.336358"
+    },
+    "wrong": 12,
+    "wrong_agreements": 11
+   },
+   {
+    "accuracy": 0.99,
+    "accuracy_interval_95": [
+     0.9455,
+     0.9982
+    ],
+    "answered": 100,
+    "arm": "expensive_alone",
+    "calls": 100,
+    "correct": 99,
+    "cost_per_correct_usd": "0.002093",
+    "critical_wrong": 1,
+    "eligible": 100,
+    "fees_usd": null,
+    "missing": 0,
+    "model_spend_usd": "0.207255",
+    "retries": 0,
+    "total_cost_usd": "0.207255",
+    "versus_current": {
+     "accuracy_difference": 0.04,
+     "break_even_cost_of_a_new_error_usd": "0.192745",
+     "changed_answers": 6,
+     "critical_new_mistakes": 1,
+     "difference_interval_95": [
+      -0.0128,
+      0.1023
+     ],
+     "distinguishable": false,
+     "mistakes_fixed": 5,
+     "new_mistakes": 1,
+     "savings_usd": "0.192745"
+    },
+    "wrong": 1
+   }
+  ]
+ },
+ "orders": {
+  "counts": {
+   "completed": 100,
+   "eligible": 100,
+   "excluded": 0,
+   "exclusions": {},
+   "not_run": 0,
+   "submitted": 100
+  },
+  "decision": {
+   "decision": "collect more evidence",
+   "rule": 2
+  },
+  "scorecard": [
+   {
+    "accuracy": 0.96,
+    "accuracy_interval_95": [
+     0.9016,
+     0.9843
+    ],
+    "answered": 100,
+    "arm": "current",
+    "calls": 0,
+    "correct": 96,
+    "cost_per_correct_usd": "0.004167",
+    "critical_wrong": 1,
+    "eligible": 100,
+    "fees_usd": null,
+    "missing": 0,
+    "model_spend_usd": "0.400000",
+    "retries": 0,
+    "total_cost_usd": "0.400000",
+    "wrong": 4
+   },
+   {
+    "accuracy": 0.79,
+    "accuracy_interval_95": [
+     0.7002,
+     0.8583
+    ],
+    "answered": 97,
+    "arm": "cheap_alone",
+    "calls": 100,
+    "correct": 79,
+    "cost_per_correct_usd": "0.000058",
+    "critical_wrong": 4,
+    "eligible": 100,
+    "fees_usd": null,
+    "missing": 3,
+    "model_spend_usd": "0.004577",
+    "retries": 0,
+    "total_cost_usd": "0.004577",
+    "versus_current": {
+     "accuracy_difference": -0.17,
+     "break_even_cost_of_a_new_error_usd": "0.021968",
+     "changed_answers": 19,
+     "critical_new_mistakes": 3,
+     "difference_interval_95": [
+      -0.263,
+      -0.0801
+     ],
+     "distinguishable": true,
+     "mistakes_fixed": 1,
+     "new_mistakes": 18,
+     "savings_usd": "0.395423"
+    },
+    "wrong": 18
+   },
+   {
+    "accuracy": 0.9,
+    "accuracy_interval_95": [
+     0.8256,
+     0.9448
+    ],
+    "answered": 100,
+    "arm": "checked",
+    "calls": 224,
+    "correct": 90,
+    "cost_per_correct_usd": "0.000854",
+    "critical_wrong": 3,
+    "decided_by": {
+     "low_cost": 80,
+     "mid": 18,
+     "nobody": 0,
+     "trusted": 2
+    },
+    "eligible": 100,
+    "fees_usd": "0.050266",
+    "market_charge_usd": "0.075505",
+    "missing": 0,
+    "model_spend_usd": "0.026596",
+    "retries": 2,
+    "settlement_gas_usd": "0.006178",
+    "total_cost_usd": "0.076862",
+    "versus_current": {
+     "accuracy_difference": -0.06,
+     "break_even_cost_of_a_new_error_usd": "0.035904",
+     "changed_answers": 12,
+     "critical_new_mistakes": 3,
+     "difference_interval_95": [
+      -0.1382,
+      0.0136
+     ],
+     "distinguishable": false,
+     "mistakes_fixed": 3,
+     "new_mistakes": 9,
+     "savings_usd": "0.323138"
+    },
+    "wrong": 10,
+    "wrong_agreements": 8
+   },
+   {
+    "accuracy": 0.97,
+    "accuracy_interval_95": [
+     0.9155,
+     0.9897
+    ],
+    "answered": 100,
+    "arm": "expensive_alone",
+    "calls": 100,
+    "correct": 97,
+    "cost_per_correct_usd": "0.002776",
+    "critical_wrong": 0,
+    "eligible": 100,
+    "fees_usd": null,
+    "missing": 0,
+    "model_spend_usd": "0.269304",
+    "retries": 0,
+    "total_cost_usd": "0.269304",
+    "versus_current": {
+     "accuracy_difference": 0.01,
+     "break_even_cost_of_a_new_error_usd": "0.043565",
+     "changed_answers": 7,
+     "critical_new_mistakes": 0,
+     "difference_interval_95": [
+      -0.0497,
+      0.0716
+     ],
+     "distinguishable": false,
+     "mistakes_fixed": 4,
+     "new_mistakes": 3,
+     "savings_usd": "0.130696"
+    },
+    "wrong": 3
+   }
+  ]
+ }
+}

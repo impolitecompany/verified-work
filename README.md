@@ -17,8 +17,8 @@ Do not send anything of value.
 | Path | What it is |
 |---|---|
 | `contracts/` | Foundry project: the `WorkSettlement` contract, its tests, deployment and upgrade scripts, gas measurements and the message test vectors. `contracts/README.md` is the protocol description; `contracts/AUDIT.md` is the context for an auditor |
-| `client/` | Python package `vw_client`: the contract's message formats and an in-memory mirror of it, the caller SDK, the provider protocol with a reference provider server, MPP directory adapters, pair selection, and a replay over recorded model outputs |
-| `service/` | Python package `vw_service`: the relayer and the hosted HTTP API (proposals, answers, vouchers, provider registration, receipts), and a runner for an end-to-end testnet run |
+| `client/` | Python package `vw_client`: the contract's message formats and an in-memory mirror of it, the caller SDK, the provider protocol with a reference provider server, MPP directory adapters, pair selection, a replay over recorded model outputs, and the benchmark (`python -m vw_client.benchmark`), which compares a buyer's current system, one low-cost model and the checked pipeline on the buyer's reviewed examples |
+| `service/` | Python package `vw_service`: the relayer and the hosted HTTP API (proposals, answers, vouchers, provider registration, receipts, benchmarks), and a runner for an end-to-end testnet run |
 | `auditor/` | Python package `vw_auditor`: batch receipts, Merkle proofs, the sampling audit, and exact detection and bond tables |
 | `SPEC.md` | The retired escrow design, kept for the parts of `client/` and `auditor/` that still follow it |
 

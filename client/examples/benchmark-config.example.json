@@ -1,0 +1,25 @@
+{
+ "note": "Example for a live run through one OpenAI-compatible endpoint. Prices are USD per million tokens as listed by the endpoint on 2026-12-15; check them against its price page before a run, because the spending ceiling is enforced from these numbers. The API key is read from the environment variable named by api_key_env and from nowhere else.",
+ "ceiling_usd": "2.00",
+ "current": {"cost_usd_per_call": null},
+ "contract": {
+  "fee_bps": 200,
+  "flat_fee_units": 500,
+  "token_decimals": 6,
+  "gas_per_job": 102970,
+  "base_fee_wei": 600000000,
+  "source": "WorkSettlement proxy 0x109dfe04AADf891C3F3445C5395B5577c0b58aAd on Tempo testnet (chain 42431), read 2026-12-15; read feeBps() and flatFee() again before relying on them"
+ },
+ "models": {
+  "low_a": {"kind": "openai", "base_url": "https://openrouter.ai/api/v1", "model": "openai/gpt-4.1-nano", "api_key_env": "OPENROUTER_API_KEY", "family": "openai", "input_usd_per_mtok": "0.10", "output_usd_per_mtok": "0.40", "max_tokens": 256},
+  "low_b": {"kind": "openai", "base_url": "https://openrouter.ai/api/v1", "model": "google/gemini-2.5-flash-lite", "api_key_env": "OPENROUTER_API_KEY", "family": "google", "input_usd_per_mtok": "0.10", "output_usd_per_mtok": "0.40", "max_tokens": 256},
+  "mid": {"kind": "openai", "base_url": "https://openrouter.ai/api/v1", "model": "anthropic/claude-haiku-4.5", "api_key_env": "OPENROUTER_API_KEY", "family": "anthropic", "input_usd_per_mtok": "1.00", "output_usd_per_mtok": "5.00", "max_tokens": 256},
+  "trusted": {"kind": "openai", "base_url": "https://openrouter.ai/api/v1", "model": "anthropic/claude-sonnet-4.5", "api_key_env": "OPENROUTER_API_KEY", "family": "anthropic", "input_usd_per_mtok": "3.00", "output_usd_per_mtok": "15.00", "max_tokens": 256}
+ },
+ "arms": {
+  "cheap_alone": "low_a",
+  "checked": {"low_cost": ["low_a", "low_b"], "mid": "mid", "trusted": "trusted"},
+  "expensive_alone": "trusted"
+ },
+ "retries": 1
+}

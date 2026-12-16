@@ -1426,3 +1426,32 @@ def test_with_the_chain_backend_unsent_answers_become_unsigned_posts_for_the_ope
     caplog.clear()
     assert world.relayer.flush()["posted"] == [] and not [r for r in caplog.records if r.levelname == "CRITICAL"]
     assert world.market_store.at_risk(window_end, built=True) == []
+
+
+def test_a_benchmark_in_market_mode_takes_its_fee_terms_from_the_contract(world: Market) -> None:
+    """Fee and flat fee are read from the settlement backend when the benchmark is queued, never from a constant."""
+    from test_benchmarks import setup_for
+    from vw_client.benchmark_demo import demo_set
+
+    from vw_service.token_vault import TokenCipher
+
+    demo = demo_set("invoices")
+    world.backend.set_flat_fee(700)
+    setup = setup_for(demo, TokenCipher(bytes(32)), [])
+    app = create_app(world.settings, market=MarketRuntime(world.relayer, world.caller), store=world.store, benchmark=setup)
+    client = TestClient(app)
+    _, headers = new_key(world, credit=0)
+    rows = [{k: v for k, v in row.items() if k != "kind"} for row in demo.rows[:35]]
+    queued = client.post("/v1/benchmarks", json={"task": demo.task, "examples": rows}, headers=headers)
+    assert queued.status_code == 202, queued.text
+    report = client.get(queued.json()["status_url"], headers=headers).json()["report"]
+    terms = report["contract_terms"]
+    assert (terms["fee_bps"], terms["flat_fee_units"]) == (world.backend.fee_bps(), 700)
+    assert terms["source"].startswith("read from the settlement contract 0x")
+    checked = next(arm for arm in report["scorecard"] if arm["arm"] == "checked")
+    settled = 35 - checked["decided_by"]["nobody"]
+    assert float(checked["fees_usd"]) >= settled * 700 / 1e6
+    info = client.get("/v1/info").json()
+    assert info["benchmark"]["available"] is True and info["benchmark"]["stats"]["unpaid"]["runs"] == 1
+    # A benchmark opens no job: nothing is reserved, nothing settles, no job count moves.
+    assert world.market_store.open_budget(to_hex(world.caller.address)) == 0 and world.backend.events == []

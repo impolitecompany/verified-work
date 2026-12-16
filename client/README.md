@@ -318,9 +318,48 @@ from the chain; when the chain cannot be read the job counts as unsettled and th
 `run_job` gained the ladder (`middle_address`) and the family rule (`families`); without them it behaves as
 before. `python -m vw_client.selection_eval` reports both.
 
+## The benchmark (`benchmark.py`)
+
+Runs up to 100 reviewed examples through several ways of getting an answer and reports what a switch
+would change: the current system (read from a column), one low-cost model alone, the checked pipeline
+(two low-cost models of different vendor families, a mid model when they differ, a trusted model when the
+mid model matches neither) and, optionally, one expensive model alone. It is meant to run on the buyer's
+machine against the buyer's own endpoint; nothing leaves the machine except the model calls.
+
+```
+uv run python -m vw_client.benchmark demo --case orders --out demo-orders/       # offline, scripted models
+uv run python -m vw_client.benchmark demo --case invoices --out demo-invoices/
+uv run python -m vw_client.benchmark run --examples examples.jsonl --task task.json --config config.json --out report/
+```
+
+`run` writes `report.json` (complete), `report.md` and `report.html` (one self-contained printable page) and
+prints the scorecard. Exit status 0: complete; 3: the run stopped at the spending ceiling and the report is
+marked partial; 2: the inputs cannot be used. The module docstring describes the input files; a `demo` run
+writes a complete set of them (`examples.jsonl`, `task.json`, `config.json`, `catalog.csv`, `recorded/`), and
+`examples/benchmark-config.example.json` is a configuration for a live run.
+
+| Piece | What it does |
+|---|---|
+| Canonicalisation | A fixed menu: `exact`, `casefold`, `numeric` (with `tolerance`), `catalog` (one of the ids in a catalog file). An answer not in an allowed form is no answer. Two models agree when their canonical answers are equal; the tolerance applies to scoring against the label only |
+| Exclusions | Examples left out are counted by reason: `missing_label`, `label_not_in_allowed_form`, `empty_input`, `duplicate_id`, `unknown_severity`, `marked: <reason>` (the `exclude` column), `over_limit` |
+| Spending ceiling | Checked before every call against the call's worst case at the posted prices in the configuration (every prompt byte counted as a token, the whole `max_tokens` of output). A call that might not fit is not made: the run stops, the example in progress is dropped, and the report says PARTIAL |
+| Checked arm | The outcome of each example (which rung decided, the fee) comes from `settlement.expected_event`, the mirror of the contract's settlement rule, at the `fee_bps` and `flat_fee_units` in the configuration. Neither has a default |
+| Scorecard | Per arm: eligible, excluded, missing, correct, final wrong, critical wrong; mistakes fixed and new mistakes against current (never netted); wrong agreements and escalations by rung; model spend of every attempt; fees; total cost per correct result; break-even cost of a new error. Intervals are 95% Wilson; differences use Newcombe's method on the two Wilson intervals, and the report says when the sample cannot tell two arms apart |
+| Changed answers | Every example where an arm differs from current, new mistakes first, by severity and then by arm |
+| Decision | `keep current`, `collect more evidence` or `test a limited switch`, by `DECISION_RULES` (printed in every report), never by a model |
+| Demo data | `benchmark_demo.py`: 100 synthetic order lines (pack-size and unit traps against a 16-entry catalog) and 100 synthetic invoices (partial payments, credit notes), labels right by construction, and scripted models with set error rates. Not real data and not a measurement of any model |
+
+What is measured and what is estimated is stated in every report: counts are measured; model spend is
+measured from the endpoint's reported token usage at the configured prices (computed from a token estimate
+for scripted or recorded outputs); the current system's cost is what the buyer supplies per call, or
+unknown; fees are an estimate at the configured contract terms with each provider priced at what its model
+call cost.
+
 ## Not done
 
 - The reference job model moves no real token: its ledger is inside `MemoryBackend`.
+- The benchmark's command line builds OpenAI-compatible and recorded models only; an MPP upstream or any
+  other `ModelAccess` can be passed to `benchmark.Runner` from code. No live benchmark has been run.
 - No prompt encryption. Prompts go to providers in the clear and only `specHash` reaches the backend.
 - No batched lane (SPEC section 3) and no audit sampling (SPEC section 4).
 - `OpenAICompatProvider` is only exercised against a mocked HTTP call. No retries, no streaming.

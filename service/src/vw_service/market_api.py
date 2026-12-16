@@ -201,6 +201,7 @@ def add_market_routes(
     check_prompt: Callable[[str], None],
     take_trial_runs: Callable[[str], int],
     request_id: Callable[[Request], str],
+    benchmark_info: Callable[[], dict[str, Any]] | None = None,
 ) -> None:
     config = settings.market
     assert config is not None
@@ -335,6 +336,7 @@ def add_market_routes(
                 "cross_family": relayer.market.cross_family,
                 "ladder": relayer.market.ladder,
             },
+            "benchmark": benchmark_info() if benchmark_info else None,
             "paths": {
                 "custodial": runtime.custodial is not None,
                 "custodial_caller": to_hex(runtime.custodial.address) if runtime.custodial else None,

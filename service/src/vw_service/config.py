@@ -152,6 +152,25 @@ class MarketConfig:
 
 
 @dataclass(frozen=True)
+class BenchmarkSettings:
+    """The fixed-price benchmark (`POST /v1/benchmarks`). Holds no secret: keys are named, not stored."""
+
+    config_path: str = ""  # a vw_client.benchmark configuration (models, arms, prices); empty: benchmarks are off
+    price_micro: int = 49_000_000  # the fixed price of one benchmark, micro-dollars
+    max_examples: int = 100
+    max_budget_nano: int = 5 * NANO  # the most inference one run may be allowed, nano-dollars
+    retention_days: int = 30  # a stored report is removed this long after the benchmark was created
+    unpaid_per_key: int = 1  # how many unpaid benchmarks one key may have within the retention period
+    data_key_env: str = "VW_BENCHMARK_DATA_KEY"  # the NAME of the variable holding the key that seals reports
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.max_examples <= 100:
+            raise ConfigError("the benchmark's example limit must be within 1..100")
+        if self.price_micro < 0 or self.max_budget_nano <= 0 or self.retention_days < 1 or self.unpaid_per_key < 1:
+            raise ConfigError("benchmark price, budget, retention or unpaid limit out of range")
+
+
+@dataclass(frozen=True)
 class Settings:
     mode: str = "recorded"
     db_path: str = "vw_service.sqlite3"
@@ -197,6 +216,7 @@ class Settings:
     recorded_low_cost_models: tuple[str, ...] = ()
     live: LiveSettings | None = None
     market: MarketConfig | None = None
+    benchmark: BenchmarkSettings = field(default_factory=BenchmarkSettings)
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -290,6 +310,15 @@ class Settings:
             recorded_low_cost_models=_list(env.get("VW_RECORDED_LOW_COST_MODELS", "")),
             live=_live_from_env(env) if mode == "live" else None,
             market=_market_from_env(env) if mode == "market" else None,
+            benchmark=BenchmarkSettings(
+                config_path=env.get("VW_BENCHMARK_CONFIG", "").strip(),
+                price_micro=usd_to_micro(env.get("VW_BENCHMARK_PRICE_USD", "49")),
+                max_examples=_int(env, "VW_BENCHMARK_MAX_EXAMPLES", BenchmarkSettings.max_examples),
+                max_budget_nano=usd_to_nano(env.get("VW_BENCHMARK_MAX_BUDGET_USD", "5")),
+                retention_days=_int(env, "VW_BENCHMARK_RETENTION_DAYS", BenchmarkSettings.retention_days),
+                unpaid_per_key=_int(env, "VW_BENCHMARK_UNPAID_PER_KEY", BenchmarkSettings.unpaid_per_key),
+                data_key_env=env.get("VW_BENCHMARK_DATA_KEY_ENV", "VW_BENCHMARK_DATA_KEY").strip(),
+            ),
         )
 
 

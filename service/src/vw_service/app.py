@@ -22,6 +22,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from vw_client.canonical import canonical
 
 from . import __version__
+from .benchmarks import BenchmarkSetup, add_benchmark_routes, setup_from_env
 from .config import TASK_CLASS_PATTERN, Settings, micro_to_usd_str, nano_to_usd
 from .errors import ApiError, error_body
 from .evaluations import EvalItem, item_reservation, new_evaluation_id, run_evaluation
@@ -134,8 +135,10 @@ def create_app(
     rng: random.Random | None = None,
     market: MarketRuntime | None = None,
     store: Store | None = None,
+    benchmark: BenchmarkSetup | None = _DEFAULT,
 ) -> FastAPI:
-    """`providers`, `rng`, `market` and `store` are injection points for tests; by default all follow `settings`."""
+    """`providers`, `rng`, `market`, `store` and `benchmark` are injection points for tests; by default all
+    follow `settings`."""
     configure()
     settings = settings or Settings.from_env(os.environ)
     store = store or Store(settings.database)
@@ -328,10 +331,21 @@ def create_app(
 
         return register
 
+    def contract_terms() -> tuple[int, int, str]:
+        assert market is not None
+        backend = market.relayer.backend
+        return backend.fee_bps(), backend.flat_fee(), f"read from the settlement contract {settings.market.settlement_address}"  # type: ignore[union-attr]
+
+    benchmark_info = add_benchmark_routes(
+        app, settings=settings.benchmark, database=store.database, clock=store.now,
+        setup=setup_from_env(settings.benchmark) if benchmark is _DEFAULT else benchmark, require_key=require_key,
+        max_input_chars=settings.max_prompt_chars, live_terms=contract_terms if market is not None else None,
+    )  # fmt: skip
     if market is not None:
         add_market_routes(
             app, settings=settings, store=store, runtime=market, limit_ip=limit_ip, optional_key=optional_key,
             check_prompt=check_prompt, take_trial_runs=take_trial_runs, request_id=_request_id,
+            benchmark_info=benchmark_info,
         )  # fmt: skip
 
     @app.get("/healthz")
@@ -373,6 +387,7 @@ def create_app(
                 "trial_runs_per_ip_per_day": settings.trial_runs_per_ip_per_day,
                 "trial_daily_spend_cap_usd": nano_to_usd(settings.trial_daily_spend_cap_nano),
             },
+            "benchmark": benchmark_info(),
         }
 
     @route("get", "/v1/examples")

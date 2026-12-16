@@ -4,6 +4,8 @@
     python -m vw_service.admin add-credit --key-id N --usd 5
     python -m vw_service.admin list-keys
     python -m vw_service.admin revoke-key --key-id N
+    python -m vw_service.admin list-benchmarks              # id, key, status, examples done, paid or unpaid
+    python -m vw_service.admin mark-benchmark-paid --id bench_.. [--unpaid]   # stands in for checkout
 
 Market mode (the provider market):
 
@@ -30,7 +32,7 @@ import json
 import os
 import sys
 
-from .config import ConfigError, Settings, database_url_from, micro_to_usd_str, usd_to_micro
+from .config import BenchmarkSettings, ConfigError, Settings, database_url_from, micro_to_usd_str, usd_to_micro
 from .db import DatabaseError
 from .payments import ManualPayments
 from .store import Store
@@ -49,6 +51,10 @@ def main(argv: list[str]) -> int:
     commands.add_parser("list-keys")
     revoke = commands.add_parser("revoke-key")
     revoke.add_argument("--key-id", type=int, required=True)
+    commands.add_parser("list-benchmarks")
+    paid = commands.add_parser("mark-benchmark-paid", help="record that a benchmark was paid for (or undo it)")
+    paid.add_argument("--id", required=True)
+    paid.add_argument("--unpaid", action="store_true")
     commands.add_parser("list-providers")
     provider = commands.add_parser("set-provider", help="approve or suspend a provider, or mark it wrapped")
     provider.add_argument("--address", required=True)
@@ -95,6 +101,18 @@ def main(argv: list[str]) -> int:
         for key, revoked in store.list_keys():
             state = "revoked" if revoked else "active"
             print(f"{key.id}\t{state}\t{micro_to_usd_str(key.balance_micro)}\t{key.label}")
+    elif args.command in ("list-benchmarks", "mark-benchmark-paid"):
+        from .benchmarks import BenchmarkStore
+
+        benchmarks = BenchmarkStore(store.database, store.now, None, BenchmarkSettings.retention_days, fresh=False)
+        if args.command == "list-benchmarks":
+            for ident, key_id, status, done, was_paid, created in benchmarks.listing():
+                print(f"{ident}\tkey={key_id}\t{status}\texamples={done}\t{'paid' if was_paid else 'unpaid'}\tcreated_at={created}")
+        elif not benchmarks.set_paid(args.id, not args.unpaid):
+            print(f"error: no benchmark {args.id}", file=sys.stderr)
+            return 2
+        else:
+            print(f"{args.id}: {'unpaid' if args.unpaid else 'paid'}")
     elif args.command == "revoke-key":
         if not store.revoke_key(args.key_id):
             print(f"error: no active key {args.key_id}", file=sys.stderr)
