@@ -10,13 +10,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from account_harness import build, dev_signup
+from account_harness import DATA_KEY, build, dev_signup
+from fastapi.testclient import TestClient
 from vw_client.benchmark import wilson
 
 from vw_service import admin
 from vw_service.billing import ExecutionCost
 from vw_service.checked import CheckedRun
 from vw_service.config import BillingSettings, ShadowSettings
+from vw_service.shadow import ShadowStore
 from vw_service.store import DAY
 
 AGREE, SPLIT, OTHER = "What is 6 * 7?", "Spell 42 in words.", "What is 2 + 2?"
@@ -170,12 +172,34 @@ def test_the_dashboard_numbers_on_known_jobs(tmp_path: Path, capsys: pytest.Capt
     page = world.client.get("/dashboard", headers=auth)
     assert page.status_code == 200 and "<script" not in page.text and "src=" not in page.text and "0.018000000" in page.text
     assert "default-src 'none'" in page.headers["content-security-policy"]
-    login = world.client.get("/dashboard", headers={"Authorization": ""})
+    login = TestClient(world.app, base_url="https://svc.test").get("/dashboard")
     assert "<form" in login.text
-    posted = world.client.post("/dashboard", data={"key": owner["api_key"], "days": "30"})
-    assert posted.status_code == 200 and "last 30 days" in posted.text
+    posted = world.client.post("/dashboard", data={"key": owner["api_key"], "days": "30"}, headers={"Origin": "https://svc.test"})
+    assert posted.status_code == 200 and "last 30 days" in posted.text and owner["api_key"] not in posted.text
 
     # The operator's view adds the execution cost.
     assert admin.main(["--db", world.settings.database, "dashboard", "--account-id", str(owner["account_id"]), "--days", "7"]) == 0
     operator = json.loads(capsys.readouterr().out)
     assert "our_execution_cost_usd" in operator["cost"] and "margin_usd" in operator["cost"]
+
+
+def test_a_restart_fails_interrupted_shadow_jobs_and_gives_their_holds_back(tmp_path: Path) -> None:
+    world = world_for(tmp_path)
+    owner = world.sign_up("ada@example.com")
+    key = world.store.get_key(owner["key_id"])
+    billing, shadows = world.app.state.billing, world.app.state.shadows
+    # Two jobs accepted and held, whose process then stopped: one before it ran, one after it was billed.
+    queued_hold = billing.hold(key, "default", "shadow")
+    queued = shadows.create(key.id, None, "default", None, queued_hold.price, {"task": "t", "their_answer": "a"}, queued_hold.reference)
+    billed_hold = billing.hold(key, "default", "shadow")
+    billed = shadows.create(key.id, None, "default", None, billed_hold.price, {"task": "u", "their_answer": "b"}, billed_hold.reference)
+    billing.record(billed_hold, "rcpt_billed", "low_cost", ExecutionCost(1_000, 0, 0))
+    assert world.store.get_key(key.id).trial_micro == 10_000_000 - 2 * SHADOW_PRICE
+
+    for _ in range(2):  # a second restart gives nothing back twice
+        ShadowStore(world.store, DATA_KEY, 30)
+    after = world.store.get_key(key.id)
+    assert after.balance_micro == 10_000_000 - SHADOW_PRICE and after.trial_micro == 10_000_000 - SHADOW_PRICE
+    rows = {row.id: row for row in shadows.rows([key.id], 0)}
+    assert rows[queued].status == "failed" and rows[queued].price_micro == 0
+    assert rows[billed].status == "failed" and rows[billed].price_micro == SHADOW_PRICE

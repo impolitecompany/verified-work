@@ -14,12 +14,13 @@ from typing import Annotated, Any
 from urllib.parse import parse_qs
 
 from fastapi import Depends, FastAPI, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 from vw_client.benchmark import wilson
 
 from .config import micro_to_usd_str
 from .errors import ApiError
+from .sessions import Sessions
 from .shadow import ShadowStore
 from .store import DAY, KeyRow, Store
 
@@ -252,7 +253,7 @@ def render(data: dict[str, Any]) -> str:
         for item in data["recent_changed_answers"]
     ) or "<tr><td colspan=\"5\">none in this period</td></tr>"
     periods = " ".join(
-        f'<button name="days" value="{d}"{" disabled" if d == data["period_days"] else ""}>{d} days</button>' for d in PERIODS
+        f"<strong>{d} days</strong>" if d == data["period_days"] else f'<a href="/dashboard?days={d}">{d} days</a>' for d in PERIODS
     )
     own_cost = (
         f"<tr><th>Our execution cost</th><td>{e(cost['our_execution_cost_usd'])} USD</td></tr>" if "our_execution_cost_usd" in cost else ""
@@ -267,7 +268,7 @@ table{{border-collapse:collapse;width:100%}}th,td{{text-align:left;padding:.25re
 th{{font-weight:600}}.note{{color:#555;font-size:.9rem}}td{{word-break:break-word}}
 </style></head><body>
 <h1>Savings dashboard, last {data["period_days"]} days</h1>
-<form method="post" action="/dashboard"><input type="hidden" name="key" value="{e(data.get("_key_field", ""))}">{periods}</form>
+<p>{periods}</p>
 <h2>Jobs</h2><table>
 <tr><th>Answers billed</th><td>{data["jobs"]["answers"]}</td></tr>
 <tr><th>Shadow jobs</th><td>{data["jobs"]["shadow_jobs"]} ({data["jobs"]["shadow_jobs_done"]} done)</td></tr></table>
@@ -313,7 +314,10 @@ HEADERS = {
 def add_dashboard_routes(
     app: FastAPI, *, store: Store, shadows: ShadowStore, recent: int, require_account: Callable[..., KeyRow],
     limit_ip: Callable[..., str], key_from_text: Callable[[str], KeyRow | None], session_cookie: str,
+    sessions: Sessions,
 ) -> None:  # fmt: skip
+    """The JSON for the frontend, and a minimal page. The page's form login turns a key into a session
+    cookie; no key is ever written into a page."""
     Account = Annotated[KeyRow, Depends(require_account)]
     IpSubject = Annotated[str, Depends(limit_ip)]
 
@@ -326,14 +330,17 @@ def add_dashboard_routes(
     @app.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
     def dashboard_page(request: Request, _: IpSubject, days: Annotated[int, Query()] = 30) -> HTMLResponse:
         """With an `Authorization: Bearer` key or a session, the page; without, a form that asks for the key
-        (POST, so the key never appears in a URL)."""
+        (POST, so the key never appears in a URL) and signs in."""
         if not request.headers.get("authorization") and not request.cookies.get(session_cookie):
             return HTMLResponse(LOGIN, headers=HEADERS)
         key = require_account(request, _)
         return HTMLResponse(render(dashboard_data(store, shadows, key, days, recent=recent)), headers=HEADERS)
 
-    @app.post("/dashboard", response_class=HTMLResponse, include_in_schema=False)
-    async def dashboard_form(request: Request, _: IpSubject) -> HTMLResponse:
+    @app.post("/dashboard", include_in_schema=False)
+    async def dashboard_form(request: Request, _: IpSubject) -> Response:
+        """The login form: a valid account key starts a session and redirects to the page."""
+        if sessions.browser_origin(request) is not True:
+            raise ApiError(403, "cross_site_request", "sign in from this service's own page")
         fields = parse_qs((await request.body()).decode("utf-8", errors="replace"))
         raw_key = fields.get("key", [""])[0].strip()
         try:
@@ -343,6 +350,11 @@ def add_dashboard_routes(
         key = key_from_text(raw_key) if raw_key else None
         if key is None:
             raise ApiError(401, "invalid_api_key", "the API key is not valid")
-        data = dashboard_data(store, shadows, key, days if days in PERIODS else 30, recent=recent)
-        data["_key_field"] = raw_key  # carried in the period buttons' form, never in a URL
-        return HTMLResponse(render(data), headers=HEADERS)
+        if key.account_id is None:
+            raise ApiError(
+                409, "no_account", "this key belongs to no account; send it as an Authorization header to GET /dashboard"
+            )
+        cookie, _session = sessions.start(key.account_id)
+        response = RedirectResponse(f"/dashboard?days={days if days in PERIODS else 30}", status_code=303)
+        sessions.set_cookie(response, cookie)
+        return response

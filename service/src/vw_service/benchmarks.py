@@ -87,7 +87,18 @@ MIGRATIONS = (
     ("benchmarks", "free", "BIGINT NOT NULL DEFAULT 0"),
     # The inference budget of the run, nano-dollars: what a free run counts against the daily ceiling while open.
     ("benchmarks", "ceiling_nano", "BIGINT NOT NULL DEFAULT 0"),
+    # When the run actually stopped spending. Until then a free run counts against the daily ceiling at its
+    # whole budget, whatever its status says (a run deleted mid-way keeps spending until it notices).
+    ("benchmarks", "stopped_at", "BIGINT"),
 )
+
+
+# A free run counts towards the account's free runs unless it failed without spending anything.
+COUNTS_AS_RUN = "NOT (status = 'failed' AND stopped_at IS NOT NULL AND spent_nano = 0)"
+
+
+class BenchmarkCancelled(Exception):
+    """The benchmark was deleted while it ran: the run stops at the next example."""
 # What a buyer who paid with an MPP credential reads and deletes the benchmark with: a secret for this one
 # benchmark, kept only as its SHA-256. It is not an API key: nothing else in the service accepts it.
 ACCESS_TOKEN_PREFIX = "vwb_"
@@ -132,19 +143,31 @@ class BenchmarkStore:
         self._db, self._now, self._cipher, self._retention = database, clock, cipher, retention_days
         with self._db.begin(True) as con:
             con.execute(SCHEMA)
-            if fresh:
-                # A run does not survive a restart: the examples were only in memory.
-                con.execute(
-                    "UPDATE benchmarks SET status = 'failed', error = 'interrupted by a restart', finished_at = ?"
-                    " WHERE status IN ('queued', 'running')",
-                    (self._now(),),
-                )
             # A table made before access tokens existed gets the column.
             if self._db.kind == "postgres":
                 con.execute("ALTER TABLE benchmarks ADD COLUMN IF NOT EXISTS access_hash TEXT")
             elif not any(str(column[1]) == "access_hash" for column in con.execute("PRAGMA table_info(benchmarks)").fetchall()):
                 con.execute("ALTER TABLE benchmarks ADD COLUMN access_hash TEXT")
-        add_missing_columns(self._db, MIGRATIONS)
+        added = add_missing_columns(self._db, MIGRATIONS)
+        with self._db.begin(True) as con:
+            if "benchmarks.stopped_at" in added:
+                # Rows from before the column: a run that is not open has stopped.
+                con.execute(
+                    "UPDATE benchmarks SET stopped_at = COALESCE(finished_at, created_at) WHERE status NOT IN ('queued', 'running')"
+                )
+            if fresh:
+                # A run does not survive a restart: the examples were only in memory, and the process that spent
+                # for it is gone. What it spent after its last progress report is unknown, so it counts at the
+                # larger of that report and its whole budget.
+                now = self._now()
+                con.execute(
+                    "UPDATE benchmarks SET status = CASE WHEN status = 'deleted' THEN 'deleted' ELSE 'failed' END,"
+                    " error = CASE WHEN status = 'deleted' THEN error ELSE 'interrupted by a restart' END,"
+                    " finished_at = COALESCE(finished_at, ?), stopped_at = ?,"
+                    " spent_nano = CASE WHEN ceiling_nano > spent_nano THEN ceiling_nano ELSE spent_nano END"
+                    " WHERE stopped_at IS NULL",
+                    (now, now),
+                )
         self.purge()
 
     @property
@@ -201,22 +224,24 @@ class BenchmarkStore:
         daily_cap_nano: int,
     ) -> tuple[str | None, str]:  # fmt: skip
         """A free benchmark, or (None, reason): "runs_used" when the account (all its keys together) has had
-        `runs_allowed` runs that did not fail, "daily_cap" when this run's whole budget does not fit in what is
-        left today of `daily_cap_nano` for all free runs together. A run under way counts with its whole budget,
-        a finished one with what it spent; both checks and the insert are one transaction."""
+        `runs_allowed` runs (a run that failed without spending anything does not count), "daily_cap" when this
+        run's whole budget does not fit in what is left today of `daily_cap_nano` for all free runs together. A
+        run counts with its whole budget until it has actually stopped (deleting a running benchmark does not
+        free its budget until the run notices and stops), then with what it spent; both checks and the insert
+        are one transaction."""
         self.purge()
         benchmark_id = "bench_" + secrets.token_urlsafe(16)
         now = self._now()
         marks = ",".join("?" for _ in account_keys)
         with self._db.begin(True) as con:
             used = con.execute(
-                f"SELECT COUNT(*) FROM benchmarks WHERE free = 1 AND status != 'failed' AND key_id IN ({marks})",
+                f"SELECT COUNT(*) FROM benchmarks WHERE free = 1 AND {COUNTS_AS_RUN} AND key_id IN ({marks})",
                 tuple(account_keys),
             ).fetchone()
             if int(used[0]) >= runs_allowed:
                 return None, "runs_used"
             today = con.execute(
-                "SELECT COALESCE(SUM(CASE WHEN status IN ('queued', 'running') THEN ceiling_nano ELSE spent_nano END), 0)"
+                "SELECT COALESCE(SUM(CASE WHEN stopped_at IS NULL THEN ceiling_nano ELSE spent_nano END), 0)"
                 " FROM benchmarks WHERE free = 1 AND created_at >= ?",
                 (now - now % DAY,),
             ).fetchone()
@@ -233,16 +258,32 @@ class BenchmarkStore:
         marks = ",".join("?" for _ in account_keys)
         with self._db.begin(False) as con:
             row = con.execute(
-                f"SELECT COUNT(*) FROM benchmarks WHERE free = 1 AND status != 'failed' AND key_id IN ({marks})",
+                f"SELECT COUNT(*) FROM benchmarks WHERE free = 1 AND {COUNTS_AS_RUN} AND key_id IN ({marks})",
                 tuple(account_keys),
             ).fetchone()
         return int(row[0])
 
-    def progress(self, benchmark_id: str, done: int) -> None:
+    def progress(self, benchmark_id: str, done: int, spent_nano: int = 0) -> None:
+        """Records progress and what the run has spent so far. Raises `BenchmarkCancelled` when the benchmark
+        was deleted meanwhile, which stops the run."""
         with self._db.begin(True) as con:
             con.execute(
-                "UPDATE benchmarks SET status = 'running', examples_done = ? WHERE id = ? AND status IN ('queued', 'running')",
-                (done, benchmark_id),
+                "UPDATE benchmarks SET status = CASE WHEN status = 'queued' THEN 'running' ELSE status END,"
+                " examples_done = CASE WHEN status IN ('queued', 'running') THEN ? ELSE examples_done END,"
+                " spent_nano = ? WHERE id = ? AND stopped_at IS NULL",
+                (done, spent_nano, benchmark_id),
+            )
+            row = con.execute("SELECT status FROM benchmarks WHERE id = ?", (benchmark_id,)).fetchone()
+        if row is None or str(row[0]) not in ("queued", "running"):
+            raise BenchmarkCancelled(benchmark_id)
+
+    def stopped(self, benchmark_id: str, spent_nano: int) -> None:
+        """The run has stopped spending: its final spend is recorded whatever its status (done, failed or
+        deleted), and from now on it counts at that spend instead of its budget."""
+        with self._db.begin(True) as con:
+            con.execute(
+                "UPDATE benchmarks SET spent_nano = ?, stopped_at = ?, finished_at = COALESCE(finished_at, ?) WHERE id = ?",
+                (spent_nano, self._now(), self._now(), benchmark_id),
             )
 
     def finish(self, benchmark_id: str, report: Mapping[str, Any], spent_nano: int) -> None:
@@ -496,23 +537,33 @@ def run_benchmark(
 ) -> None:  # fmt: skip
     """The background job. Whatever happens it leaves a final status, and it logs no content. `on_failed` is
     told when the run fails (a run paid for with an MPP credential then has a refund owed)."""
+    holder: dict[str, Any] = {}
+
+    def spent() -> int:
+        runner = holder.get("runner")
+        return int(runner.spent_nano) if runner is not None else 0
+
     try:
         config = setup.config
-        runner = RunConfig(
+        holder["runner"] = RunConfig(
             arms=config.arms, ceiling_nano=ceiling_nano, terms=terms, current_cost_nano=current_cost_nano, models={},
             retries=config.retries, markup_bps=config.markup_bps, min_eligible=config.min_eligible,
-        ).runner(task, setup.models(task, examples), lambda done, _total: store.progress(benchmark_id, done))  # fmt: skip
-        report = runner.run(examples, excluded, submitted=submitted)
-        store.finish(benchmark_id, report, runner.spent_nano)
+        ).runner(task, setup.models(task, examples), lambda done, _total: store.progress(benchmark_id, done, spent()))  # fmt: skip
+        report = holder["runner"].run(examples, excluded, submitted=submitted)
+        store.finish(benchmark_id, report, spent())
         log(
             logger, "benchmark_done", benchmark_id=benchmark_id, key_id=key_id, origin=ORIGIN,
-            completed=int(report["counts"]["completed"]), partial=bool(report["partial"]), spent_nano=runner.spent_nano,
+            completed=int(report["counts"]["completed"]), partial=bool(report["partial"]), spent_nano=spent(),
         )  # fmt: skip
+    except BenchmarkCancelled:
+        log(logger, "benchmark_cancelled", benchmark_id=benchmark_id, key_id=key_id, spent_nano=spent())
     except Exception as error:  # noqa: BLE001 - a background job must always leave a final status
         store.fail(benchmark_id, type(error).__name__)
         log(logger, "benchmark_failed", benchmark_id=benchmark_id, key_id=key_id, error_type=type(error).__name__)
         if on_failed is not None:
             on_failed(benchmark_id)
+    finally:
+        store.stopped(benchmark_id, spent())
 
 
 def add_benchmark_routes(
@@ -793,7 +844,8 @@ def add_benchmark_routes(
 
     @app.delete("/v1/benchmarks/{benchmark_id}")
     def delete_benchmark(benchmark_id: str, reader: Reader) -> dict[str, Any]:
-        """Removes the report now. A run in progress is abandoned: its result is not stored."""
+        """Removes the report now. A run in progress is cancelled: it stops at the next example and its result
+        is not stored."""
         owned(benchmark_id, reader)
         store.delete(benchmark_id)
         log(logger, "benchmark_deleted", benchmark_id=benchmark_id, key_id=NO_KEY if isinstance(reader, str) else reader.id)

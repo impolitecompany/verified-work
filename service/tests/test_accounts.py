@@ -8,7 +8,7 @@ import logging
 from pathlib import Path
 
 import pytest
-from account_harness import BASE, DATA_KEY, build, dev_signup
+from account_harness import BASE, DATA_KEY, SAME_SITE, build, dev_signup
 from fastapi.testclient import TestClient
 
 from vw_service.accounts import email_key, normalise
@@ -82,13 +82,13 @@ def test_signup_verifies_into_an_account_with_a_key_trial_credit_and_a_session(
     # The page the link opens consumes nothing.
     page = world.client.get("/v1/signup/verify", params={"token": token})
     assert page.status_code == 200 and "<script" not in page.text and token in page.text
-    verified = world.client.post("/v1/signup/verify", json={"token": token})
+    verified = world.client.post("/v1/signup/verify", json={"token": token}, headers=SAME_SITE)
     assert verified.status_code == 201, verified.text
     body = verified.json()
     assert body["new_account"] is True and body["trial"] == "granted" and body["trial_credit"] == 10_000_000
     assert body["balance"] == 10_000_000 and body["api_key"].startswith("vwk_") and body["csrf_token"]
     assert world.client.cookies.get(COOKIE)
-    again = world.client.post("/v1/signup/verify", json={"token": token})
+    again = world.client.post("/v1/signup/verify", json={"token": token}, headers=SAME_SITE)
     assert again.status_code == 410 and again.json()["error"]["code"] == "link_invalid_or_expired"
 
     auth = {"Authorization": f"Bearer {body['api_key']}"}
@@ -108,14 +108,28 @@ def test_one_trial_per_address_however_it_is_written(tmp_path: Path) -> None:
     assert email_key("Ada.Lovelace+x@example.com") == email_key("ada.lovelace@EXAMPLE.com")
     world = build(tmp_path)
     first = world.sign_up("ada.lovelace@example.com")
-    second = world.sign_up("ADA.Lovelace+other@Example.com")
-    # The same account, one more key, no second trial: the second verification doubles as key recovery.
-    assert second["account_id"] == first["account_id"] and second["new_account"] is False
-    assert second["trial"] == "already_used" and second["trial_credit"] == 0 and second["balance"] == 10_000_000
-    keys = world.client.get("/v1/keys", headers=second["auth"]).json()["keys"]
+    # The exact address again (only the domain's case differs): the same account, one more key, no second
+    # trial. This is how a lost key is replaced.
+    again = world.sign_up("ada.lovelace@EXAMPLE.com")
+    assert again["account_id"] == first["account_id"] and again["new_account"] is False
+    assert again["trial"] == "already_used" and again["balance"] == 10_000_000
+    keys = world.client.get("/v1/keys", headers=again["auth"]).json()["keys"]
     assert len(keys) == 2 and sum(k["this_key"] for k in keys) == 1
     other = world.sign_up("grace@example.com")
     assert other["account_id"] != first["account_id"] and other["trial"] == "granted"
+
+
+def test_another_form_of_an_address_never_reaches_the_existing_account(tmp_path: Path) -> None:
+    world = build(tmp_path)
+    owner = world.sign_up("ada.lovelace@example.com")
+    for variant in ("ada.lovelace+x@example.com", "Ada.Lovelace@example.com"):
+        separate = world.sign_up(variant)
+        # A separate account, no key added to the owner's, no trial, and the reason said.
+        assert separate["account_id"] != owner["account_id"] and separate["new_account"] is True
+        assert separate["trial"] == "not_eligible" and separate["balance"] == 0 and "+tag" in separate["trial_reason"]
+        assert world.client.get("/v1/account", headers=separate["auth"]).json()["account_id"] == separate["account_id"]
+    assert len(world.client.get("/v1/keys", headers=owner["auth"]).json()["keys"]) == 1
+    assert world.client.get("/v1/account", headers=owner["auth"]).json()["balance"] == 10_000_000
 
 
 def test_signup_refuses_bad_and_disposable_addresses_and_limits_each_ip(tmp_path: Path) -> None:
@@ -144,7 +158,7 @@ def test_verification_links_expire(tmp_path: Path) -> None:
     world = build(tmp_path, signup=dev_signup(link_seconds=600))
     world.client.post("/v1/signup", json={"email": "ada@example.com"})
     world.advance(601)
-    late = world.client.post("/v1/signup/verify", json={"token": world.link_token()})
+    late = world.client.post("/v1/signup/verify", json={"token": world.link_token()}, headers=SAME_SITE)
     assert late.status_code == 410 and late.json()["error"]["code"] == "link_invalid_or_expired"
 
 
@@ -200,7 +214,7 @@ def session_for(world: object, email: str) -> tuple[TestClient, dict[str, str], 
     sent = len(w.mailer.sent)  # type: ignore[attr-defined]
     assert browser.post("/v1/session/link", json={"email": email}).status_code == 202
     assert len(w.mailer.sent) == sent + 1  # type: ignore[attr-defined]
-    signed = browser.post("/v1/session", json={"token": w.link_token("sign_in")})  # type: ignore[attr-defined]
+    signed = browser.post("/v1/session", json={"token": w.link_token("sign_in")}, headers=SAME_SITE)  # type: ignore[attr-defined]
     assert signed.status_code == 200, signed.text
     body = signed.json() | {"set_cookie": signed.headers["set-cookie"]}
     return browser, {"X-CSRF-Token": body["csrf_token"]}, body
@@ -213,12 +227,12 @@ def test_magic_link_sign_in_gives_a_session_for_account_endpoints_only(tmp_path:
     before = len(world.mailer.sent)
     assert world.client.post("/v1/session/link", json={"email": "nobody@example.com"}).json()["status"] == "link_sent"
     assert len(world.mailer.sent) == before
-    browser, csrf, body = session_for(world, "ADA@example.com")
+    browser, csrf, body = session_for(world, "ada@EXAMPLE.com")
     assert body["account_id"] == owner["account_id"]
     flags = str(body["set_cookie"]).lower()
     assert flags.startswith(f"{COOKIE}=") and "httponly" in flags and "secure" in flags and "samesite=lax" in flags
     assert "path=/" in flags
-    reused = browser.post("/v1/session", json={"token": world.link_token("sign_in")})
+    reused = browser.post("/v1/session", json={"token": world.link_token("sign_in")}, headers=SAME_SITE)
     assert reused.status_code == 410
 
     assert browser.get("/v1/keys").status_code == 200
@@ -268,7 +282,7 @@ def test_signup_verification_starts_a_session(tmp_path: Path) -> None:
     world = build(tmp_path)
     world.client.post("/v1/signup", json={"email": "ada@example.com"})
     browser = TestClient(world.app, base_url=BASE)
-    verified = browser.post("/v1/signup/verify", json={"token": world.link_token()}).json()
+    verified = browser.post("/v1/signup/verify", json={"token": world.link_token()}, headers=SAME_SITE).json()
     listed = browser.get("/v1/keys")
     assert listed.status_code == 200 and listed.json()["account_id"] == verified["account_id"]
     assert browser.post("/v1/keys", json={"label": "x"}, headers={"X-CSRF-Token": verified["csrf_token"]}).status_code == 201
@@ -302,3 +316,71 @@ def test_the_openapi_schema_describes_every_new_endpoint(tmp_path: Path) -> None
         assert "$ref" in content, (path, method)
         if method == "post" and path not in ("/v1/session",):
             assert "requestBody" in operation, (path, method)
+
+
+def test_sign_in_finds_the_exact_address_and_mails_the_stored_one(tmp_path: Path) -> None:
+    world = build(tmp_path)
+    world.sign_up("ada@example.com")
+    before = len(world.mailer.sent)
+    # Another form of the address finds no account and nothing is sent anywhere.
+    for variant in ("ada+x@example.com", "ADA@example.com", "ada+evil@example.com"):
+        assert world.client.post("/v1/session/link", json={"email": variant}).status_code == 202
+    assert len(world.mailer.sent) == before
+    # The exact address (domain case ignored): the link goes to the address the account was verified with.
+    assert world.client.post("/v1/session/link", json={"email": "ada@Example.COM"}).status_code == 202
+    sent = world.mailer.sent[-1]
+    assert sent.kind == "sign_in" and sent.to == "ada@example.com"
+
+
+def test_login_csrf_cross_site_requests_never_get_a_session(tmp_path: Path) -> None:
+    world = build(tmp_path, cors_origins=("https://app.example",))
+    world.client.post("/v1/signup", json={"email": "ada@example.com"})
+    token = world.link_token()
+    browser = TestClient(world.app, base_url=BASE)
+    for headers in (
+        {"Origin": "https://evil.example"},
+        {"Referer": "https://evil.example/page"},
+        {"Origin": BASE, "Sec-Fetch-Site": "cross-site"},
+    ):
+        refused = browser.post("/v1/signup/verify", data={"token": token}, headers=headers)
+        assert refused.status_code == 403 and refused.json()["error"]["code"] == "cross_site_request", headers
+        assert COOKIE not in browser.cookies
+    # Refused before the link was consumed: the owner's own page still works, and sets the cookie.
+    page = browser.post("/v1/signup/verify", data={"token": token}, headers={"Referer": f"{BASE}/v1/signup/verify?token=x"})
+    assert page.status_code == 201 and browser.cookies.get(COOKIE)
+    # A script (no browser origin at all) gets its key, never a cookie.
+    world.client.post("/v1/signup", json={"email": "grace@example.com"})
+    script = TestClient(world.app, base_url=BASE)
+    scripted = script.post("/v1/signup/verify", json={"token": world.link_token()})
+    assert scripted.status_code == 201 and scripted.json()["api_key"] and scripted.json().get("csrf_token") is None
+    assert "set-cookie" not in scripted.headers
+
+    # Sign-in links: only from an allowed origin.
+    world.client.post("/v1/session/link", json={"email": "ada@example.com"})
+    sign_in = world.link_token("sign_in")
+    for headers in ({"Origin": "https://evil.example"}, {}):
+        refused = script.post("/v1/session", json={"token": sign_in}, headers=headers)
+        assert refused.status_code == 403 and "set-cookie" not in refused.headers
+    assert script.post("/v1/session", json={"token": sign_in}, headers={"Origin": "https://app.example"}).status_code == 200
+
+
+def test_the_dashboard_form_login_uses_a_session_and_never_puts_the_key_in_a_page(tmp_path: Path) -> None:
+    world = build(tmp_path)
+    owner = world.sign_up("ada@example.com")
+    browser = TestClient(world.app, base_url=BASE, follow_redirects=False)
+    login = browser.get("/dashboard")
+    assert login.status_code == 200 and '<form method="post" action="/dashboard"' in login.text
+    cross = browser.post("/dashboard", data={"key": owner["api_key"], "days": "7"}, headers={"Origin": "https://evil.example"})
+    assert cross.status_code == 403 and COOKIE not in browser.cookies
+    signed = browser.post("/dashboard", data={"key": owner["api_key"], "days": "7"}, headers=SAME_SITE)
+    assert signed.status_code == 303 and signed.headers["location"] == "/dashboard?days=7" and browser.cookies.get(COOKIE)
+    page = browser.get("/dashboard?days=7")
+    assert page.status_code == 200 and "last 7 days" in page.text
+    assert owner["api_key"] not in page.text and 'name="key"' not in page.text
+    assert '<a href="/dashboard?days=30">' in page.text
+    headed = world.client.get("/dashboard", headers=owner["auth"])
+    assert headed.status_code == 200 and owner["api_key"] not in headed.text
+    _, operator = world.operator_key()
+    raw = operator["Authorization"].removeprefix("Bearer ")
+    refused = browser.post("/dashboard", data={"key": raw}, headers=SAME_SITE)
+    assert refused.status_code == 409 and refused.json()["error"]["code"] == "no_account"

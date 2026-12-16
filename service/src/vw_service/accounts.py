@@ -4,10 +4,15 @@
   same whether or not the address already has an account.
 - The link opens a page with one button (`GET /v1/signup/verify`); pressing it (`POST /v1/signup/verify`)
   creates the account and an API key, shown once, and grants the trial credit. A GET never consumes a link,
-  so a mail scanner that fetches it does no harm. Verifying an address that already has an account adds a new
-  key to that account (this is also how a lost key is replaced); the trial is never granted twice.
-- One trial per verified address: the uniqueness check uses the address lower-cased and without its
-  `+tag`; the account keeps the address as it was given, sealed at rest when a data key is configured.
+  so a mail scanner that fetches it does no harm.
+- An account is identified by its exact address, with only the domain lower-cased (`address_key`). Verifying
+  the exact address of an existing account adds a new key to that account (this is also how a lost key is
+  replaced). Sign-in links are looked up the same way and always sent to the account's stored address.
+- One trial per person: a second check uses the address lower-cased and without its `+tag` (`email_key`),
+  for the trial only. Verifying a different exact address that normalises to an existing account's (another
+  `+tag`, other letter case) never touches that account: it creates a separate account, which gets no trial
+  credit (`trial: "not_eligible"`, with the reason in `trial_reason`). The account keeps the address as it was
+  given, sealed at rest when a data key is configured.
 - Limits: signups per requesting address per UTC day, links that expire, a daily total of trial credit
   granted (past it an account is still created, without its trial, which a later verification of the same
   address may still receive) and a daily total of trial credit spent (enforced at each debit), and a
@@ -33,6 +38,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import ConfigError, SignupSettings, micro_to_usd_str
+from .db import add_missing_columns
 from .errors import ApiError
 from .logs import log
 from .mailer import Mailer, MailError, Message
@@ -45,6 +51,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS signups (
     token_hash TEXT PRIMARY KEY,
     email_key TEXT NOT NULL,
+    address_key TEXT,
     contact TEXT NOT NULL,
     created_at BIGINT NOT NULL,
     expires_at BIGINT NOT NULL,
@@ -55,8 +62,11 @@ CREATE TABLE IF NOT EXISTS trial_grants (
     account_id BIGINT NOT NULL,
     amount_micro BIGINT NOT NULL,
     created_at BIGINT NOT NULL
-)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS accounts_address ON accounts(address_key);
+CREATE INDEX IF NOT EXISTS accounts_email ON accounts(email_key)
 """
+MIGRATIONS = (("signups", "address_key", "TEXT"),)
 EMAIL = re.compile(r"^[^@\s]{1,64}@([A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,63}$")
 _CIPHERS: dict[int, TokenCipher | None] = {}  # database identity -> the cipher contacts are sealed with
 
@@ -68,7 +78,25 @@ def normalise(address: str) -> str:
 
 
 def email_key(address: str) -> str:
+    """The normalised address, hashed: for the one-trial-per-person check only, never to find an account."""
     return hashlib.sha256(("email:" + normalise(address)).encode()).hexdigest()
+
+
+def exact(address: str) -> str:
+    """The address as given, with only the domain lower-cased."""
+    local, _, domain = address.strip().rpartition("@")
+    return f"{local}@{domain.lower()}"
+
+
+def address_key(address: str) -> str:
+    """The exact address, hashed: what accounts are found by, for verification and sign-in."""
+    return hashlib.sha256(("address:" + exact(address)).encode()).hexdigest()
+
+
+NOT_ELIGIBLE = (
+    "another account already exists for a different form of this address (another +tag or other letter case); "
+    "this is a separate account and gets no trial credit"
+)
 
 
 def load_denylist(path: str) -> frozenset[str]:
@@ -120,6 +148,7 @@ class Accounts:
             for statement in SCHEMA.split(";"):
                 if statement.strip():
                     con.execute(statement)
+        add_missing_columns(store.database, MIGRATIONS)
 
     def _seal(self, address: str, context: str) -> str:
         return self.cipher.seal(address, context) if self.cipher is not None else address
@@ -132,8 +161,12 @@ class Accounts:
         with self.store.database.begin(True) as con:
             con.execute("DELETE FROM signups WHERE expires_at < ?", (now - DAY,))
             con.execute(
-                "INSERT INTO signups (token_hash, email_key, contact, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-                (token_hash, email_key(address), self._seal(address, f"signup:{token_hash}"), now, now + self.settings.link_seconds),
+                "INSERT INTO signups (token_hash, email_key, address_key, contact, created_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    token_hash, email_key(address), address_key(address), self._seal(address, f"signup:{token_hash}"),
+                    now, now + self.settings.link_seconds,
+                ),
             )
         return token
 
@@ -144,7 +177,7 @@ class Accounts:
         now = self.store.now()
         with self.store.database.begin(True) as con:
             row = con.execute(
-                "SELECT email_key, contact, expires_at, used_at FROM signups WHERE token_hash = ?", (token_hash,)
+                "SELECT email_key, contact, expires_at, used_at, address_key FROM signups WHERE token_hash = ?", (token_hash,)
             ).fetchone()
             if row is None or row[3] is not None or int(row[2]) <= now:
                 raise ApiError(410, "link_invalid_or_expired", "this verification link is not valid any more; sign up again")
@@ -154,11 +187,17 @@ class Accounts:
                 if self.cipher is None:
                     raise ApiError(503, "signup_storage_off", "the service cannot read this signup: its data key is not configured")
                 contact = self.cipher.open(contact, f"signup:{token_hash}")
-            account = con.execute("SELECT id FROM accounts WHERE email_key = ?", (key_of_email,)).fetchone()
+            key_of_address = str(row[4]) if row[4] is not None else address_key(contact)
+            account = con.execute("SELECT id FROM accounts WHERE address_key = ?", (key_of_address,)).fetchone()
             created = account is None
+            # Another account under another form of the same address: this one stays separate, without a trial.
+            variant = created and con.execute(
+                "SELECT 1 FROM accounts WHERE email_key = ? AND address_key != ?", (key_of_email, key_of_address)
+            ).fetchone() is not None  # fmt: skip
             if created:
                 account_id = int(con.execute(
-                    "INSERT INTO accounts (email_key, contact, created_at) VALUES (?, '', ?) RETURNING id", (key_of_email, now)
+                    "INSERT INTO accounts (email_key, address_key, contact, created_at) VALUES (?, ?, '', ?) RETURNING id",
+                    (key_of_email, key_of_address, now),
                 ).fetchone()[0])  # fmt: skip
                 con.execute(
                     "UPDATE accounts SET contact = ? WHERE id = ?", (self._seal(contact, f"account:{account_id}"), account_id)
@@ -173,7 +212,7 @@ class Accounts:
             key_id, raw_key = self.store.create_key_in(con, "signup", account_id)
             if created:
                 con.execute("UPDATE accounts SET wallet_key_id = ? WHERE id = ?", (key_id, account_id))
-            trial = self._grant_trial(con, key_of_email, account_id, key_id)
+            trial = "not_eligible" if variant else self._grant_trial(con, key_of_email, account_id, key_id)
         log(logger, "account_verified", account_id=account_id, key_id=key_id, new_account=created, trial=trial)
         current = self.store.get_key(key_id)
         assert current is not None
@@ -184,6 +223,7 @@ class Accounts:
             "new_account": created,
             "trial": trial,
             "trial_credit": self.settings.trial_credit_micro if trial == "granted" else 0,
+            "trial_reason": NOT_ELIGIBLE if trial == "not_eligible" else None,
             "balance": current.balance_micro,
             "balance_usd": micro_to_usd_str(current.balance_micro),
             "notice": "Store the key now: only its hash is kept and it cannot be shown again.",
@@ -232,13 +272,21 @@ class VerifiedOut(BaseModel):
     key_id: int
     api_key: str = Field(description="shown once; only its hash is kept")
     new_account: bool
-    trial: str = Field(description="granted, already_used (one trial per address), paused_today (the daily total is reached) or off")
+    trial: str = Field(
+        description="granted, already_used (one trial per address), not_eligible (a separate account for another form "
+        "of an address that already has one), paused_today (the daily total is reached) or off"
+    )
     trial_credit: int = Field(description="micro-dollars granted now")
+    trial_reason: str | None = Field(default=None, description="why no trial credit was granted, when not obvious")
     balance: int
     balance_usd: str
     notice: str
-    csrf_token: str = Field(description="the session started by the verification: send as X-CSRF-Token on cookie-authenticated changes")
-    session_expires_at: int
+    csrf_token: str | None = Field(
+        default=None,
+        description="the session started by the verification (only for a browser request from an allowed origin): "
+        "send as X-CSRF-Token on cookie-authenticated changes",
+    )
+    session_expires_at: int | None = None
 
 
 class KeyOut(BaseModel):
@@ -273,9 +321,12 @@ def add_account_routes(
     limit_ip: Callable[..., str],
     require_account: Callable[..., KeyRow],
     start_session: Callable[[int], tuple[Callable[[Any], None], dict[str, Any]]],
+    browser_origin: Callable[[Request], bool | None],
 ) -> None:
     """`require_account`: an API key or a session. `start_session(account_id)` starts a session and returns
-    the function that sets its cookie on a response, and `csrf_token` and `session_expires_at`."""
+    the function that sets its cookie on a response, and `csrf_token` and `session_expires_at`.
+    `browser_origin(request)`: True for a same-site request from an allowed origin, False for a cross-site
+    one, None when the request carries no browser origin at all (a script)."""
     settings = accounts.settings
     IpSubject = Annotated[str, Depends(limit_ip)]
     Account = Annotated[KeyRow, Depends(require_account)]
@@ -334,6 +385,12 @@ def add_account_routes(
         """Consumes the link: the account, a new API key (shown once), the trial credit if due, and a session
         cookie. JSON `{"token"}`, or the form of the verification page (which gets a page back)."""
         enabled()
+        # Login CSRF: a cross-site request could log the victim's browser into somebody else's account. It is
+        # refused before the link is consumed; a request with no browser origin (a script) gets its key but no
+        # session cookie.
+        origin = browser_origin(request)
+        if origin is False:
+            raise ApiError(403, "cross_site_request", "verification must be submitted from this service or its frontend")
         form = request.headers.get("content-type", "").startswith("application/x-www-form-urlencoded")
         raw = await request.body()
         try:
@@ -343,14 +400,18 @@ def add_account_routes(
         if not token or len(token) > 200:
             raise ApiError(422, "invalid_request", "send the token from the verification link")
         result = accounts.verify(token)
-        set_cookie, session = start_session(int(result["account_id"]))
+        set_cookie: Callable[[Any], None] | None = None
+        session: dict[str, Any] = {}
+        if origin is True:
+            set_cookie, session = start_session(int(result["account_id"]))
         response: Any
         if not form:
             response = JSONResponse(result | session, status_code=201, headers={"Cache-Control": "no-store"})
         else:
+            reason = result["trial_reason"] or "this address has had its trial, or today's trial allowance is used up"
             trial = (
-                f"<p>Trial credit: {micro_to_usd_str(result['trial_credit'])} USD.</p>" if result["trial"] == "granted" else
-                "<p>No trial credit was added (this address has had its trial, or today's trial allowance is used up).</p>"
+                f"<p>Trial credit: {micro_to_usd_str(result['trial_credit'])} USD.</p>" if result["trial"] == "granted"
+                else f"<p>No trial credit was added: {html.escape(reason)}.</p>"
             )  # fmt: skip
             body = (
                 "<h1>Your API key</h1><p>Store it now. It is shown this once and cannot be shown again.</p>"
@@ -358,7 +419,8 @@ def add_account_routes(
                 "<p>Send it as <code>Authorization: Bearer &lt;key&gt;</code>. Your dashboard is at <code>/dashboard</code>.</p>"
             )
             response = HTMLResponse(VERIFY_PAGE.format(body=body), status_code=201, headers=page_headers())
-        set_cookie(response)
+        if set_cookie is not None:
+            set_cookie(response)
         return response
 
     def account_of(key: KeyRow) -> int:

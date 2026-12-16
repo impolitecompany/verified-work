@@ -461,7 +461,8 @@ def create_app(
         }
 
     add_account_routes(
-        app, accounts=accounts, store=store, limit_ip=limit_ip, require_account=require_account, start_session=start_session
+        app, accounts=accounts, store=store, limit_ip=limit_ip, require_account=require_account, start_session=start_session,
+        browser_origin=sessions.browser_origin,
     )
     if settings.signup.enabled:
         add_session_routes(
@@ -478,7 +479,7 @@ def create_app(
 
     add_dashboard_routes(
         app, store=store, shadows=shadows, recent=settings.shadow.recent_changed, require_account=require_account,
-        limit_ip=limit_ip, key_from_text=key_from_text, session_cookie=SESSION_COOKIE,
+        limit_ip=limit_ip, key_from_text=key_from_text, session_cookie=SESSION_COOKIE, sessions=sessions,
     )  # fmt: skip
 
     # ---- routes ------------------------------------------------------------------------

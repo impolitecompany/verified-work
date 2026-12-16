@@ -103,7 +103,8 @@ CREATE TABLE IF NOT EXISTS spend (
 );
 CREATE TABLE IF NOT EXISTS accounts (
     id {serial},
-    email_key TEXT NOT NULL UNIQUE,
+    email_key TEXT NOT NULL,
+    address_key TEXT UNIQUE,
     contact TEXT NOT NULL,
     created_at BIGINT NOT NULL,
     wallet_key_id BIGINT,
@@ -125,6 +126,9 @@ MIGRATIONS = (
     ("ledger", "trial_micro", "BIGINT NOT NULL DEFAULT 0"),
     # A credit that gives back (part of) an earlier debit names that debit's reference here.
     ("ledger", "source", "TEXT"),
+    # The account's exact address (domain lower-cased), hashed: what sign-in and verification look accounts up
+    # by. `email_key` (the address normalised) is only for the one-trial-per-address check.
+    ("accounts", "address_key", "TEXT"),
 )
 TRIAL_SPEND_BUCKET = "trial_credit"  # trial credit spent per UTC day, all accounts together (nano-dollars)
 

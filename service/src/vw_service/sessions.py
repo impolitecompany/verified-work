@@ -28,7 +28,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from .accounts import EMAIL, VERIFY_PAGE, Accounts, email_key, page_headers
+from .accounts import EMAIL, VERIFY_PAGE, Accounts, address_key, contact_of, page_headers
 from .errors import ApiError
 from .logs import log
 from .mailer import MailError, Message
@@ -156,6 +156,20 @@ class Sessions:
             con.execute("UPDATE session_links SET used_at = ? WHERE token_hash = ?", (now, _hash(token)))
         return int(row[0])
 
+    def browser_origin(self, request: Request) -> bool | None:
+        """Where a request that would set a session cookie comes from. False: cross-site (Sec-Fetch-Site says
+        so, or Origin, else Referer, names an origin that is not allowed). True: Origin, else Referer, names an
+        allowed origin (the service's own or a configured frontend). None: no browser origin at all."""
+        if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+            return False
+        origin = request.headers.get("origin")
+        if origin is None:
+            referer = request.headers.get("referer")
+            origin = origin_of(referer) if referer else None
+        if origin is None:
+            return None
+        return origin in self.allowed_origins
+
     def set_cookie(self, response: Any, raw: str) -> None:
         response.set_cookie(
             COOKIE, raw, max_age=self.lifetime, httponly=True, secure=self.secure, samesite="lax", path="/"
@@ -204,14 +218,19 @@ def add_session_routes(
         if not store.window_hit("session_link", subject, DAY, per_day * 4):
             raise ApiError(429, "sign_in_limit_reached", "too many sign-in links asked for from this address today",
                            retry_after=DAY - store.now() % DAY)  # fmt: skip
+        # The account of this exact address (only the domain's case is ignored), and the link goes to the
+        # address the account was verified with, never to the one in the request.
         with store.database.begin(False) as con:
-            row = con.execute("SELECT id FROM accounts WHERE email_key = ?", (email_key(address),)).fetchone()
-        if row is not None:
+            row = con.execute("SELECT id FROM accounts WHERE address_key = ?", (address_key(address),)).fetchone()
+        recipient = contact_of(store, int(row[0])) if row is not None else None
+        if row is not None and recipient is None:
+            log(logger, "sign_in_not_sent", account_id=int(row[0]), reason="address_unreadable")
+        if row is not None and recipient is not None:
             token = sessions.new_link(int(row[0]))
             link = f"{link_base}/signin?token={token}" if link_base else f"{accounts.settings.public_url}/v1/session/open?token={token}"
             text = f"Open this link to sign in:\n\n{link}\n\nIt works once, for {sessions.link_seconds // 60} minutes."
             try:
-                accounts.mailer.send(Message(address, "Sign in", text, "sign_in", link))
+                accounts.mailer.send(Message(recipient, "Sign in", text, "sign_in", link))
             except MailError:
                 raise ApiError(503, "mail_unavailable", "the sign-in email could not be sent; try again shortly") from None
         return {"status": "link_sent", "expires_in_seconds": sessions.link_seconds}
@@ -229,7 +248,11 @@ def add_session_routes(
 
     @app.post("/v1/session", response_model=SessionOut)
     async def create_session(request: Request, _: IpSubject) -> Any:
-        """Exchanges a sign-in token for a session cookie. JSON `{"token"}`, or the form of the sign-in page."""
+        """Exchanges a sign-in token for a session cookie. JSON `{"token"}`, or the form of the sign-in page.
+        Only from an allowed origin (Origin, else Referer): a cross-site request could otherwise log a browser
+        into somebody else's account."""
+        if sessions.browser_origin(request) is not True:
+            raise ApiError(403, "cross_site_request", "sign in from this service or its frontend (Origin or Referer required)")
         form = request.headers.get("content-type", "").startswith("application/x-www-form-urlencoded")
         raw = await request.body()
         try:

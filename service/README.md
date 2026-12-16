@@ -254,18 +254,22 @@ passwords.
 |---|---|---|
 | `POST /v1/signup` `{"email"}` | none | Sends a verification link. `202` whether or not the address has an account. `422 bad_email`, `422 email_not_accepted` (disposable domain), `429 signup_limit_reached` (per address per UTC day), `503 mail_unavailable` |
 | `GET /v1/signup/verify?token=` | none | The page the link opens without a frontend; it consumes nothing |
-| `POST /v1/signup/verify` `{"token"}` | none | Consumes the link once: creates the account (or adds a key to the existing account of that address), returns the API key once, grants the trial credit if due (`trial`: `granted`, `already_used`, `paused_today`, `off`) and starts a session (cookie and `csrf_token`). `410 link_invalid_or_expired` |
-| `POST /v1/session/link` `{"email"}` | none | Sends a sign-in link to an address that has an account; the same `202` either way |
-| `POST /v1/session` `{"token"}` | none | Exchanges the sign-in token (once, before it expires) for a session |
+| `POST /v1/signup/verify` `{"token"}` | none | Consumes the link once: creates the account (or adds a key to the account of that exact address), returns the API key once, grants the trial credit if due (`trial`: `granted`, `already_used`, `not_eligible`, `paused_today`, `off`; `trial_reason` says why when not obvious) and, for a browser request from an allowed origin, starts a session (cookie and `csrf_token`). `410 link_invalid_or_expired`, `403 cross_site_request` |
+| `POST /v1/session/link` `{"email"}` | none | Sends a sign-in link, to the address the account was verified with, when that exact address has an account; the same `202` either way |
+| `POST /v1/session` `{"token"}` | none | Exchanges the sign-in token (once, before it expires) for a session; only from an allowed origin (`403 cross_site_request`) |
 | `GET /v1/session` | session | The session's account, expiry and `csrf_token` |
 | `DELETE /v1/session` | session | Logout: ends the session server-side and clears the cookie |
 | `GET /v1/keys`, `POST /v1/keys` `{"label"}`, `DELETE /v1/keys/{id}` | key or session | The account's keys; a new key is shown once; the last active key cannot be revoked (`409 last_key`); at most `VW_KEYS_PER_ACCOUNT` active keys. Operator-made keys belong to no account (`409 no_account`) |
 | `GET /v1/ledger` | key or session | The account's credit ledger, newest first; grants carry `funding` `trial` or `paid` |
 | `GET /v1/account` | key or session | Balance, usage, `credit` (`trial`, `paid`, `granted` by kind) and the posted per-job prices |
 
-Trial credit (`VW_TRIAL_CREDIT_USD`) is granted once per address. For that check only, an address is
-normalised (lower case, `+tag` removed) and stored as a SHA-256 hash; the address itself is kept, sealed
-with the data key when `VW_BENCHMARK_DATA_KEY` is set, for credit notices. The trial is limited by a
+An account is identified by its exact address with only the domain lower-cased; verification and sign-in
+look accounts up that way, and sign-in links go to the stored address of the account, never to the one in
+the request. Trial credit (`VW_TRIAL_CREDIT_USD`) is granted once per person: for that check only, an
+address is normalised (lower case, `+tag` removed) and stored as a SHA-256 hash. Verifying a different
+exact address that normalises to an existing account's never logs into or adds a key to that account: it
+creates a separate account with no trial (`trial: "not_eligible"`). The address itself is kept, sealed
+with the data key when `VW_BENCHMARK_DATA_KEY` is set, for sign-in links and credit notices. The trial is limited by a
 global total granted per UTC day (`VW_TRIAL_CREDIT_DAILY_GRANT_USD`; past it the account is created with
 `paused_today` and verifying again on a later day grants it) and a global total of trial credit spent per
 UTC day (`VW_TRIAL_CREDIT_DAILY_SPEND_USD`; past it a job that paid credit cannot cover is
@@ -278,7 +282,11 @@ only its SHA-256 is stored, with the account, the expiry (`VW_SESSION_SECONDS`) 
 session authenticates the account endpoints above, `GET /v1/dashboard`, the benchmark endpoints and the
 shadow result endpoints (`GET /v1/shadow`, `GET /v1/shadow/{id}`, `POST /v1/shadow/{id}/label`,
 `DELETE /v1/shadow/{id}`). The job endpoints (`POST /v1/answers`, `POST /v1/shadow`) take an API key only.
-A cookie-authenticated `POST` or `DELETE` must send `X-CSRF-Token` equal to the session's token
+A session cookie is set only for a request whose `Origin` (else `Referer`) is the service's own origin or in
+`VW_CORS_ORIGINS`, and never when `Sec-Fetch-Site` is `cross-site`; a cross-site verification, sign-in or
+dashboard login is refused with `403 cross_site_request` before its link is used (login CSRF). A
+verification without any browser origin (a script) gets its key and no cookie. A cookie-authenticated
+`POST` or `DELETE` must send `X-CSRF-Token` equal to the session's token
 (`403 csrf_token_missing`), and its `Origin`, when sent, must be in `VW_CORS_ORIGINS` or be the service's
 own (`VW_PUBLIC_URL`, `VW_FRONTEND_URL`) (`403 origin_not_allowed`). CORS answers only the origins in
 `VW_CORS_ORIGINS`, with credentials allowed for those and no others. With `VW_FRONTEND_URL` set, the links
@@ -329,7 +337,8 @@ python -m vw_service.admin dashboard --account-id N --days 30   # the customer's
 
 The task, the answers and the label are sealed at rest with the data key (`VW_BENCHMARK_DATA_KEY`) and
 removed after `VW_SHADOW_RETENTION_DAYS`. Log lines carry ids and counts only. A restart fails the jobs it
-interrupted, with their holds given back.
+interrupted and gives their holds back (the trial part as trial credit), except a job already billed as
+completed.
 
 ## Dashboard
 
@@ -339,7 +348,8 @@ rate; which rung decided, by share; accuracy against labels for both sides with 
 the sample size (no rate without labels, and a note below 30 labels); the most recent changed answers;
 and the balance split into trial and paid with the burn rate. `GET /dashboard` is a minimal server-rendered
 page of the same numbers (no script, no external assets) for a key sent as a header or a session, else a
-form that posts the key.
+login form: posting an account key from that page starts a session and redirects to the page. No key is
+ever written into a page.
 
 ## Benchmarks (`POST /v1/benchmarks`)
 
@@ -347,7 +357,10 @@ Free by default (`VW_BENCHMARK_PRICE_USD=0`): each account gets `VW_BENCHMARK_FR
 runs across all its keys (then `402 free_benchmarks_used`), and all free runs together may spend
 `VW_BENCHMARK_FREE_DAILY_USD` per UTC day, a run under way counting with its whole budget; past it a new
 run is refused with `429 free_benchmark_capacity` and a `Retry-After` to the next UTC day (runs already
-accepted finish). `GET /v1/benchmarks` lists the account's runs without their reports. With a nonzero
+accepted finish). A run counts at its whole budget until it has actually stopped, then at what it spent,
+which is recorded whatever its final status; deleting a running benchmark cancels it at the next example. A
+free run that failed without spending anything does not use up one of the account's runs; one that spent
+does. A run interrupted by a restart counts at its whole budget. `GET /v1/benchmarks` lists the account's runs without their reports. With a nonzero
 price there are two ways to pay for one. With an API key, the operator marks the benchmark paid
 (`admin mark-benchmark-paid`, for buyers who pay by invoice or card outside the system). With
 `VW_MPP_RECIPIENT` set, no key is needed: the request answers `402` with an MPP `charge` challenge for `VW_BENCHMARK_PRICE_USD`, and

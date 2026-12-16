@@ -6,11 +6,17 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
+from typing import Any
 
-from test_benchmarks import Bench, make
+import pytest
+from fastapi.testclient import TestClient
+from test_benchmarks import KEY, Bench, make, setup_for
+from vw_client.benchmark_demo import demo_set
 
-from vw_service.config import BenchmarkSettings
-from vw_service.store import DAY
+from vw_service.app import create_app
+from vw_service.benchmarks import BenchmarkCancelled, BenchmarkStore
+from vw_service.config import BenchmarkSettings, Settings
+from vw_service.store import DAY, Store
 
 USD = 10**9  # nano-dollars
 
@@ -74,3 +80,71 @@ def test_the_daily_ceiling_refuses_new_free_runs_until_the_next_day(tmp_path: Pa
     assert 0 < int(full.headers["retry-after"]) <= DAY
     bench.clock[0] += DAY
     assert bench.client.post("/v1/benchmarks", json=bench.body(count=10), headers=auth).status_code == 202
+
+
+def test_a_deleted_free_run_counts_at_its_budget_until_it_has_stopped(tmp_path: Path) -> None:
+    bench = make(tmp_path, price_micro=0)
+    key_id, _ = bench.key()
+    db = bench.db
+    first, _ = db.create_free(key_id, [key_id], 10, 5 * USD, 10, 6 * USD)
+    assert first is not None
+    db.progress(first, 1, 1 * USD)
+    assert db.delete(first)
+    # Deleted, but the run has not stopped: it still holds its whole budget of the day's ceiling.
+    assert db.create_free(key_id, [key_id], 10, 2 * USD, 10, 6 * USD) == (None, "daily_cap")
+    with pytest.raises(BenchmarkCancelled):
+        db.progress(first, 2, 2 * USD)
+    db.stopped(first, 2 * USD)
+    # Stopped: it counts at what it spent (2 of 6), so a 4 USD run fits.
+    later, _ = db.create_free(key_id, [key_id], 10, 4 * USD, 10, 6 * USD)
+    assert later is not None
+    with bench.store.database.begin(False) as con:
+        row = con.execute("SELECT status, spent_nano, stopped_at FROM benchmarks WHERE id = ?", (first,)).fetchone()
+    assert str(row[0]) == "deleted" and int(row[1]) == 2 * USD and row[2] is not None
+
+
+def test_deleting_a_running_benchmark_cancels_it(tmp_path: Path) -> None:
+    demo, calls = demo_set("orders"), []
+    setup = setup_for(demo, KEY, calls)
+    settings = Settings(db_path=str(tmp_path / "cancel.sqlite3"), benchmark=BenchmarkSettings(price_micro=0))
+    store = Store(settings.database)
+    bench = Bench(TestClient(create_app(settings, providers=None, store=store, benchmark=setup)), store, settings, demo, [0.0], calls)
+    _, auth = bench.key()
+    models = setup.models
+
+    def delete_when_started(task: Any, examples: Any) -> Any:
+        with bench.store.database.begin(True) as con:
+            open_ids = [str(r[0]) for r in con.execute("SELECT id FROM benchmarks WHERE status = 'queued'").fetchall()]
+        for benchmark_id in open_ids:
+            bench.db.delete(benchmark_id)
+        return models(task, examples)
+
+    setup.models = delete_when_started
+    queued = bench.client.post("/v1/benchmarks", json=bench.body(count=20), headers=auth).json()
+    status = bench.client.get(queued["status_url"], headers=auth).json()
+    assert status["status"] == "deleted" and status["report"] is None
+    with bench.store.database.begin(False) as con:
+        row = con.execute("SELECT examples_done, spent_nano, stopped_at FROM benchmarks WHERE id = ?", (queued["id"],)).fetchone()
+    # Stopped after the first example, with what it spent recorded.
+    assert int(row[0]) == 0 and int(row[1]) > 0 and row[2] is not None
+
+
+def test_a_failed_free_run_that_spent_counts_and_a_restart_counts_at_the_budget(tmp_path: Path) -> None:
+    bench = make(tmp_path, price_micro=0)
+    key_id, _ = bench.key()
+    db = bench.db
+    nothing, _ = db.create_free(key_id, [key_id], 10, 1 * USD, 10, 100 * USD)
+    spent, _ = db.create_free(key_id, [key_id], 10, 1 * USD, 10, 100 * USD)
+    assert nothing and spent
+    db.fail(nothing, "RuntimeError")
+    db.stopped(nothing, 0)
+    db.fail(spent, "RuntimeError")
+    db.stopped(spent, 300_000_000)
+    assert db.free_runs_used([key_id]) == 1  # the failure that spent nothing is not a run
+    open_run, _ = db.create_free(key_id, [key_id], 10, 3 * USD, 10, 100 * USD)
+    assert open_run
+    BenchmarkStore(bench.store.database, bench.store.now, KEY, 30)  # a restart
+    with bench.store.database.begin(False) as con:
+        row = con.execute("SELECT status, spent_nano, stopped_at FROM benchmarks WHERE id = ?", (open_run,)).fetchone()
+    assert str(row[0]) == "failed" and int(row[1]) == 3 * USD and row[2] is not None
+    assert db.free_runs_used([key_id]) == 2

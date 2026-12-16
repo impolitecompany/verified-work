@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import database_url_for_test
 from fastapi.testclient import TestClient
 from vw_client.benchmark import Example, Model, RunConfig, ScriptedAccess, Task, usd_to_nano
 from vw_client.benchmark_demo import DemoSet, demo_set
@@ -70,7 +70,10 @@ def setup_for(demo: DemoSet, cipher: TokenCipher | None, calls: list[int]) -> Be
 def make(tmp_path: Path, cipher: TokenCipher | None = KEY, configured: bool = True, **limits: Any) -> Bench:
     demo, clock, calls = demo_set("orders"), [1_800_000_000.0], []
     # These tests cover the paid flow: a nonzero price (free runs are in test_free_benchmarks.py).
-    settings = Settings(db_path=str(tmp_path / "bench.sqlite3"), benchmark=BenchmarkSettings(**({"price_micro": 49_000_000} | limits)))
+    settings = Settings(
+        db_path=str(tmp_path / "bench.sqlite3"), database_url=database_url_for_test(),
+        benchmark=BenchmarkSettings(**({"price_micro": 49_000_000} | limits)),
+    )  # fmt: skip
     store = Store(settings.database, clock=lambda: clock[0])
     setup = setup_for(demo, cipher, calls) if configured else None
     app = create_app(settings, providers=None, store=store, benchmark=setup)
@@ -113,7 +116,8 @@ def test_a_benchmark_runs_in_the_background_and_returns_the_three_reports(bench:
     assert "benchmark_queued" in lines and "benchmark_done" in lines and '"origin":"benchmark"' in lines
     stored = bench.db.raw_report(queued["id"])
     assert stored.startswith("enc1:")
-    raw = b"".join(str(row).encode() for row in sqlite3.connect(bench.settings.db_path).execute("SELECT * FROM benchmarks"))
+    with bench.store.database.begin(False) as con:
+        raw = b"".join(str(row).encode() for row in con.execute("SELECT * FROM benchmarks").fetchall())
     for needle in ("Order PO-", "OATMLK", "Oat milk", "pack size"):
         assert needle not in lines and needle.encode() not in raw
 
@@ -323,7 +327,7 @@ def test_unpaid_runs_are_limited_and_counted_apart_until_marked_paid(bench: Benc
     assert (stats["unpaid"]["runs"], stats["unpaid"]["examples"], stats["paid"]["runs"]) == (1, 30, 0)
     assert float(stats["unpaid"]["model_spend_usd"]) > 0
 
-    db = ["--db", bench.settings.db_path]
+    db = ["--db", bench.settings.database]
     assert admin.main([*db, "list-benchmarks"]) == 0
     assert f"{first['id']}\tkey=1\tdeleted\texamples=30\tunpaid" in capsys.readouterr().out
     assert admin.main([*db, "mark-benchmark-paid", "--id", "bench_missing"]) == 2

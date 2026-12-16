@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import atexit
+import os
 import random
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -13,6 +16,28 @@ from vw_service.app import create_app
 from vw_service.config import Settings
 from vw_service.providers import Example, ModelAnswer, Providers, Task
 from vw_service.store import Store
+
+
+def database_url_for_test() -> str:
+    """A fresh database on the Postgres server named by VW_TEST_POSTGRES_URL (the server test_backends.py
+    uses), dropped when the test run ends; "" when it is not set, and the caller uses a SQLite file."""
+    server = os.environ.get("VW_TEST_POSTGRES_URL", "").strip()
+    if not server:
+        return ""
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    name = "vwtest_" + uuid.uuid4().hex[:16]
+    with psycopg.connect(server, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{name}"')
+
+    def drop() -> None:
+        with psycopg.connect(make_conninfo(server), autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+
+    atexit.register(drop)
+    return "postgresql://{user}:{password}@{host}:{port}/{dbname}".format(**(conninfo_to_dict(server) | {"dbname": name}))
+
 
 LOW_A, LOW_B, TRUSTED = "low-a", "low-b", "trusted"
 LOW_COST_NANO, TRUSTED_COST_NANO = 100_000, 5_000_000  # 0.0001 and 0.005 USD per call

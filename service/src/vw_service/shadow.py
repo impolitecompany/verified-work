@@ -32,6 +32,7 @@ from vw_client.canonical import canonical
 from .billing import Billing, Hold
 from .checked import Runner
 from .config import ShadowSettings, usd_to_nano
+from .db import add_missing_columns, has_table
 from .errors import ApiError
 from .logs import log
 from .store import DAY, KeyRow, Store
@@ -66,6 +67,10 @@ CREATE TABLE IF NOT EXISTS shadow_jobs (
 );
 CREATE INDEX IF NOT EXISTS shadow_jobs_key ON shadow_jobs(key_id, created_at)
 """
+MIGRATIONS = (
+    # The billing hold of the job, so a restart that interrupts it can give the hold back.
+    ("shadow_jobs", "hold_reference", "TEXT"),
+)
 EXTERNAL_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
 
 
@@ -119,14 +124,33 @@ class ShadowStore:
             for statement in SCHEMA.split(";"):
                 if statement.strip():
                     con.execute(statement)
-            # A job does not survive a restart: its task was only in memory until it ran.
-            if fresh:
-                con.execute(
-                    "UPDATE shadow_jobs SET status = 'failed', error = 'interrupted by a restart', finished_at = ?"
-                    " WHERE status IN ('queued', 'running')",
-                    (store.now(),),
-                )
+        add_missing_columns(self._db, MIGRATIONS)
+        if fresh:
+            self._fail_interrupted()
         self.purge()
+
+    def _fail_interrupted(self) -> None:
+        """A job does not survive a restart: its task was only in memory until it ran. Each interrupted job is
+        marked failed and its hold given back (the trial part as trial credit), unless the job had already
+        been billed as completed when the process stopped."""
+        billed_table = has_table(self._db, "job_costs")
+        with self._db.begin(True) as con:
+            rows = con.execute(
+                "SELECT id, key_id, price_micro, hold_reference FROM shadow_jobs WHERE status IN ('queued', 'running')"
+            ).fetchall()
+            for shadow_id, key_id, price, reference in rows:
+                billed = billed_table and reference is not None and con.execute(
+                    "SELECT 1 FROM job_costs WHERE hold_reference = ?", (reference,)
+                ).fetchone() is not None  # fmt: skip
+                if reference is not None and int(price) > 0 and not billed:
+                    self._store.credit_in(con, int(key_id), int(price), f"release:{reference}", source=str(reference))
+                con.execute(
+                    "UPDATE shadow_jobs SET status = 'failed', error = 'interrupted by a restart', finished_at = ?,"
+                    " price_micro = ? WHERE id = ?",
+                    (self._store.now(), int(price) if billed else 0, shadow_id),
+                )
+        if rows:
+            log(logger, "shadow_interrupted", jobs=len(rows))
 
     @property
     def can_store(self) -> bool:
@@ -146,17 +170,17 @@ class ShadowStore:
 
     def create(
         self, key_id: int, external_id: str | None, task_class: str, their_cost_nano: int | None, price: int,
-        content: dict[str, Any],
+        content: dict[str, Any], hold_reference: str | None = None,
     ) -> str:  # fmt: skip
         shadow_id = "shd_" + secrets.token_urlsafe(16)
         now = self._store.now()
         with self._db.begin(True) as con:
             con.execute(
                 "INSERT INTO shadow_jobs (id, key_id, external_id, status, task_class, created_at, expires_at,"
-                " their_cost_nano, price_micro, sealed) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+                " their_cost_nano, price_micro, sealed, hold_reference) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
                 (
                     shadow_id, key_id, external_id, task_class, now, now + self._retention * DAY, their_cost_nano,
-                    price, self._seal(shadow_id, content),
+                    price, self._seal(shadow_id, content), hold_reference,
                 ),
             )  # fmt: skip
         return shadow_id
@@ -434,7 +458,8 @@ def add_shadow_routes(
             raise
         try:
             shadow_id = shadows.create(
-                key.id, body.id, task_class, their_cost, hold.price, {"task": body.task, "their_answer": body.their_answer}
+                key.id, body.id, task_class, their_cost, hold.price, {"task": body.task, "their_answer": body.their_answer},
+                hold.reference,
             )
         except BaseException:
             queue.unreserve()

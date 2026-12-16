@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from conftest import FakeProviders
+from conftest import FakeProviders, database_url_for_test
 from fastapi.testclient import TestClient
 
 from vw_service.app import create_app
@@ -23,6 +23,7 @@ from vw_service.token_vault import TokenCipher
 DATA_KEY = TokenCipher(bytes(range(32)))
 BASE = "https://svc.test"
 START = 1_800_000_000.0  # 2027-01-15 08:00 UTC
+SAME_SITE = {"Origin": BASE}  # what a browser sends from the service's own pages
 PRICE = 20_000  # micro-dollars per job (0.02 USD)
 
 
@@ -58,7 +59,7 @@ class World:
         """Signup and verification; returns the verification answer with `auth` headers for the new key."""
         started = self.client.post("/v1/signup", json={"email": email})
         assert started.status_code == 202, started.text
-        verified = self.client.post("/v1/signup/verify", json={"token": self.link_token()})
+        verified = self.client.post("/v1/signup/verify", json={"token": self.link_token()}, headers=SAME_SITE)
         assert verified.status_code == 201, verified.text
         body: dict[str, Any] = verified.json()
         return body | {"auth": {"Authorization": f"Bearer {body['api_key']}"}}
@@ -93,7 +94,7 @@ def build(
 ) -> World:
     clock = [START]
     settings = replace(
-        Settings(db_path=str(tmp_path / "accounts.sqlite3")),
+        Settings(db_path=str(tmp_path / "accounts.sqlite3"), database_url=database_url_for_test()),
         signup=signup or dev_signup(per_ip_per_day=50),
         billing=billing or BillingSettings(mode="per_job", job_price_micro=PRICE),
         shadow=shadow or ShadowSettings(),
