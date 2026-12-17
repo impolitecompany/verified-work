@@ -26,7 +26,7 @@ from .accounts import Accounts, add_account_routes
 from .benchmarks import ACCESS_TOKEN_PREFIX, BenchmarkSetup, add_benchmark_routes, data_cipher_from_env, setup_from_env
 from .billing import Billing, Hold
 from .checked import CheckedRun, MarketRunner, PipelineRunner, Runner
-from .config import TASK_CLASS_PATTERN, Settings, micro_to_usd_str, nano_to_usd
+from .config import TASK_CLASS_PATTERN, Settings, micro_to_usd_str, nano_to_usd, public_pricing
 from .dashboard import add_dashboard_routes
 from .discovery import PaymentInfo, install_discovery
 from .errors import ApiError, error_body
@@ -567,6 +567,7 @@ def create_app(
             },
             "benchmark": benchmark_info(),
             "mpp": gateway.describe() if gateway is not None else None,
+            "public_pricing": public_pricing(settings),
         }
 
     @route("get", "/v1/examples")

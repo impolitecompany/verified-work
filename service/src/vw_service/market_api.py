@@ -36,7 +36,7 @@ from vw_client.settlement_backend import (
 from vw_client.signers import SignerError, distinct_roles, signer_for
 
 from . import __version__
-from .config import TASK_CLASS_PATTERN, ConfigError, MarketConfig, Settings
+from .config import TASK_CLASS_PATTERN, ConfigError, MarketConfig, Settings, public_pricing
 from .discovery import PaymentInfo
 from .errors import ApiError
 from .logs import log
@@ -415,6 +415,7 @@ def add_market_routes(
             },
             "benchmark": benchmark_info() if benchmark_info else None,
             "mpp": mpp_info(),
+            "public_pricing": public_pricing(settings),
             "paths": {
                 "mpp": gateway is not None and runtime.custodial is not None,
                 "custodial": runtime.custodial is not None,

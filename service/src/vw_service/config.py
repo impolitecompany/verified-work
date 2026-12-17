@@ -14,6 +14,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
+from typing import Any
 
 from vw_client.model import MAX_FEE_BPS, all_in
 
@@ -59,6 +60,21 @@ def micro_to_usd_str(micro: int) -> str:
     sign = "-" if micro < 0 else ""
     whole, frac = divmod(abs(micro), MICRO)
     return f"{sign}{whole}.{frac:06d}"
+
+
+def public_pricing(settings: Settings) -> dict[str, Any] | None:
+    """What a visitor who is not signed in may see: the per-job prices and the trial credit. None unless
+    billing is per job, the only mode with a posted price per job."""
+    billing = settings.billing
+    if billing.mode != "per_job":
+        return None
+    shadow = billing.shadow_price_micro if billing.shadow_price_micro is not None else billing.job_price_micro
+    return {
+        "job_price_usd": micro_to_usd_str(billing.job_price_micro),
+        "class_prices_usd": {name: micro_to_usd_str(price) for name, price in billing.class_prices},
+        "shadow_price_usd": micro_to_usd_str(shadow),
+        "trial_credit_usd": micro_to_usd_str(settings.signup.trial_credit_micro) if settings.signup.enabled else None,
+    }
 
 
 def _decimal(text: str) -> Decimal:

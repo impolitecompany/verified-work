@@ -422,3 +422,19 @@ def test_ses_mailer_turns_any_failure_into_mail_error() -> None:
 def test_ses_mailer_needs_a_sender() -> None:
     with pytest.raises(ConfigError):
         SignupSettings(mailer="ses", public_url="https://api.example")
+
+
+def test_info_publishes_the_per_job_price_and_trial_credit_only_with_per_job_billing() -> None:
+    from vw_service.config import BillingSettings, public_pricing
+
+    per_job = Settings(
+        billing=BillingSettings(mode="per_job", job_price_micro=3_000, class_prices=(("trace", 5_000),)),
+        signup=SignupSettings(mailer="ses", mail_from="noreply@impolite.io", public_url="https://api.example"),
+    )
+    assert public_pricing(per_job) == {
+        "job_price_usd": "0.003000",
+        "class_prices_usd": {"trace": "0.005000"},
+        "shadow_price_usd": "0.003000",
+        "trial_credit_usd": "10.000000",
+    }
+    assert public_pricing(Settings(billing=BillingSettings(mode="contract"))) is None
