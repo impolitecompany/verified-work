@@ -1212,6 +1212,12 @@ class Relayer:
             if refused.reason in (Reason.MID_ANSWER_POSTED, Reason.TRUSTED_ANSWER_POSTED) and self._adopt_posted(job):
                 adopted += 1  # stays queued; the next flush submits the rebuilt settlement
                 continue
+            if refused.reason == Reason.NONCE_USED:
+                # This service hands out the caller's nonces, so a used one was used by a settlement of this job
+                # (a transaction this service did not see through). It is not refunded: the operator checks its event.
+                _LOG.error("job %s: its nonce is already used on chain; marked rejected WITHOUT a refund", job.job_key)
+                self.db.reject([job], "NONCE_USED: settled by an earlier transaction; not refunded", only_from=("queued",))
+                continue
             self._reject([job], refused.reason.name)
         if result.final:
             self._tell_providers(settled_keys)

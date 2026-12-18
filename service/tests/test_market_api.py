@@ -5,6 +5,7 @@ in-memory mirror of the contract; no payment and no transaction happens anywhere
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -1520,3 +1521,21 @@ def test_a_mixed_batch_reconciles_job_by_job(world: Market) -> None:
     (again,) = world.market_store.batches(unsent_only=True)
     assert world.market_store.batch_jobs(again["id"]) == [refused]
     assert world.relayer.confirm(again["id"], tx, lambda auth: None, succeeded=True) == {"confirmed": 0, "not_found": 1}
+
+
+def test_a_queued_job_whose_nonce_is_already_used_is_never_refunded(world: Market) -> None:
+    # The nonce was used by a settlement of this very job that the service did not see through: refunding it
+    # would give the charge back for a job whose providers were paid.
+    key_id, headers = new_key(world)
+    world.relayer.backend = ChainSettlement(Node(world), world.backend.address)
+    world.relayer.market = replace(world.relayer.market, flush_inline=False)
+    body = api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"}, headers=headers).json()
+    paid = world.store.balance(key_id)
+    with world.market_store._db.begin(False) as con:
+        (job_key, stored) = con.execute("SELECT job_key, settlement FROM market_jobs").fetchone()
+    world.backend.submit([Settlement.from_json(json.loads(stored))])  # settled on chain behind the service's back
+    world.relayer.flush()
+    with world.market_store._db.begin(False) as con:
+        status, reason = con.execute("SELECT status, reason FROM market_jobs WHERE job_key = ?", (job_key,)).fetchone()
+    assert status == "rejected" and "not refunded" in reason
+    assert world.store.balance(key_id) == paid and body["charged"] > 0

@@ -118,7 +118,7 @@ def build_market(
             runtime.sender = Sender(
                 config, store.database, rpc, relayer_signer,
                 batches=lambda: relayer.db.batches(unsent_only=True),
-                confirm=lambda batch_id, tx_hash: confirm_batch(runtime, batch_id, tx_hash),
+                confirm=lambda batch_id, tx_hash: confirm_batch(runtime, batch_id, tx_hash, requeue=True),
             )  # fmt: skip
         except SendRefused as refusal:
             raise ConfigError(f"refusing to start: {refusal}") from None
@@ -754,7 +754,7 @@ def voucher_pulled(rpc: Any, contract: bytes, tx_hash: str, voucher: Mapping[str
     return False
 
 
-def confirm_batch(runtime: MarketRuntime, batch_id: int, tx_hash: str) -> dict[str, Any]:
+def confirm_batch(runtime: MarketRuntime, batch_id: int, tx_hash: str, requeue: bool = False) -> dict[str, Any]:
     """After an operator sent a batch: read back from the chain what the batch was for (each job's
     `JobSettled` event, a voucher's `Pulled`, a posted trusted answer). A batch the chain does not
     show stays unsent."""
@@ -766,9 +766,11 @@ def confirm_batch(runtime: MarketRuntime, batch_id: int, tx_hash: str) -> dict[s
     # genesis, and a job settled by an earlier send of the same batch is still inside the window.
     receipt = rpc("eth_getTransactionReceipt", [tx_hash])
     end = receipt.get("blockNumber") if isinstance(receipt, dict) else None
-    # Succeeded: included, not reverted, and sent to this settlement contract (not some other address).
+    # Jobs it did not settle are requeued only on the sender's word (`requeue`: the hash is one it recorded for
+    # this batch), never on an operator-supplied hash, and only when the transaction was included, did not
+    # revert, and went to this settlement contract.
     succeeded = (
-        isinstance(receipt, dict) and receipt.get("blockNumber") is not None and str(receipt.get("status")) == "0x1"
+        requeue and isinstance(receipt, dict) and receipt.get("blockNumber") is not None and str(receipt.get("status")) == "0x1"
         and str(receipt.get("to", "")).lower() == to_hex(contract).lower()
     )  # fmt: skip
 
