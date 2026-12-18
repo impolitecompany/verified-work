@@ -26,13 +26,12 @@ No directory logo in this PR.
 
 ## Summary
 
-- [ ] The service is live and accepts MPP payments. It is live and every paid route answers an unpaid request
-      with a valid `402` challenge (`tempo`, `charge`, chain 4217), but no paid request has been made against
-      it yet. The request that would prove it: one `POST /v1/answers` with
-      `{"prompt": "What is 17 + 25? Answer with the number only."}`, paid with a stock `mppx` client: it pays
-      the escrow the challenge states (about $0.02 to $0.07 of USDC.e at current bids, plus the Tempo
-      transaction fee), keeps the job's cost (estimated about $0.001 when the two low-cost models agree), and
-      gets the rest back in one refund transfer whose hash `GET /v1/payments/:payment_id` shows.
+- [x] The service is live and accepts MPP payments. On 2026-12-18 a stock `mppx` 0.23.5 client paid
+      `POST /v1/answers` with `{"prompt": "What is 17 + 25? Answer with the number only."}`: it escrowed
+      24019 base units of USDC.e (transaction `0x5659d0b52b435ca8abe31539a5d375d047b66ccdebdb8c7478a1e571d71b84b7`),
+      got `200` with a `Payment-Receipt` and the answer `42` (agreed by the two low-cost models), the job cost
+      1691 units, and 22160 units came back automatically 13 seconds later
+      (`0x992223406ac0da62cb5864a1d9b7a95c5f24120b46af0fa1d17bc14a26e72865`). Net price: $0.00186.
 - [x] This PR adds or updates a listing in `schemas/services.ts` or its directory logo.
 - [x] Listed endpoints, prices, and payment methods match the live service, checked against the live `402`
       challenge and `/openapi.json`; `npx mppx discover validate` reports the discovery document valid.
@@ -55,8 +54,8 @@ No directory logo in this PR.
   breakdown, what was kept and the refund's transaction hash. A job that ends with no answer is refunded in
   full, less that fee. The escrow follows the bids, so the entry is `dynamic` and the challenge states it.
 - **Provider relationship:** we own and operate the service and the settlement contract. The model providers
-  behind it are currently all run by us and call upstream model APIs; the market is open to independent
-  providers.
+  behind it are currently all run by us and call upstream model APIs. Independent providers can register,
+  but until the provider's own evidence posting is hardened we do not recommend running one for income.
 - **Directory fit:** this is not a proxy for one model API. The product is the cross-vendor agreement check and
   a settlement that pays only providers whose answer matches. It is listed as `beta` until third-party paid
   traffic has run through it.
@@ -65,15 +64,8 @@ No directory logo in this PR.
 
 ## Before submitting
 
-1. Make the one paid request named above and check that it returns `200` with a `Payment-Receipt` header and
-   a `payment.status` of `delivered`. Then tick the first box and describe the request in place of the
-   explanation.
-2. Deploy the market pricing with `VW_MPP_AUTO_REFUND=1` and `VW_MPP_RECIPIENT` set to the custodial caller's
-   address, then check on that paid request that `payment.refund.status` becomes `sent` with a transaction hash
-   and that the refund arrived. Until then the PR must not say refunds are automatic.
-3. Read the `402` of `POST /v1/answers` again on the day and update `amountHint` (escrow range, and the agreed
-   job's cost from the paid request's `payment.cost`) if the bids have moved.
-4. Optional: add `schemas/icons/impolite.png` (square PNG, 96 to 1024 px, up to 256 KiB) and run
+1. Read the `402` of `POST /v1/answers` again on the day and update `amountHint` if the bids have moved.
+2. Optional: add `schemas/icons/impolite.png` (square PNG, 96 to 1024 px, up to 256 KiB) and run
    `pnpm vitest run scripts/build-logos.test.ts`.
-5. Open the PR from `koko1123`, the owner named in the entry. The directory closes fork PRs that add a service
+3. Open the PR from `koko1123`, the owner named in the entry. The directory closes fork PRs that add a service
    after 7 days without merge and points them to MPPScan, so be ready to answer review promptly.

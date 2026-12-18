@@ -36,7 +36,7 @@
         desc: "One verified answer to a prompt, at market price. The 402 names an escrow (the most the job can cost at the providers' current bids); you are charged what the job actually cost and the rest is refunded to the paying address automatically. Optional task_class (default, arith, string, trace). A job that runs past the wait limit returns 202 with a poll_url.",
         dynamic: true,
         amountHint:
-          "Market price: about $0.001 when the two low-cost models agree, more when a larger model decides; the 402 escrows up to the worst case (about $0.02 to $0.07 at current bids) and refunds the rest",
+          "Market price: about $0.002 when the two low-cost models agree, more when a larger model decides; the 402 escrows the worst case (about $0.024 at current bids) and refunds the rest automatically",
         unitType: "request",
       },
       {
