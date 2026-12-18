@@ -58,6 +58,7 @@ TRANSFER_TOPIC = keccak256(b"Transfer(address,address,uint256)")
 PRICE_SCALE = 10**12  # gas price units (1e-18 USD) per base unit of a 6-decimal dollar token
 TEMPO_EXTRA_GAS = 60_000  # what a Tempo transaction needs beyond the estimate of the bare call
 LEASE_SECONDS = 180
+RECONCILE_SECONDS = 60  # how often a batch whose transaction succeeded is read back again
 MAX_SENDS_PER_PASS = 20
 FINISHED = ("confirmed", "reverted", "refused", "dropped")
 
@@ -239,6 +240,19 @@ class SendLedger:
                 (status, cost_micro, int(self._now()), None if note is None else note[:300], row.id),
             )
 
+    def mined(self, batch_id: int) -> str | None:
+        """The first transaction of the batch that was included and succeeded, if any. Once there is one the
+        batch is never sent again: what it did is only read back (see `Sender._reconcile`)."""
+        with self._db.begin(False) as con:
+            row = con.execute(
+                "SELECT note FROM market_sends WHERE batch_id = ? AND status = 'confirmed' ORDER BY id LIMIT 1", (batch_id,)
+            ).fetchone()
+        return None if row is None or not row[0] else str(row[0])
+
+    def sends(self, batch_id: int) -> int:
+        with self._db.begin(False) as con:
+            return int(con.execute("SELECT COUNT(*) FROM market_sends WHERE batch_id = ?", (batch_id,)).fetchone()[0])
+
     def pending(self) -> list[SendRow]:
         with self._db.begin(False) as con:
             rows = con.execute(f"SELECT {_COLUMNS} FROM market_sends WHERE status = 'pending' ORDER BY id").fetchall()
@@ -282,6 +296,7 @@ class Sender:
         self._fee_token = from_hex(config.fee_token, 20) if config.fee_token else None
         self._holder = uuid.uuid4().hex
         self._local = threading.Lock()
+        self._read_at: dict[int, float] = {}  # when each mined batch was last read back
         self.check_chain()
 
     # -- the checks -----------------------------------------------------------------------------------
@@ -378,9 +393,16 @@ class Sender:
             batch_id = int(batch["id"])
             if batch.get("transaction") is None:
                 continue
+            mined = self.ledger.mined(batch_id)
+            if mined is not None:  # it went through: read it back, never send it again
+                self._reconcile(batch_id, mined, summary)
+                continue
             if self.ledger.attempts(batch_id) >= self.config.send_attempts:
                 summary["skipped"][batch_id] = "left for the operator after repeated failures"
                 continue
+            earlier = self.ledger.sends(batch_id)
+            if earlier:
+                self._alert("batch %d: sending it again; %d earlier transaction(s) reverted or were dropped", batch_id, earlier)
             try:
                 sent = self._send(batch)
             except SendRefused as refusal:  # a cap or the chain: nothing further is sent in this pass
@@ -464,6 +486,14 @@ class Sender:
                 return True
         address = to_hex(self.signer.address)
         if int(self._rpc("eth_getTransactionCount", [address, "latest"]), 16) > row.nonce:
+            # A node can count the nonce before it serves the receipt: look once more, and give it time.
+            for tx_hash in reversed(row.hashes):
+                receipt = self._rpc("eth_getTransactionReceipt", [tx_hash])
+                if isinstance(receipt, dict) and receipt.get("blockNumber") is not None:
+                    self._mined(row, tx_hash, receipt, summary)
+                    return True
+            if self._now() - row.sent_at < self.config.stuck_seconds:
+                return False
             # The nonce was used and none of our transactions has a receipt: something else took it.
             self.ledger.finish(row, "dropped", note="the nonce was used by another transaction")
             self.ledger.failed(row.batch_id, "the nonce was used by another transaction")
@@ -484,26 +514,37 @@ class Sender:
             summary["reverted"] += 1
             _LOG.error("batch %d: transaction %s was included and REVERTED (%d of %d)", row.batch_id, tx_hash, count, self.config.send_attempts)
             return
+        # Recorded first, in the database: from here on the batch is only read back, across restarts too.
         self.ledger.finish(row, "confirmed", cost, note=tx_hash)
-        try:
-            result = dict(self._confirm(row.batch_id, tx_hash))
-        except Exception as error:  # noqa: BLE001 - counted, so a failing read can never resend a batch forever
-            count = self.ledger.failed(row.batch_id, f"{tx_hash} succeeded and reading it back failed: {error}")
-            self._alert(
-                "batch %d: transaction %s succeeded but reading it back failed (%d of %d): %s",
-                row.batch_id, tx_hash, count, self.config.send_attempts, error,
-            )  # fmt: skip
+        _LOG.info("batch %d: transaction %s succeeded; gas cost %d micro-USD", row.batch_id, tx_hash, cost)
+        self._read_at.pop(row.batch_id, None)
+        self._reconcile(row.batch_id, tx_hash, summary)
+
+    def _reconcile(self, batch_id: int, tx_hash: str, summary: dict[str, Any]) -> None:
+        """Reads back what a succeeded transaction did for its batch. Only reads: a failure here is retried
+        every `RECONCILE_SECONDS` and alerted once, and never leads to another transaction."""
+        if self._now() - self._read_at.get(batch_id, float("-inf")) < RECONCILE_SECONDS:
             return
-        shown = bool(result.get("confirmed") or result.get("pulled") or result.get("posted"))
-        if shown:
+        self._read_at[batch_id] = self._now()
+        try:
+            result = dict(self._confirm(batch_id, tx_hash))
+        except Exception as error:  # noqa: BLE001 - a node or database error: read again later
+            result = {"error": str(error)}
+        if result.get("confirmed") or result.get("requeued") or result.get("pulled") or result.get("posted"):
             summary["confirmed"] += 1
-            _LOG.info("batch %d confirmed by transaction %s: %s; gas cost %d micro-USD", row.batch_id, tx_hash, result, cost)
-        else:
-            count = self.ledger.failed(row.batch_id, f"{tx_hash} succeeded and the chain does not show what the batch was for")
-            _LOG.error(
-                "batch %d: transaction %s succeeded and the chain does not show what the batch was for (%d of %d): %s",
-                row.batch_id, tx_hash, count, self.config.send_attempts, result,
+            self._read_at.pop(batch_id, None)
+            self.ledger.retry(batch_id)  # reconciled: no longer among those left for the operator
+            _LOG.info("batch %d confirmed by transaction %s: %s", batch_id, tx_hash, result)
+            return
+        count = self.ledger.failed(batch_id, f"{tx_hash} succeeded and reading it back did not show the batch: {result}")
+        summary["skipped"][batch_id] = "read back again later; never sent again"
+        if count == self.config.send_attempts:
+            self._alert(
+                "batch %d: transaction %s succeeded and %d read-backs did not show what it did: %s; it is not sent again",
+                batch_id, tx_hash, count, result,
             )  # fmt: skip
+        else:
+            _LOG.warning("batch %d: transaction %s read back without result (%d): %s", batch_id, tx_hash, count, result)
 
     def _cost(self, receipt: Mapping[str, Any]) -> int:
         """Micro-dollars a mined transaction cost: the fee token it paid to the fee manager, else gas times price."""

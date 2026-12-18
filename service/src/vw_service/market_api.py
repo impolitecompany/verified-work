@@ -20,6 +20,7 @@ from vw_client.provider_protocol import PROTOCOL, JobRequest, Registration
 from vw_client.settlement import (
     ASSUMPTIONS,
     JobAuthorization,
+    JobSettled,
     Signer,
     authorization_typed_data,
     from_hex,
@@ -30,6 +31,7 @@ from vw_client.settlement_backend import (
     ChainSettlement,
     ChannelDescriptor,
     MemorySettlement,
+    RpcError,
     SettlementBackend,
     http_rpc,
 )
@@ -764,15 +766,22 @@ def confirm_batch(runtime: MarketRuntime, batch_id: int, tx_hash: str) -> dict[s
     # genesis, and a job settled by an earlier send of the same batch is still inside the window.
     receipt = rpc("eth_getTransactionReceipt", [tx_hash])
     end = receipt.get("blockNumber") if isinstance(receipt, dict) else None
-    if not isinstance(end, str):
-        end = rpc("eth_blockNumber", [])
-    window: tuple[int | str, int | str] = (0, "latest")  # a node that reports no block number: unbounded
-    if isinstance(end, str):
-        top = int(end, 16)
-        window = (max(0, top - SETTLEMENT_LOOKBACK_BLOCKS), top)
+    # Succeeded: included, not reverted, and sent to this settlement contract (not some other address).
+    succeeded = (
+        isinstance(receipt, dict) and receipt.get("blockNumber") is not None and str(receipt.get("status")) == "0x1"
+        and str(receipt.get("to", "")).lower() == to_hex(contract).lower()
+    )  # fmt: skip
+
+    def find(auth: JobAuthorization) -> JobSettled | None:
+        top = end if isinstance(end, str) else rpc("eth_blockNumber", [])
+        if not isinstance(top, str):
+            raise RpcError("the node reported no block number; the read is not attempted over an unbounded range")
+        last = int(top, 16)
+        return find_settlement(rpc, contract, auth, max(0, last - SETTLEMENT_LOOKBACK_BLOCKS), last)
+
     return runtime.relayer.confirm(
-        batch_id, tx_hash, lambda auth: find_settlement(rpc, contract, auth, window[0], window[1]),
-        pulled=lambda tx, voucher: voucher_pulled(rpc, contract, tx, voucher),
+        batch_id, tx_hash, find,
+        pulled=lambda tx, voucher: voucher_pulled(rpc, contract, tx, voucher), succeeded=succeeded,
     )  # fmt: skip
 
 

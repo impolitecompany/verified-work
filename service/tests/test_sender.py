@@ -354,10 +354,14 @@ def test_reverts_refusals_a_taken_nonce_and_an_unshown_batch_count_against_the_b
     assert bench.sender.run_once()["sent"] == 0 and bench.sender.ledger.recent()[0].status == "refused"
     assert bench.sender.ledger.attempts(1) == 2
     bench.chain.refuse = None
-    # The transaction succeeds and the chain does not show what the batch was for: the batch stays unsent.
+    # The transaction succeeds and the chain does not show what the batch was for: the batch stays unsent,
+    # and is only read back from now on, never sent again.
     bench.shown = False
     assert bench.sender.run_once()["confirmed"] == 0 and bench.sender.ledger.attempts(1) == 3
-    assert bench.sender.run_once()["skipped"] == {1: "left for the operator after repeated failures"}
+    sent = len(bench.chain.sent)
+    bench.clock.sleep(61)
+    assert bench.sender.run_once()["skipped"] == {1: "read back again later; never sent again"}
+    assert len(bench.chain.sent) == sent
     # Someone else used the relayer's nonce while a transaction was in flight.
     other = Bench(folder(tmp_path, "other"))
     other.batch(1)
@@ -365,6 +369,7 @@ def test_reverts_refusals_a_taken_nonce_and_an_unshown_batch_count_against_the_b
     other.sender.run_once()
     other.chain.pool.clear()
     other.chain.nonces[other.address] = 1
+    other.clock.sleep(61)  # a node may count the nonce before it serves the receipt: only after a while is it taken
     with caplog.at_level(logging.CRITICAL, logger="vw_service.sender"):
         other.sender.run_once()
     assert other.sender.ledger.recent()[-1].status == "dropped" and "did not send" in caplog.text
@@ -478,19 +483,87 @@ def test_the_service_builds_its_role_keys_from_kms_and_sends_with_the_relayer_ke
     assert admin(["--db", env["VW_DB_PATH"], "send-status"]) == 0 and admin(["--db", env["VW_DB_PATH"], "retry-batch", "--id", str(batch_id)]) == 0
 
 
-def test_a_read_back_that_raises_counts_against_the_batch_and_does_not_resend_it_forever(tmp_path: Any) -> None:
-    # Production on 2026-12-18: the node refused the read-back's log range, the exception left the pass before
-    # the failure was counted, and every pass sent the same batch again.
+
+def test_a_succeeded_transaction_is_never_sent_again_while_reading_it_back_fails_even_across_restarts(tmp_path: Any) -> None:
+    # Production, 2026-12-18: the read-back raised (the node refused its log range), the batch stayed unsent,
+    # and every pass sent it again: 12 and 43 NonceUsed rejections. A failed read must never authorize a send.
     bench = Bench(tmp_path)
     bench.batch(1)
+    reads: list[str] = []
+    failing = {"on": True}
 
-    def failing(batch_id: int, tx_hash: str) -> dict[str, Any]:
-        bench.confirmed.append((batch_id, tx_hash))
-        raise RuntimeError("query exceeds max block range 100000")
+    def confirm(batch_id: int, tx_hash: str) -> dict[str, Any]:
+        reads.append(tx_hash)
+        if failing["on"]:
+            raise RuntimeError("query exceeds max block range 100000")
+        bench.batches[:] = [b for b in bench.batches if b["id"] != batch_id]
+        return {"confirmed": 1, "not_found": 0}
 
-    bench.confirm = failing  # type: ignore[method-assign]
+    bench.confirm = confirm  # type: ignore[method-assign]
     bench.sender = bench.make()
-    for _ in range(bench.config.send_attempts + 3):
+    for _ in range(10):  # many passes, a minute apart: reads are retried, nothing is sent
         bench.sender.run_once()
-    assert len(bench.chain.sent) == bench.config.send_attempts
-    assert "left for the operator" in str(bench.sender.run_once()["skipped"].get(1, ""))
+        bench.clock.sleep(61)
+    assert len(bench.chain.sent) == 1 and len(reads) == 10
+    bench.sender = bench.make()  # a restart: what was mined is in the database, not in memory
+    for _ in range(3):
+        bench.sender.run_once()
+        bench.clock.sleep(61)
+    assert len(bench.chain.sent) == 1
+    failing["on"] = False
+    assert bench.sender.run_once()["confirmed"] == 1
+    assert len(bench.chain.sent) == 1 and len(set(reads)) == 1  # one broadcast, every read of that one transaction
+    rows = bench.sender.ledger.recent()
+    assert [r.status for r in rows] == ["confirmed"]  # one accounting entry
+    assert bench.sender.run_once()["sent"] == 0 and bench.batches == []
+
+
+def test_reads_back_are_spaced_out_and_alerted_once(tmp_path: Any, caplog: pytest.LogCaptureFixture) -> None:
+    bench = Bench(tmp_path)
+    bench.shown = False
+    bench.batch(1)
+    for _ in range(20):
+        bench.sender.run_once()
+        bench.clock.sleep(10)
+    assert len(bench.chain.sent) == 1
+    assert 3 <= len(bench.confirmed) <= 5  # about one read a minute, not one per pass
+    assert sum("read-backs did not show" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_a_node_that_counts_the_nonce_before_it_serves_the_receipt_does_not_drop_the_batch(tmp_path: Any) -> None:
+    chain = FakeChain()
+    bench = Bench(tmp_path, chain)
+    bench.batch(1)
+    hidden: dict[str, Any] = {}
+    real = chain.__call__
+
+    def lagging(method: str, params: list[Any]) -> Any:
+        if method == "eth_getTransactionReceipt" and params[0] in hidden and hidden[params[0]] > 0:
+            hidden[params[0]] -= 1
+            return None
+        result = real(method, params)
+        if method == "eth_sendRawTransaction":
+            hidden[result] = 4  # the first four reads of the receipt miss, the nonce is already counted
+        return result
+
+    bench.sender = Sender(
+        bench.config, bench.database, lagging, bench.signer, batches=lambda: list(bench.batches), confirm=bench.confirm,
+        clock=bench.clock, sleep=bench.clock.sleep, receipt_wait=1.0,
+    )  # fmt: skip
+    for _ in range(5):
+        bench.sender.run_once()
+        bench.clock.sleep(5)
+    assert len(chain.sent) == 1 and bench.batches == []
+    assert [r.status for r in bench.sender.ledger.recent()] == ["confirmed"]
+
+
+def test_sending_a_batch_again_after_a_revert_is_alerted(tmp_path: Any, caplog: pytest.LogCaptureFixture) -> None:
+    chain = FakeChain()
+    chain.status = 0
+    bench = Bench(tmp_path, chain)
+    bench.batch(1)
+    bench.sender.run_once()
+    chain.status = 1
+    bench.sender.run_once()
+    assert len(chain.sent) == 2 and bench.batches == []
+    assert any("sending it again" in r.getMessage() for r in caplog.records)

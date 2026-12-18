@@ -518,6 +518,21 @@ class MarketStore:
             ).fetchall()
         return [str(r[0]) for r in rows]
 
+    def requeue(self, job_keys: Sequence[str], reason: str) -> list[str]:
+        """Puts simulated jobs back in the queue, ONCE each: a job requeued before stays where it is (for the
+        operator). The next flush simulates it again, and settles or rejects (and refunds) it the usual way."""
+        moved = []
+        with self._db.begin(True) as con:
+            for job_key in job_keys:
+                cursor = con.execute(
+                    "UPDATE market_jobs SET status = 'queued', batch_id = NULL, reason = ? WHERE job_key = ?"
+                    " AND status = 'simulated' AND (reason IS NULL OR reason NOT LIKE 'requeued%')",
+                    (("requeued: " + reason)[:300], job_key),
+                )
+                if cursor.rowcount == 1:
+                    moved.append(job_key)
+        return moved
+
     def set_batch_hash(self, batch_id: int, tx_hash: str) -> list[str]:
         """Records the hash of the transaction an operator sent for a batch, which takes the batch out of
         the unsent ones: call it once the chain shows what the batch was for. Returns its simulated jobs."""

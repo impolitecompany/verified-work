@@ -1318,13 +1318,16 @@ class Relayer:
 
     def confirm(
         self, batch_id: int, tx_hash: str, find: Callable[[JobAuthorization], JobSettled | None],
-        pulled: Callable[[str, Mapping[str, Any]], bool] | None = None,
+        pulled: Callable[[str, Mapping[str, Any]], bool] | None = None, succeeded: bool = False,
     ) -> dict[str, Any]:  # fmt: skip
         """An operator sent a batch. Nothing is taken on the operator's word: the batch is recorded as
         sent (and leaves the unsent ones) only when the chain shows what it was for.
 
         - settlement batch: every job whose `JobSettled` event `find` reads back, equal to what was
-          simulated, is marked settled; the hash is recorded once at least one was found;
+          simulated, is marked settled; the hash is recorded once at least one was found. With
+          `succeeded` (the transaction was included and did not revert) a job without its event whose
+          nonce is still unused was refused by the contract: it goes back to the queue once, to be
+          simulated again. A used nonce without the event is never taken as settled: the job waits;
         - `pull` batch: `pulled(tx_hash, voucher)` must find the redemption in that transaction. Until
           it does the voucher stays among those the next settlement batch carries;
         - `postMidAnswer` or `postTrustedAnswer` batch: the contract must show that answer on record (or
@@ -1355,7 +1358,7 @@ class Relayer:
             if done:
                 self.db.set_batch_hash(batch_id, tx_hash)
             return {"confirmed": 0, "not_found": 0, "posted": done}
-        confirmed, missing = [], 0
+        confirmed, refused, missing = [], [], 0
         for job_key in self.db.batch_jobs(batch_id):
             stored = self.db.job_settlement(job_key)
             if stored is None:
@@ -1364,10 +1367,17 @@ class Relayer:
             event = find(settlement.auth)
             if event is not None and event == self._expected(settlement):
                 confirmed.append(job_key)
+            elif succeeded and not self.backend.is_nonce_used(settlement.auth.caller, settlement.auth.nonce):
+                refused.append(job_key)
             else:
                 missing += 1
-        if confirmed:
+        requeued = self.db.requeue(refused, f"{tx_hash} did not settle it") if refused else []
+        missing += len(refused) - len(requeued)
+        if confirmed or requeued:
             self.db.set_batch_hash(batch_id, tx_hash)
         confirmed = self.db.mark(confirmed, "settled", only_from=("simulated",), batch_id=batch_id)
         self._tell_providers(confirmed)
-        return {"confirmed": len(confirmed), "not_found": missing}
+        out: dict[str, Any] = {"confirmed": len(confirmed), "not_found": missing}
+        if requeued:
+            out["requeued"] = len(requeued)
+        return out

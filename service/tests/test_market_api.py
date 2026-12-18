@@ -1107,7 +1107,7 @@ def test_with_the_chain_backend_batches_are_simulated_and_left_for_an_operator(w
     stored = world.market_store.job_settlement(job["job_key"])
     assert stored is not None
     world.backend.submit([Settlement.from_json(stored)])
-    runtime = MarketRuntime(world.relayer, world.caller, rpc=lambda method, params: [])
+    runtime = MarketRuntime(world.relayer, world.caller, rpc=lambda method, params: "0x10" if method == "eth_blockNumber" else [])
     assert confirm_batch(runtime, batch["id"], "0x" + "cd" * 32) == {"confirmed": 0, "not_found": 1}
     # No event was found, so the batch is not recorded as sent on the operator's word.
     assert world.market_store.batches(unsent_only=True)[0]["tx_hash"] is None
@@ -1397,7 +1397,7 @@ def test_with_the_chain_backend_unsent_answers_become_unsigned_posts_for_the_ope
     # Nothing reached the mirror behind the node. A transaction that was only built is not a posted
     # answer: the job stays at risk, no further batch is made, and every pass says so again.
     assert world.backend.posted_evidence(auth.job_key()) == (bytes(32),) * 4
-    runtime = MarketRuntime(world.relayer, world.caller, rpc=lambda method, params: [])
+    runtime = MarketRuntime(world.relayer, world.caller, rpc=lambda method, params: "0x10" if method == "eth_blockNumber" else [])
     for _ in range(2):
         caplog.clear()
         assert world.relayer.flush()["posted"] == []
@@ -1488,3 +1488,35 @@ def test_confirming_a_batch_reads_a_bounded_block_range_ending_at_its_transactio
     assert confirm_batch(runtime, batch["id"], "0x" + "cd" * 32) == {"confirmed": 0, "not_found": 1}
     assert queries and all(int(q["toBlock"], 16) == 54_484_000 for q in queries)
     assert all(int(q["fromBlock"], 16) == 54_484_000 - SETTLEMENT_LOOKBACK_BLOCKS for q in queries)
+
+
+def test_a_mixed_batch_reconciles_job_by_job(world: Market) -> None:
+    # One succeeded transaction, three jobs: one settled by it, one the contract refused (its nonce still unused),
+    # one whose nonce is used without the event this service expects. Only the first counts as settled.
+    _key_id, headers = new_key(world)
+    world.relayer.backend = ChainSettlement(Node(world), world.backend.address)
+    world.relayer.market = replace(world.relayer.market, flush_inline=False)
+    for _ in range(3):
+        api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"}, headers=headers)
+    world.relayer.flush()
+    (batch,) = world.market_store.batches(unsent_only=True)
+    settled, refused, odd = world.market_store.batch_jobs(batch["id"])
+    for job_key in (settled, odd):
+        stored = world.market_store.job_settlement(job_key)
+        assert stored is not None
+        world.backend.submit([Settlement.from_json(stored)])
+    tx = "0x" + "ab" * 32
+
+    def find(auth: Any) -> Any:
+        return world.backend.settled_event(auth.job_key()) if to_hex(auth.job_key()) == settled else None
+
+    assert world.relayer.confirm(batch["id"], tx, find) == {"confirmed": 1, "not_found": 2}  # not known to have succeeded
+    assert world.relayer.confirm(batch["id"], tx, find, succeeded=True) == {"confirmed": 0, "not_found": 1, "requeued": 1}
+    with world.market_store._db.begin(False) as con:
+        statuses = dict(con.execute("SELECT job_key, status FROM market_jobs").fetchall())
+    assert (statuses[settled], statuses[refused], statuses[odd]) == ("settled", "queued", "simulated")
+    # The requeued job is simulated again by the next flush; a second refusal leaves it for the operator.
+    world.relayer.flush()
+    (again,) = world.market_store.batches(unsent_only=True)
+    assert world.market_store.batch_jobs(again["id"]) == [refused]
+    assert world.relayer.confirm(again["id"], tx, lambda auth: None, succeeded=True) == {"confirmed": 0, "not_found": 1}
