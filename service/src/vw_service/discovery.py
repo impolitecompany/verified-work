@@ -29,10 +29,20 @@ PAYMENT_SCHEMA = {
     "properties": {
         "payment_id": {"type": "string"},
         "status": {"type": "string", "enum": ["running", "delivered", "refund_owed", "refunded"]},
-        "amount": {"type": "string", "description": "base units of the currency"},
+        "amount": {"type": "string", "description": "base units paid: for an answer, the escrow (the most it can cost)"},
         "currency": {"type": "string"},
         "reference": {"type": "string", "description": "hash of the payer's transfer"},
-        "refund": {"type": ["object", "null"]},
+        "cost": {
+            "type": ["object", "null"],
+            "description": "what the purchase cost: the contract's charge (the bids of the providers it paid and "
+            "the fees), any settlement gas the flat fee does not cover, and the refund transfer's gas",
+        },
+        "kept": {"type": ["string", "null"], "description": "base units the service keeps of the payment"},
+        "refund": {
+            "type": ["object", "null"],
+            "description": "the rest of the payment: status owed, sending, sent or kept (too small to send), the "
+            "amount, and `reference`, the hash of the refund transfer once it is sent",
+        },
         "status_url": {"type": "string"},
     },
 }

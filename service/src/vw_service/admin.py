@@ -177,10 +177,16 @@ def main(argv: list[str]) -> int:
             ledger.reconcile()
             owed = 0
             for row in ledger.listing(refunds_only=args.refunds):
-                owed += row.refund_amount if row.status == "refund_owed" else 0
-                refund_text = f"\trefund={row.refund_amount}\tto={row.payer}\treason={row.refund_reason}" if row.refund_amount else ""
+                owed += row.refund_due if row.refund_state == "owed" else 0
+                back = row.refund_amount if row.refund_state in ("sending", "sent") else row.refund_due
+                refund_text = (
+                    f"\trefund={back}\trefund_state={row.refund_state}\tto={row.payer}\treason={row.refund_reason}"
+                    if row.refund_state
+                    else ""
+                )
+                cost_text = "" if row.job_cost is None else f"\tcost={row.job_cost}"
                 print(
-                    f"{row.payment_id}\t{row.status}\t{row.product}\tamount={row.amount}\tpayer={row.payer}"
+                    f"{row.payment_id}\t{row.status}\t{row.product}\tamount={row.amount}{cost_text}\tpayer={row.payer}"
                     f"\ttx={row.reference}\tbought={row.receipt_id}\tpaid_at={row.created_at}{refund_text}"
                     f"{chr(9) + 'refund_tx=' + row.refund_reference if row.refund_reference else ''}"
                 )

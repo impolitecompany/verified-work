@@ -306,25 +306,66 @@ def add_market_routes(
             "settlement": {"status": result.settlement_status, **relayer.db.proofs(result.receipt_id)},
         }
 
+    def settlement_gas(flat_fee: int) -> int:
+        """The gas of settling one job that the contract's flat fee does not already pay for, in base units:
+        `VW_GAS_ESTIMATE_USD_PER_JOB` less the flat fee, never below zero. The flat fee exists to cover the
+        relayer's settlement gas (contracts/README.md, 'Flat fee against gas'), so it is not charged twice."""
+        return max(0, -(-settings.billing.gas_nano_per_job // 1_000) - flat_fee)
+
     def answer_price(task_class: str) -> int:
-        """The price of one answer bought with an MPP credential, in base units of the token. A charge is a
-        fixed amount taken before the job runs, so it has to cover the most the job can cost the service's
-        caller account at the contract: every rung of the ladder, the percentage fee and the flat per-job fee
-        (`worst_case`). The margin is added to that."""
+        """The escrow of one answer bought with an MPP credential, in base units of the token: what its 402
+        challenge names. A charge is a fixed amount taken before the job runs, so it is the most the job can
+        cost at the providers' current bids: every rung of the ladder with the caller's half of the percentage
+        fee, the flat per-job fee (`worst_case`), and the settlement gas the flat fee does not cover. No margin.
+        What the job does not use is refunded (`paid_answer`)."""
         assert gateway is not None
-        return -(-relayer.worst_case(task_class) * (10_000 + gateway.settings.margin_bps) // 10_000)
+        return relayer.worst_case(task_class) + settlement_gas(backend.flat_fee())
+
+    def pricing_terms() -> dict[str, str]:
+        """How the amount of an answer's 402 relates to what is finally charged, for the problem body."""
+        assert gateway is not None
+        return {
+            "model": "market price, no margin",
+            "amount": "an escrow: the most this answer can cost at the providers' current bids (every rung of the "
+            "ladder, the contract's percentage and flat fee, and any settlement gas the flat fee does not cover)",
+            "charged": "what the job actually cost: the bids of the providers the contract paid, the contract's fees "
+            "on them, the flat fee and that gas share. An agreed job pays the two low-cost providers only",
+            "rest": gateway.refund_how(),
+            "receipt": "the answer's payment.cost and GET /v1/payments/{payment_id} show the breakdown and the refund",
+        }
+
+    def cost_of(result: MarketResult) -> tuple[int, dict[str, Any]]:
+        """What a delivered job cost its MPP buyer, with the breakdown shown on the payment."""
+        event = result.event
+        gas = settlement_gas(event.flat_fee) if event is not None and result.charged > 0 else 0
+        detail = {
+            "charged_by_contract": str(result.charged),
+            "providers": [
+                {"provider": line["provider"], "role": line["role"], "paid": str(line["paid"])}
+                for line in result.lines if line["paid"]
+            ],
+            "fee": str(event.fee if event else 0),
+            "flat_fee": str(event.flat_fee if event else 0),
+            "settlement_gas": str(gas),
+            "decided_by": result.decided_by,
+        }  # fmt: skip
+        return result.charged + gas, detail
 
     def paid_answer(request: Request, body: MarketAnswerRequest, task_class: str) -> Response:
-        """An answer paid for with an MPP credential. Custodial for the length of one job: the payment goes
-        to the service's recipient account, and the job is signed and funded by the service's caller account.
-        A job still running at the deadline is answered 202 with the payment's receipt; its result, delivered
-        or refunded as below, is then polled."""
+        """An answer paid for with an MPP credential, at market price. The payment is an escrow of the most the
+        job can cost; the job's budget is that escrow less the settlement gas share, so the job can never cost
+        more than was paid. Once delivered, the payment keeps what the job cost and the rest is a refund owed
+        (sent by mpp_refunds.py when this service sends refunds). Custodial for the length of one job: the
+        payment goes to the service's recipient account, and the job is signed and funded by the service's
+        caller account. A job still running at the deadline is answered 202 with the payment's receipt; its
+        result, delivered or refunded as below, is then polled."""
         assert gateway is not None
         if runtime.custodial is None:
             raise ApiError(501, "custodial_path_off", "this service holds no caller account; sign the job yourself")
         outcome = gateway.charge(
             request, product="answer", price=lambda: answer_price(task_class),
-            description=f"One verified answer (task class {task_class})",
+            description=f"One verified answer (task class {task_class}), at the job's cost; the rest is refunded",
+            terms=pricing_terms(),
         )  # fmt: skip
         if not isinstance(outcome, Paid):
             return outcome
@@ -336,7 +377,10 @@ def add_market_routes(
         def work() -> Outcome:
             assert gateway is not None
             try:
-                budget = relayer.worst_case(task_class)
+                # Never more than the escrow: the contract cannot charge beyond the budget it is given.
+                budget = paid.row.amount - settlement_gas(backend.flat_fee())
+                if budget <= 0:
+                    raise ApiError(503, "price_unavailable", "the escrow does not cover the settlement gas")
                 result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin=origin)
             except Exception as error:  # noqa: BLE001 - whatever stopped the job, the payment was taken: say what is owed
                 code = error.code if isinstance(error, ApiError) else type(error).__name__
@@ -348,7 +392,8 @@ def add_market_routes(
                 row = gateway.owe_refund(paid, "the job ended with no answer", result.receipt_id)
                 content = answer_body(result, "custodial", False) | {"payment": row.public(), "notice": refund_notice(row)}
             else:
-                row = gateway.deliver(paid, result.receipt_id)
+                cost, detail = cost_of(result)
+                row = gateway.settle(paid, result.receipt_id, cost, detail)
                 content = answer_body(result, "custodial", True) | {"payment": row.public()}
             return outcome_of(paid.receipt(JSONResponse(content)))
 
@@ -461,8 +506,10 @@ def add_market_routes(
                 prices[task_class] = None
         return gateway.describe() | {
             "answer_price": prices,
-            "answer_price_rule": "the most the job can cost at current quotes (every rung, the percentage fee and "
-            f"the flat fee), plus a margin of {gateway.settings.margin_bps} basis points",
+            "answer_price_rule": "the amount a 402 names is an escrow: the most the job can cost at the providers' "
+            "current bids (every rung, the percentage fee, the flat fee, and settlement gas the flat fee does not "
+            "cover), with no margin. The payment keeps what the job actually cost; the rest is refunded",
+            "pricing": pricing_terms(),
             "custody": "custodial for the duration of one job: the payment goes to the service, and the service's "
             "own caller account signs and funds the job at the settlement contract",
         }
@@ -666,9 +713,11 @@ def add_market_routes(
             "offers": [
                 gateway.offer(
                     amount,
-                    f"One verified answer. The amount is the price for task class '{default}' when this document "
-                    "was written; the price follows the providers' quotes and the task class, and the 402 challenge "
-                    "of a request states it.",
+                    f"One verified answer at market price, no margin. The amount is the escrow for task class "
+                    f"'{default}' when this document was written: the most a job can cost at the providers' current "
+                    "bids (every rung, the contract's fees). The payment keeps what the job actually cost, which for "
+                    "an agreed job is the two low-cost bids plus fees, and the rest is refunded to the payer. The "
+                    "escrow follows the bids and the task class; the 402 challenge of a request states it.",
                 )
             ],
             "network": f"eip155:{gateway.settings.chain_id}", "recipient": gateway.settings.recipient,

@@ -30,7 +30,10 @@ The config names environment variables; it never holds a secret itself:
     access, bought over MPP (a wrapped provider). All three limits are required; without them it refuses to start:
       {"kind": "mpp", "service": "openrouter", "model": "openai/gpt-oss-120b", "intent": "charge",
        "max_tokens": 1024, "payer_key_env": "TEMPO_PRIVATE_KEY", "root_account": null,
-       "limits": {"daily_cap": 2000000, "per_call_max": 20000, "session_deposit_cap": 1000000}}
+       "limits": {"daily_cap": 2000000, "per_call_max": 20000, "session_deposit_cap": 1000000},
+       "quote_at_start": true}                   with no recorded 402 quote for the request, read the live one
+                                                 once at start (unpaid) to seed the bid; else it starts from
+                                                 per_call_max until the first paid call in any task class
     access, an OpenAI-compatible endpoint paid with an API key:
       {"kind": "openai", "base_url": "https://...", "api_key_env": "UPSTREAM_API_KEY", "model": "...",
        "usd_per_mtok_in": 0.09, "usd_per_mtok_out": 0.36, "max_tokens": 1024}
@@ -122,9 +125,33 @@ def recorded_table(model: str) -> tuple[dict[str, tuple[str, int]], int]:
     return table, sum(cost for _, cost in table.values()) // max(len(table), 1)
 
 
-def build_access(access: Mapping[str, Any], env: Mapping[str, str], ledger: Any = None) -> tuple[ModelAccess, int, str]:
+def live_quote(service: Any, http: Any = None) -> int | None:
+    """The amount the upstream's 402 names for one request of this provider's shape, in base units: one unpaid
+    POST (`mpp_directory.quote`, which carries no credential and cannot pay). The largest amount among the
+    offers of the provider's intent in one of its currencies; None when the service cannot be read or offers
+    none of them."""
+    from .mpp_directory import DirectoryError, quote
+
+    try:
+        offers = quote(service.url, service.body("Reply with OK."), http)
+    except DirectoryError:
+        return None
+    amounts = []
+    for offer in offers:
+        request = offer.get("request") or {}
+        amount, currency = str(request.get("amount", "")), str(request.get("currency", "")).lower()
+        if offer.get("intent") == service.intent and currency in service.currencies and amount.isdigit() and int(amount) > 0:
+            amounts.append(int(amount))
+    return max(amounts) if amounts else None
+
+
+def build_access(
+    access: Mapping[str, Any], env: Mapping[str, str], ledger: Any = None, quote_live: Any = None
+) -> tuple[ModelAccess, int, str]:
     """The model access of a config, its starting cost estimate per call in nano-dollars, and whether
-    the provider is `wrapped` (buys over MPP) in the operator's own description."""
+    the provider is `wrapped` (buys over MPP) in the operator's own description. `quote_live(service)`,
+    used only when no 402 quote is recorded for the request and the access says `"quote_at_start": true`,
+    reads the upstream's current quote (`live_quote`; tests pass their own)."""
     kind = _need(access, "kind")
     max_tokens = int(access.get("max_tokens", DEFAULT_MAX_TOKENS))
     if kind == "recorded":
@@ -196,8 +223,13 @@ def build_access(access: Mapping[str, Any], env: Mapping[str, str], ledger: Any 
     except ValueError as error:
         raise ConfigError(str(error)) from None
     quoted = quoted_amount(listed.id, model, max_tokens, intent)
-    # Starting estimate: the recorded 402 quote for this request when there is one, else the per-call limit.
-    start_nano = (quoted if quoted is not None else limits.per_call_max) * 1_000
+    if quoted is None and access.get("quote_at_start") is True:
+        # No recorded quote: read the upstream's 402 for this request once, unpaid. Without it the bid would
+        # start from the per-call limit and stay there until the first paid call in some task class.
+        quoted = (quote_live or live_quote)(service)
+    # Starting estimate: the 402 quote for this request when there is one (never above the per-call limit,
+    # which the provider could not pay anyway), else the per-call limit.
+    start_nano = (min(quoted, limits.per_call_max) if quoted is not None else limits.per_call_max) * 1_000
     return MppAccess(service, methods, ledger or SpendLedger(limits), channels=channels), start_nano, "mpp"
 
 

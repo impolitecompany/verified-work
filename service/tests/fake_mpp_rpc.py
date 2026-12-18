@@ -36,6 +36,10 @@ class FakeTempoNode:
         self.calls: list[str] = []  # every RPC method asked, in order
         self.sent: list[str] = []  # hashes of the transactions it accepted
         self.block = 16
+        self.nonces: dict[str, int] = {}  # sender -> transactions mined
+        self.hold = False  # True: eth_sendRawTransaction keeps transactions pending instead of mining them
+        self.pending: dict[str, str] = {}  # hash -> raw, held
+        self.broadcasts: list[str] = []  # every eth_sendRawTransaction, by hash, repeats included
 
     def mint(self, token: str, account: str, amount: int) -> None:
         key = (token.lower(), account.lower())
@@ -64,11 +68,14 @@ class FakeTempoNode:
         if method == "eth_estimateGas":
             return hex(100_000)
         if method == "eth_getTransactionCount":
-            return "0x0"
+            mined = self.nonces.get(str(params[0]).lower(), 0)
+            if len(params) > 1 and params[1] == "pending":
+                mined += sum(1 for raw in self.pending.values() if self._sender(raw) == str(params[0]).lower())
+            return hex(mined)
         if method == "eth_blockNumber":
             return hex(self.block)
         if method == "eth_getBlockByNumber":
-            return {"number": hex(self.block), "timestamp": hex(self.timestamp)}
+            return {"number": hex(self.block), "timestamp": hex(self.timestamp), "baseFeePerGas": hex(10**9)}
         if method == "eth_call":
             data = str(params[0].get("data", "0x"))[2:]
             if data[:8] == BALANCE_OF:
@@ -76,11 +83,35 @@ class FakeTempoNode:
             return "0x" + "00" * 32
         if method == "eth_sendRawTransactionSync":
             return self._send(str(params[0]))
+        if method == "eth_sendRawTransaction":
+            raw = str(params[0])
+            tx_hash = "0x" + keccak(bytes.fromhex(raw[2:])).hex()
+            self.broadcasts.append(tx_hash)
+            if tx_hash in self.receipts:
+                raise ValueError("already known")
+            if self.hold:
+                self.pending[tx_hash] = raw
+            else:
+                self._send(raw)
+            return tx_hash
         if method == "eth_getTransactionReceipt":
             return self.receipts.get(str(params[0]).lower())
         if method == "eth_getTransactionByHash":
             return self.transactions.get(str(params[0]).lower())
         raise ValueError(f"the fake node does not answer {method}")
+
+    @staticmethod
+    def _sender(raw: str) -> str:
+        return str(TempoTransaction.decode(bytes.fromhex(raw[2:])).recover_sender()).lower()
+
+    def mine_pending(self) -> None:
+        for raw in list(self.pending.values()):
+            self._send(raw)
+        self.pending.clear()
+
+    def drop_pending(self) -> None:
+        """A node restarted, or the transactions were evicted: what was held is forgotten."""
+        self.pending.clear()
 
     def _send(self, raw: str) -> dict[str, Any]:
         """Applies a signed Tempo transaction of token transfers, as a node would: the signer is recovered
@@ -91,6 +122,9 @@ class FakeTempoNode:
             raise ValueError("wrong chain id")
         sender = str(transaction.recover_sender()).lower()
         tx_hash = "0x" + keccak(data).hex()
+        if tx_hash in self.receipts:
+            raise ValueError("already known")
+        self.nonces[sender] = self.nonces.get(sender, 0) + 1
         logs: list[dict[str, Any]] = []
         moves: list[tuple[str, str, int]] = []
         status = "0x1"

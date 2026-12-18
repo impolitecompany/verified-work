@@ -27,7 +27,7 @@ from .answer_jobs import AnswerJobs, Outcome
 from .benchmarks import ACCESS_TOKEN_PREFIX, BenchmarkSetup, add_benchmark_routes, data_cipher_from_env, setup_from_env
 from .billing import Billing, Hold
 from .checked import CheckedRun, MarketRunner, PipelineRunner, Runner
-from .config import TASK_CLASS_PATTERN, Settings, micro_to_usd_str, nano_to_usd, public_pricing
+from .config import TASK_CLASS_PATTERN, ConfigError, Settings, micro_to_usd_str, nano_to_usd, public_pricing
 from .dashboard import add_dashboard_routes
 from .discovery import PaymentInfo, install_discovery
 from .errors import ApiError, error_body
@@ -36,6 +36,7 @@ from .logs import configure, log
 from .mailer import Mailer, mailer_from
 from .market_api import MarketRuntime, add_market_routes, build_market
 from .mpp_gateway import MppGateway, add_payment_routes
+from .mpp_refunds import Refunder
 from .pipeline import JobReport, Pipeline
 from .providers import LiveProviders, Providers, ProvidersUnavailable, RecordedProviders
 from .sessions import COOKIE as SESSION_COOKIE
@@ -158,6 +159,18 @@ _DEFAULT: Any = object()
 Handler = TypeVar("Handler", bound=Callable[..., Any])
 
 
+def refunder_for(settings: Settings, gateway: MppGateway | None, market: MarketRuntime | None, store: Store) -> Refunder | None:
+    """The refund sender, with `VW_MPP_AUTO_REFUND=1`. It signs with the custodial caller key, so it needs market
+    mode with that key, and the key must own `VW_MPP_RECIPIENT` (checked by `Refunder`)."""
+    if gateway is None or not settings.mpp.auto_refund:
+        return None
+    if market is None or market.custodial is None or settings.market is None:
+        raise ConfigError("VW_MPP_AUTO_REFUND needs market mode with a custodial caller key (VW_MARKET_CUSTODIAL_KMS_KEY)")
+    from vw_client.settlement_backend import http_rpc
+
+    return Refunder(settings.mpp, settings.market, gateway.ledger, store.database, http_rpc(settings.mpp.rpc_url), market.custodial)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -170,6 +183,7 @@ def create_app(
     mailer: Mailer | None = None,
     data_cipher: TokenCipher | None = _DEFAULT,
     runner: Runner | None = None,
+    refunds: Refunder | None = _DEFAULT,
 ) -> FastAPI:
     """`providers`, `rng`, `market`, `store`, `benchmark`, `payments`, `mailer`, `data_cipher` and `runner` are
     injection points for tests; by default all follow `settings`."""
@@ -515,6 +529,12 @@ def create_app(
         # is found within minutes, not at the next start (mpp_gateway.PaymentLedger.reconcile).
         gateway.ledger.reconcile()
         answer_jobs.every_sweep(gateway.ledger.reconcile)
+    refunder = refunds if refunds is not _DEFAULT else refunder_for(settings, gateway, market, store)
+    app.state.refunds = refunder
+    if refunder is not None:
+        # Right after the reconcile on the same timer: owed refunds, those of interrupted purchases included,
+        # are sent from what the database says, so nothing is lost at a restart (mpp_refunds.py).
+        answer_jobs.every_sweep(refunder.run_once)
     if benchmark is _DEFAULT and settings.benchmark.purge_seconds > 0:
         # Retention must hold on an idle service too: expired reports go on a timer, like the market's watcher.
         app.state.benchmarks.watch_in_thread(settings.benchmark.purge_seconds)

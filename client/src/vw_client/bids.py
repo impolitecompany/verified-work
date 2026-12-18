@@ -84,8 +84,15 @@ class StandingBid:
         self._stats(task_class).outcomes.append(paid)
 
     def mean_cost_nano(self, task_class: str) -> Fraction:
+        """The class's own observed mean. A class with no call yet takes the mean of every call observed in
+        any class: one provider buys the same upstream request (one model, one `max_tokens`) whatever the task
+        class, so a call in one class says what a call costs in another. Only with no call at all is it the
+        starting estimate."""
         costs = self._stats(task_class).costs
-        return Fraction(sum(costs), len(costs)) if costs else Fraction(self.initial_cost_nano)
+        if costs:
+            return Fraction(sum(costs), len(costs))
+        pooled = [cost for stats in self._classes.values() for cost in stats.costs]
+        return Fraction(sum(pooled), len(pooled)) if pooled else Fraction(self.initial_cost_nano)
 
     def pass_rate(self, task_class: str) -> Fraction:
         """Observed passes blended with the prior, so it is never 0 and moves slowly at first."""

@@ -4,23 +4,27 @@ same request again with `Authorization: Payment <credential>`.
 The protocol work is pympp's (`mpp.server.Mpp` with the Tempo `charge` intent): it writes the challenge,
 binds it to this request (method, route, path and the SHA-256 digest of the body), and verifies the
 credential, which includes reading the payer's transfer from the chain. Only `push` is offered: the payer
-broadcasts its own transfer and sends the transaction hash, so this service sends nothing to the chain. It
-makes three read-only RPC calls per payment (`eth_chainId`, `eth_getTransactionReceipt`,
+broadcasts its own transfer and sends the transaction hash, so verifying a payment sends nothing to the
+chain. It makes three read-only RPC calls per payment (`eth_chainId`, `eth_getTransactionReceipt`,
 `eth_getTransactionByHash`).
 
 What this module adds:
 
-- The price is honoured for the life of the challenge. A request that comes back with a credential is
+- Market pricing with an escrow. A `charge` is one fixed amount paid before the job runs, so for an answer the
+  challenge names the most the job can cost (every rung at the providers' current bids, the contract's fees
+  and the settlement gas the flat fee does not cover). That amount is an escrow: the purchase keeps what the
+  job actually cost (`settle`) and the rest is a refund. No margin is added and nothing below cost is kept.
+- The escrow is honoured for the life of the challenge. A request that comes back with a credential is
   verified against the amount its own challenge named, not against the current price. That is safe because
   pympp accepts only a challenge it signed itself (the challenge id is an HMAC over the amount, the
   recipient, the expiry and the body digest), and only before it expires.
 - One purchase per credential. pympp refuses a transaction hash it has already accepted (the hashes are
-  kept in the service's database, table `mpp_replay`), and `PaymentLedger.claim` inserts the hash under a
-  primary key before any work starts, so two requests carrying one credential cannot both run.
-- Refunds owed. The service cannot send a transaction, so when a purchase is paid and not delivered the
-  ledger records a refund as owed to the paying account. It is shown to the payer (`GET /v1/payments/{id}`,
-  the answer's receipt, the benchmark's status) and to the operator (`admin list-mpp-payments`), who sends it
-  by hand and records it (`admin mark-refund-paid`).
+  kept in the service's database, table `mpp_payments` and `mpp_replay`), and `PaymentLedger.claim` inserts
+  the hash under a primary key before any work starts, so two requests carrying one credential cannot both run.
+- Refunds. What a purchase did not cost is recorded on its row (`refund_state` = `owed`). With
+  `VW_MPP_AUTO_REFUND=1` the service sends it (mpp_refunds.py); otherwise the operator sends it by hand and
+  records it (`admin mark-refund-paid`). Either way it is shown to the payer (`GET /v1/payments/{id}`, the
+  answer's receipt, the benchmark's status) and to the operator (`admin list-mpp-payments`).
 
 Nothing here holds or reads a wallet key.
 """
@@ -28,6 +32,7 @@ Nothing here holds or reads a wallet key.
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
 import logging
 import math
@@ -46,7 +51,7 @@ from fastapi.responses import JSONResponse, Response
 
 from .answer_jobs import STALE_SECONDS as JOB_STALE_SECONDS
 from .config import ConfigError, MppSettings
-from .db import Database
+from .db import Database, add_missing_columns
 from .errors import ApiError
 from .logs import log
 
@@ -80,12 +85,33 @@ CREATE TABLE IF NOT EXISTS mpp_replay (
 )
 """,
 )
+# Added for market pricing; an older database gets them at start (db.add_missing_columns).
+MIGRATIONS = (
+    ("mpp_payments", "job_cost", "BIGINT"),  # what the purchase cost before any refund transfer; NULL while running
+    ("mpp_payments", "cost_detail", "TEXT"),  # JSON: the contract's charge, what each provider got, fees, gas
+    ("mpp_payments", "refund_due", "BIGINT NOT NULL DEFAULT 0"),  # amount - job_cost: what is owed back, gross
+    ("mpp_payments", "refund_state", "TEXT"),  # NULL (nothing owed) | owed | sending | sent | kept
+    ("mpp_payments", "refund_gas", "BIGINT NOT NULL DEFAULT 0"),  # the most the refund transfer can cost; kept
+    ("mpp_payments", "refund_nonce", "BIGINT"),
+    ("mpp_payments", "refund_raw", "TEXT"),  # the signed refund transfer, kept so it is only ever re-broadcast
+    ("mpp_payments", "refund_attempts", "BIGINT NOT NULL DEFAULT 0"),
+    ("mpp_payments", "refund_sent_at", "BIGINT"),
+    ("mpp_payments", "refund_note", "TEXT"),
+)
 PRODUCTS = ("answer", "benchmark")
+REFUND_STATES = ("owed", "sending", "sent", "kept")
+MAX_REFUND_ATTEMPTS = 3  # a refund that failed this often is left for the operator
 STALE_RUNNING_SECONDS = 900  # a purchase still `running` after this was cut off (a restart, a crash)
 INTERRUPTED_REASON = "the purchase was interrupted before it was delivered"
-REFUND_HOW = (
-    "This service cannot send a transaction, so a refund is not automatic: it is recorded as owed to the paying "
-    "account and the operator sends it by hand. This record shows when it has been sent."
+NOT_USED_REASON = "the job cost less than the escrow"
+REFUND_HOW_AUTO = (
+    "Sent automatically from the address that received the payment, to the paying address, as one transfer of the "
+    "same token, usually within a minute. The transfer's own network fee is taken from it. A refund smaller than "
+    "that fee, or than the dust limit, is kept and shown here as kept."
+)
+REFUND_HOW_MANUAL = (
+    "This service is not configured to send refunds itself: the refund is recorded as owed to the paying account and "
+    "the operator sends it by hand. This record shows when it has been sent."
 )
 
 
@@ -96,29 +122,60 @@ class PaymentRow:
     challenge_id: str
     product: str
     payer: str
-    amount: int
+    amount: int  # what the payer sent: the escrow
     currency: str
     chain_id: int
-    status: str  # running | delivered | refund_owed | refunded
+    status: str  # running | delivered | refund_owed (not delivered) | refunded (not delivered, refund sent)
     receipt_id: str | None
-    refund_amount: int
+    refund_amount: int  # what is (or was) sent back: refund_due less the refund transfer's gas once it is sent
     refund_reason: str | None
-    refund_reference: str | None
+    refund_reference: str | None  # the refund transfer's hash
     created_at: int
     finished_at: int | None
+    job_cost: int | None = None
+    cost_detail: str | None = None
+    refund_due: int = 0
+    refund_state: str | None = None
+    refund_gas: int = 0
+    refund_nonce: int | None = None
+    refund_raw: str | None = None
+    refund_attempts: int = 0
+    refund_sent_at: int | None = None
+    refund_note: str | None = None
+    auto_refund: bool = False  # whether this service sends refunds itself (not stored: the ledger's setting)
+
+    @property
+    def kept(self) -> int | None:
+        """What the service keeps of the payment, refund transfer's gas included. None while it is not known."""
+        if self.job_cost is None:
+            return None
+        if self.refund_state in ("sending", "sent"):
+            return self.amount - self.refund_amount
+        if self.refund_state == "owed":
+            return self.job_cost
+        return self.amount  # nothing owed back, or a refund too small to send
 
     def public(self) -> dict[str, Any]:
         """What the payer may see. No request content is ever in a payment record."""
         refund = None
-        if self.status in ("refund_owed", "refunded"):
+        if self.refund_state is not None:
             refund = {
-                "status": "owed" if self.status == "refund_owed" else "sent",
-                "amount": str(self.refund_amount),
+                "status": self.refund_state,
+                "amount": str(self.refund_amount if self.refund_state in ("sending", "sent") else self.refund_due),
+                "owed_before_gas": str(self.refund_due),
+                "gas": str(self.refund_gas),
                 "to": self.payer,
                 "reason": self.refund_reason,
-                "reference": self.refund_reference,
-                "how": REFUND_HOW,
+                "reference": self.refund_reference if self.refund_state in ("sending", "sent") else None,
+                "how": REFUND_HOW_AUTO if self.auto_refund else REFUND_HOW_MANUAL,
             }
+            if self.refund_state == "kept":
+                refund["note"] = self.refund_note
+        cost = None
+        if self.job_cost is not None:
+            detail = json.loads(self.cost_detail) if self.cost_detail else {}
+            cost = {"amount": str(self.job_cost), **detail, "refund_gas": str(self.refund_gas)}
+        kept = self.kept
         return {
             "payment_id": self.payment_id,
             "status": self.status,
@@ -132,6 +189,8 @@ class PaymentRow:
             "reference": self.reference,
             "receipt_id": self.receipt_id,
             "paid_at": self.created_at,
+            "cost": cost,
+            "kept": None if kept is None else str(kept),
             "refund": refund,
             "status_url": f"/v1/payments/{self.payment_id}",
         }
@@ -139,26 +198,56 @@ class PaymentRow:
 
 _COLUMNS = (
     "reference, payment_id, challenge_id, product, payer, amount, currency, chain_id, status, receipt_id,"
-    " refund_amount, refund_reason, refund_reference, created_at, finished_at"
+    " refund_amount, refund_reason, refund_reference, created_at, finished_at, job_cost, cost_detail, refund_due,"
+    " refund_state, refund_gas, refund_nonce, refund_raw, refund_attempts, refund_sent_at, refund_note"
 )
+
+
+def _opt_int(value: Any) -> int | None:
+    return None if value is None else int(value)
+
+
+def _opt_str(value: Any) -> str | None:
+    return None if value is None else str(value)
 
 
 def _row(row: Any) -> PaymentRow:
     return PaymentRow(
         str(row[0]), str(row[1]), str(row[2]), str(row[3]), str(row[4]), int(row[5]), str(row[6]), int(row[7]),
-        str(row[8]), None if row[9] is None else str(row[9]), int(row[10]), None if row[11] is None else str(row[11]),
-        None if row[12] is None else str(row[12]), int(row[13]), None if row[14] is None else int(row[14]),
+        str(row[8]), _opt_str(row[9]), int(row[10]), _opt_str(row[11]), _opt_str(row[12]), int(row[13]), _opt_int(row[14]),
+        _opt_int(row[15]), _opt_str(row[16]), int(row[17]), _opt_str(row[18]), int(row[19]), _opt_int(row[20]),
+        _opt_str(row[21]), int(row[22]), _opt_int(row[23]), _opt_str(row[24]),
     )  # fmt: skip
 
 
-class PaymentLedger:
-    """Every MPP payment the service accepted, what it bought, and what is owed back."""
+# A row's refund may be (re)written only while nothing is being or has been sent for it.
+_REFUND_OPEN = "COALESCE(refund_state, '') NOT IN ('sending', 'sent')"
+_FULL_REFUND = (
+    "status = 'refund_owed', job_cost = 0, cost_detail = NULL, refund_due = amount, refund_amount = amount,"
+    " refund_state = 'owed'"
+)
 
-    def __init__(self, database: Database, clock: Callable[[], int]) -> None:
-        self._db, self._now = database, clock
+
+class PaymentLedger:
+    """Every MPP payment the service accepted, what it bought, what it cost, and what is owed back."""
+
+    def __init__(self, database: Database, clock: Callable[[], int], min_refund: int = 0) -> None:
+        self._db, self._now, self.min_refund = database, clock, min_refund
+        self.auto_refund = False  # set when a refund sender runs (mpp_refunds.py)
         with self._db.begin(True) as con:
             for statement in SCHEMA:
                 con.execute(statement)
+        add_missing_columns(self._db, MIGRATIONS)
+        with self._db.begin(True) as con:
+            # Rows written before refunds had a state: a refund owed or sent by hand keeps its meaning.
+            con.execute(
+                "UPDATE mpp_payments SET refund_state = 'owed', refund_due = refund_amount, job_cost = 0"
+                " WHERE status = 'refund_owed' AND refund_state IS NULL"
+            )
+            con.execute(
+                "UPDATE mpp_payments SET refund_state = 'sent', refund_due = refund_amount, job_cost = 0"
+                " WHERE status = 'refunded' AND refund_state IS NULL"
+            )
 
     def claim(
         self, *, reference: str, challenge_id: str, product: str, payer: str, amount: int, currency: str, chain_id: int
@@ -178,20 +267,45 @@ class PaymentLedger:
         return self.get(payment_id)
 
     def deliver(self, payment_id: str, receipt_id: str) -> PaymentRow:
+        """Delivered at a fixed price (a benchmark): the whole amount is the cost, nothing is owed back."""
         with self._db.begin(True) as con:
             con.execute(
-                "UPDATE mpp_payments SET status = 'delivered', receipt_id = ?, finished_at = ? WHERE payment_id = ? AND status = 'running'",
+                "UPDATE mpp_payments SET status = 'delivered', receipt_id = ?, finished_at = ?, job_cost = amount"
+                " WHERE payment_id = ? AND status = 'running'",
                 (receipt_id, self._now(), payment_id),
             )
         return self._must(payment_id)
 
-    def owe_refund(self, payment_id: str, reason: str, receipt_id: str | None = None) -> PaymentRow:
-        """The whole amount is owed back. A refund already sent stays sent."""
+    def settle(self, payment_id: str, receipt_id: str, cost: int, detail: Mapping[str, Any]) -> PaymentRow:
+        """Delivered at market price: the purchase keeps `cost` and the rest of the escrow is owed back. A cost
+        above the amount paid cannot happen (the job's budget is the escrow less the gas share); if it did, the
+        whole amount is kept and nothing more is asked of the payer. A rest under `min_refund` is kept as dust."""
+        row = self._must(payment_id)
+        if cost > row.amount:
+            log(logger, "mpp_cost_above_escrow", payment_id=payment_id, cost=cost, amount=row.amount)
+            cost = row.amount
+        due = row.amount - max(0, cost)
+        state = None if due == 0 else ("kept" if due < self.min_refund else "owed")
+        note = f"below the dust limit of {self.min_refund} base units" if state == "kept" else None
         with self._db.begin(True) as con:
             con.execute(
-                "UPDATE mpp_payments SET status = 'refund_owed', refund_amount = amount, refund_reason = ?,"
-                " receipt_id = COALESCE(?, receipt_id), finished_at = COALESCE(finished_at, ?)"
-                " WHERE payment_id = ? AND status IN ('running', 'delivered')",
+                "UPDATE mpp_payments SET status = 'delivered', receipt_id = ?, finished_at = ?, job_cost = ?, cost_detail = ?,"
+                " refund_due = ?, refund_amount = ?, refund_state = ?, refund_reason = ?, refund_note = ?"
+                " WHERE payment_id = ? AND status = 'running'",
+                (
+                    receipt_id, self._now(), max(0, cost), json.dumps(dict(detail)), due, due, state,
+                    NOT_USED_REASON if state else None, note, payment_id,
+                ),
+            )  # fmt: skip
+        return self._must(payment_id)
+
+    def owe_refund(self, payment_id: str, reason: str, receipt_id: str | None = None) -> PaymentRow:
+        """Not delivered: the whole amount is owed back. A refund being sent or already sent stays as it is."""
+        with self._db.begin(True) as con:
+            con.execute(
+                f"UPDATE mpp_payments SET {_FULL_REFUND}, refund_reason = ?, receipt_id = COALESCE(?, receipt_id),"
+                f" finished_at = COALESCE(finished_at, ?) WHERE payment_id = ? AND status IN ('running', 'delivered')"
+                f" AND {_REFUND_OPEN}",
                 (reason, receipt_id, self._now(), payment_id),
             )
         return self._must(payment_id)
@@ -202,17 +316,90 @@ class PaymentLedger:
         return None if row is None else self.owe_refund(row.payment_id, reason)
 
     def mark_refunded(self, payment_id: str, refund_reference: str) -> bool:
+        """The operator sent an owed refund by hand. Refused while the service itself is sending one."""
         with self._db.begin(True) as con:
             done = con.execute(
-                "UPDATE mpp_payments SET status = 'refunded', refund_reference = ? WHERE payment_id = ? AND status = 'refund_owed'",
-                (refund_reference, payment_id),
+                "UPDATE mpp_payments SET refund_state = 'sent', refund_reference = ?, refund_amount = refund_due,"
+                " refund_sent_at = ?, status = CASE WHEN status = 'refund_owed' THEN 'refunded' ELSE status END"
+                " WHERE payment_id = ? AND refund_state = 'owed'",
+                (refund_reference, self._now(), payment_id),
             )
             return int(done.rowcount) == 1
 
+    # ---- the refund sender's steps (mpp_refunds.py) --------------------------------------------------
+
+    def refunds_due(self, limit: int = 20) -> list[PaymentRow]:
+        with self._db.begin(False) as con:
+            rows = con.execute(
+                f"SELECT {_COLUMNS} FROM mpp_payments WHERE refund_state = 'owed' AND refund_attempts < ?"
+                " ORDER BY finished_at, payment_id LIMIT ?",
+                (MAX_REFUND_ATTEMPTS, limit),
+            ).fetchall()
+        return [self._wrap(_row(row)) for row in rows]
+
+    def refunds_sending(self) -> list[PaymentRow]:
+        with self._db.begin(False) as con:
+            rows = con.execute(f"SELECT {_COLUMNS} FROM mpp_payments WHERE refund_state = 'sending' ORDER BY refund_sent_at").fetchall()
+        return [self._wrap(_row(row)) for row in rows]
+
+    def refund_signed(self, payment_id: str, *, net: int, gas: int, nonce: int, raw: str, tx_hash: str) -> bool:
+        """Puts a signed refund on record before it is broadcast. Only from `owed`, and only for an amount
+        that, with its gas, is within what is owed: a refund can never exceed what was paid and not used."""
+        with self._db.begin(True) as con:
+            done = con.execute(
+                "UPDATE mpp_payments SET refund_state = 'sending', refund_amount = ?, refund_gas = ?, refund_nonce = ?,"
+                " refund_raw = ?, refund_reference = ?, refund_sent_at = ?"
+                " WHERE payment_id = ? AND refund_state = 'owed' AND ? > 0 AND ? >= 0 AND ? + ? <= refund_due"
+                " AND refund_due <= amount",
+                (net, gas, nonce, raw, tx_hash, self._now(), payment_id, net, gas, net, gas),
+            )
+            return int(done.rowcount) == 1
+
+    def refund_confirmed(self, payment_id: str, tx_hash: str) -> bool:
+        with self._db.begin(True) as con:
+            done = con.execute(
+                "UPDATE mpp_payments SET refund_state = 'sent', refund_raw = NULL,"
+                " status = CASE WHEN status = 'refund_owed' THEN 'refunded' ELSE status END"
+                " WHERE payment_id = ? AND refund_state = 'sending' AND refund_reference = ?",
+                (payment_id, tx_hash),
+            )
+            return int(done.rowcount) == 1
+
+    def refund_failed(self, payment_id: str, note: str) -> bool:
+        """The signed refund can never be mined (it reverted, or its nonce went to another transaction): owed
+        again, with one more attempt counted."""
+        with self._db.begin(True) as con:
+            done = con.execute(
+                "UPDATE mpp_payments SET refund_state = 'owed', refund_amount = refund_due, refund_gas = 0,"
+                " refund_nonce = NULL, refund_raw = NULL, refund_reference = NULL, refund_sent_at = NULL,"
+                " refund_attempts = refund_attempts + 1, refund_note = ? WHERE payment_id = ? AND refund_state = 'sending'",
+                (note[:300], payment_id),
+            )
+            return int(done.rowcount) == 1
+
+    def refund_kept(self, payment_id: str, note: str) -> bool:
+        with self._db.begin(True) as con:
+            done = con.execute(
+                "UPDATE mpp_payments SET refund_state = 'kept', refund_note = ? WHERE payment_id = ? AND refund_state = 'owed'",
+                (note[:300], payment_id),
+            )
+            return int(done.rowcount) == 1
+
+    def refunded_since(self, since: int) -> int:
+        """Base units sent back, or being sent, since `since` (the daily cap)."""
+        with self._db.begin(False) as con:
+            row = con.execute(
+                "SELECT COALESCE(SUM(refund_amount), 0) FROM mpp_payments WHERE refund_state IN ('sending', 'sent')"
+                " AND refund_sent_at >= ?",
+                (since,),
+            ).fetchone()
+        return int(row[0])
+
     def reconcile(self) -> int:
         """Finds what was paid and can no longer be delivered: a purchase cut off while it ran, and a paid
-        benchmark whose run failed. Each becomes a refund owed. Returns how many it found. Runs at start and
-        on the answer jobs' timer (answer_jobs.py), so it is safe on a live service with several processes:
+        benchmark whose run failed. Each becomes a refund of the whole amount. Returns how many it found. Runs
+        at start and on the answer jobs' timer (answer_jobs.py), so it is safe on a live service with several
+        processes:
 
         - A purchase whose answer job is known dead is refunded at once: the job was marked failed by a sweep
           (its process stopped), or it is still `running` with a heartbeat older than the one the sweep uses.
@@ -220,8 +407,8 @@ class PaymentLedger:
         - Any other purchase still `running` (a benchmark between payment and acceptance, an answer whose job
           was never stored or that predates the link) only after `STALE_RUNNING_SECONDS`, as before.
 
-        A delivery that comes after the refund was recorded changes nothing: `deliver` acts only on a
-        `running` payment."""
+        A delivery that comes after the refund was recorded changes nothing: `deliver` and `settle` act only on
+        a `running` payment."""
         found = 0
         now = self._now()
         jobs = self._has_table("answer_jobs")
@@ -229,7 +416,7 @@ class PaymentLedger:
             if jobs:
                 found += int(
                     con.execute(
-                        "UPDATE mpp_payments SET status = 'refund_owed', refund_amount = amount, finished_at = ?,"
+                        f"UPDATE mpp_payments SET {_FULL_REFUND}, finished_at = ?,"
                         " refund_reason = ? WHERE status = 'running' AND product = 'answer' AND payment_id IN"
                         " (SELECT payment_id FROM answer_jobs WHERE payment_id IS NOT NULL"
                         " AND (status = 'failed' OR (status = 'running' AND beat_at < ?)))",
@@ -238,7 +425,7 @@ class PaymentLedger:
                 )
             found += int(
                 con.execute(
-                    "UPDATE mpp_payments SET status = 'refund_owed', refund_amount = amount, finished_at = ?,"
+                    f"UPDATE mpp_payments SET {_FULL_REFUND}, finished_at = ?,"
                     " refund_reason = ? WHERE status = 'running' AND created_at < ?",
                     (now, INTERRUPTED_REASON, now - STALE_RUNNING_SECONDS),
                 ).rowcount
@@ -246,9 +433,8 @@ class PaymentLedger:
             if self._has_table("benchmarks", con):
                 found += int(
                     con.execute(
-                        "UPDATE mpp_payments SET status = 'refund_owed', refund_amount = amount,"
-                        " refund_reason = 'the benchmark run failed'"
-                        " WHERE product = 'benchmark' AND status = 'delivered'"
+                        f"UPDATE mpp_payments SET {_FULL_REFUND}, refund_reason = 'the benchmark run failed'"
+                        f" WHERE product = 'benchmark' AND status = 'delivered' AND {_REFUND_OPEN}"
                         " AND receipt_id IN (SELECT id FROM benchmarks WHERE status = 'failed')"
                     ).rowcount
                 )
@@ -277,7 +463,10 @@ class PaymentLedger:
     def _one(self, column: str, value: str) -> PaymentRow | None:
         with self._db.begin(False) as con:
             row = con.execute(f"SELECT {_COLUMNS} FROM mpp_payments WHERE {column} = ?", (value,)).fetchone()
-        return None if row is None else _row(row)
+        return None if row is None else self._wrap(_row(row))
+
+    def _wrap(self, row: PaymentRow) -> PaymentRow:
+        return dataclasses.replace(row, auto_refund=True) if self.auto_refund else row
 
     def _must(self, payment_id: str) -> PaymentRow:
         row = self.get(payment_id)
@@ -285,10 +474,10 @@ class PaymentLedger:
         return row
 
     def listing(self, refunds_only: bool = False) -> list[PaymentRow]:
-        where = " WHERE status IN ('refund_owed', 'refunded')" if refunds_only else ""
+        where = " WHERE refund_state IS NOT NULL" if refunds_only else ""
         with self._db.begin(False) as con:
             rows = con.execute(f"SELECT {_COLUMNS} FROM mpp_payments{where} ORDER BY created_at, payment_id").fetchall()
-        return [_row(row) for row in rows]
+        return [self._wrap(_row(row)) for row in rows]
 
     def totals(self) -> dict[str, Any]:
         with self._db.begin(False) as con:
@@ -405,7 +594,7 @@ class MppGateway:
         if not settings.enabled:
             raise ConfigError("MPP payment is not configured (VW_MPP_RECIPIENT)")
         self.settings = settings
-        self.ledger = PaymentLedger(database, clock)
+        self.ledger = PaymentLedger(database, clock, settings.min_refund)
         replay = ReplayStore(database, clock)
         methods = tempo.charge(
             recipient=settings.recipient, chain_id=settings.chain_id, rpc_url=settings.rpc_url,
@@ -439,9 +628,13 @@ class MppGateway:
             "method": "tempo", "intent": "charge", "modes": ["push"], "currency": s.currency, "decimals": s.decimals,
             "recipient": s.recipient, "chain_id": s.chain_id, "realm": s.realm,
             "challenge_seconds": s.challenge_seconds,
-            "price_rule": "the price in a challenge holds until the challenge expires",
-            "refunds": REFUND_HOW,
+            "price_rule": "the amount in a challenge holds until the challenge expires",
+            "refunds": self.refund_how(), "automatic_refunds": self.ledger.auto_refund,
+            "min_refund": str(s.min_refund),
         }  # fmt: skip
+
+    def refund_how(self) -> str:
+        return REFUND_HOW_AUTO if self.ledger.auto_refund else REFUND_HOW_MANUAL
 
     def offer(self, amount: int | None, description: str) -> dict[str, Any]:
         """One `x-payment-info` offer for the discovery document. `amount` None: the price varies by request."""
@@ -452,10 +645,16 @@ class MppGateway:
 
     # ---- one purchase ---------------------------------------------------------------------------
 
-    def charge(self, request: Request, *, product: str, price: Callable[[], int], description: str) -> Paid | Response:
+    def charge(
+        self, request: Request, *, product: str, price: Callable[[], int], description: str,
+        terms: Mapping[str, Any] | None = None,
+    ) -> Paid | Response:  # fmt: skip
         """Call from a route that runs in a worker thread (a plain `def` route), after the request has been
         validated. Returns the response to send as it is (the 402 challenge, or a refusal), or the payment,
-        verified on-chain and claimed for this one purchase."""
+        verified on-chain and claimed for this one purchase. `price` is the amount to name in a challenge (for
+        an answer: the escrow, the most the job can cost); `terms` say, in the 402's problem body, how the
+        amount relates to what is finally charged. `description` goes into the signed challenge, so it must not
+        change between the 402 and the paid retry."""
         echoed = amount_from_credential(request.headers.get("authorization"))
         # A request that answers a challenge is held to the price that challenge named (see the module text).
         amount = echoed if echoed is not None else price()
@@ -483,9 +682,9 @@ class MppGateway:
                     raise ApiError(503, "price_unavailable", "this purchase has no price at the moment")
                 if current != amount:
                     fresh = anyio.from_thread.run(self._verify, request, current, description, False)
-                    return self._challenge(fresh.challenge, product, current, _detail(refused))
+                    return self._challenge(fresh.challenge, product, current, _detail(refused), terms)
                 amount = current
-            return self._challenge(refused, product, amount)
+            return self._challenge(refused, product, amount, None, terms)
         receipt, credential = result.receipt, result.credential
         reference = str(receipt.reference).lower()
         payer = str(receipt.payer or "").lower() or str(credential.source or "").rsplit(":", 1)[-1].lower()
@@ -521,7 +720,10 @@ class MppGateway:
             incoming = PaymentRequest(incoming.method, incoming.url, headers, incoming.body, incoming.route)
         return await handler(incoming)
 
-    def _challenge(self, challenge: Any, product: str, amount: int, refused_because: str | None = None) -> Response:
+    def _challenge(
+        self, challenge: Any, product: str, amount: int, refused_because: str | None = None,
+        terms: Mapping[str, Any] | None = None,
+    ) -> Response:  # fmt: skip
         """pympp's response (the 402 with its challenge, or a final refusal), with the terms repeated in the
         problem body for a reader who has no MPP client."""
         headers = [(name, value) for name, value in challenge.headers.multi_items() if name.lower() != "content-length"]
@@ -537,6 +739,8 @@ class MppGateway:
                     "currency": s.currency, "decimals": s.decimals, "recipient": s.recipient, "chain_id": s.chain_id,
                     "valid_seconds": s.challenge_seconds, "discovery": "/openapi.json",
                 }  # fmt: skip
+                if terms:
+                    problem["offer"]["pricing"] = dict(terms)
                 body = json.dumps(problem).encode()
             except ValueError:
                 pass
@@ -548,7 +752,18 @@ class MppGateway:
         return response
 
     def deliver(self, paid: Paid, receipt_id: str) -> PaymentRow:
+        """Delivered at a fixed price: the whole amount is kept."""
         paid.row = self.ledger.deliver(paid.payment_id, receipt_id)
+        return paid.row
+
+    def settle(self, paid: Paid, receipt_id: str, cost: int, detail: Mapping[str, Any]) -> PaymentRow:
+        """Delivered at market price: `cost` is kept and the rest of the escrow is owed back (and sent, when
+        this service sends refunds)."""
+        paid.row = self.ledger.settle(paid.payment_id, receipt_id, cost, detail)
+        log(
+            logger, "mpp_settled", payment_id=paid.payment_id, amount=paid.row.amount, cost=paid.row.job_cost,
+            refund_due=paid.row.refund_due, refund_state=paid.row.refund_state,
+        )  # fmt: skip
         return paid.row
 
     def owe_refund(self, paid: Paid, reason: str, receipt_id: str | None = None) -> PaymentRow:
@@ -569,10 +784,17 @@ def _detail(challenge: Any) -> str | None:
 
 
 def refund_notice(row: PaymentRow) -> str:
+    if row.auto_refund:
+        how = (
+            "This service sends it automatically, less the network fee of the refund transfer, usually within a "
+            "minute"
+        )
+    else:
+        how = "It is not automatic: the operator sends it by hand"
     return (
-        f"Your payment of {row.amount} base units was taken and nothing was delivered. A refund of {row.refund_amount} "
-        f"base units to {row.payer} is recorded as owed. It is not automatic: this service cannot send a transaction, "
-        f"so the operator sends it by hand. GET /v1/payments/{row.payment_id} shows when it has been sent."
+        f"Your payment of {row.amount} base units was taken and nothing was delivered. A refund of {row.refund_due} "
+        f"base units to {row.payer} is recorded as owed. {how}. GET /v1/payments/{row.payment_id} shows when it "
+        "has been sent and the transaction that sent it."
     )
 
 

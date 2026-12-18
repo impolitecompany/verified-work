@@ -1,7 +1,9 @@
 // DRAFT. Not submitted. Entry for `schemas/services.ts` in github.com/tempoxyz/mpp, appended after the last
 // entry. Written and checked against commit c4c9995d (2026-12-16): `pnpm generate:discovery`, `pnpm check:types`,
-// `pnpm build` and `pnpm vitest run schemas/` pass with it. Prices, currency, realm and recipient were read
-// from the live 402 challenge of POST https://api.impolite.io/v1/answers on 2026-12-18. `TEMPO_PAYMENT` is
+// `pnpm build` and `pnpm vitest run schemas/` pass with it. Currency, realm and recipient were read from the live
+// 402 challenge of POST https://api.impolite.io/v1/answers on 2026-12-18. The amountHint is an ESTIMATE for the
+// market pricing (escrow and automatic refund) that is not deployed yet; re-check it against the live 402 and a
+// paid request's `payment.cost` before submitting. The desc string changed with the pricing, so run the checks again. `TEMPO_PAYMENT` is
 // USDC.e on Tempo mainnet (0x20c0...b9537d11c60e8b50), the currency that challenge names.
 
   // ── Impolite ─────────────────────────────────────────────────────────
@@ -31,10 +33,10 @@
           body: { prompt: "What is 17 + 25? Answer with the number only." },
         },
         route: "POST /v1/answers",
-        desc: "One verified answer to a prompt. Optional task_class (default, arith, string, trace). A job that runs past the wait limit returns 202 with a poll_url.",
+        desc: "One verified answer to a prompt, at market price. The 402 names an escrow (the most the job can cost at the providers' current bids); you are charged what the job actually cost and the rest is refunded to the paying address automatically. Optional task_class (default, arith, string, trace). A job that runs past the wait limit returns 202 with a poll_url.",
         dynamic: true,
         amountHint:
-          "$0.078127 per answer at current provider quotes; the 402 challenge states the price",
+          "Market price: about $0.001 when the two low-cost models agree, more when a larger model decides; the 402 escrows up to the worst case (about $0.02 to $0.07 at current bids) and refunds the rest",
         unitType: "request",
       },
       {
@@ -45,7 +47,7 @@
       {
         healthCheck: false,
         route: "GET /v1/payments/:payment_id",
-        desc: "Free. What an MPP payment bought, and any refund owed or sent",
+        desc: "Free. What an MPP payment bought, what it cost, and the refund of the rest with its transaction hash",
       },
       {
         route: "GET /v1/info",

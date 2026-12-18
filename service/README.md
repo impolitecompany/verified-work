@@ -664,8 +664,9 @@ caller ── POST /v1/answers ──> relayer ── signed quotes, commit, rev
    against the authorization and the answer (`verify_settlement`). It opens nothing on-chain itself.
 
 3. **MPP (a stock MPP client, no account, no walkthrough).** `POST /v1/answers` with no API key and no signed
-   authorization answers `402` with a standard MPP challenge: method `tempo`, intent `charge`, the amount,
-   currency and recipient from configuration. The client pays and repeats the request with
+   authorization answers `402` with a standard MPP challenge: method `tempo`, intent `charge`, an amount that
+   is an escrow of the most the job can cost, and the currency and recipient from configuration. The buyer is
+   finally charged what the job cost at market price and the rest is refunded. The client pays and repeats the request with
    `Authorization: Payment <credential>`; the service verifies the credential with pympp, including a read of
    the transfer on-chain, runs the job and returns the answer with a `Payment-Receipt` header and the
    service's own `receipt_id`. **This path is custodial for the duration of one job**: the payment goes to the
@@ -683,13 +684,20 @@ binds the challenges this service issues). `VW_MPP_CURRENCY`, `VW_MPP_CHAIN_ID` 
 token on which chain, and which node the service reads the transfer from; in market mode the currency and
 the node default to the market's. Two endpoints take the payment: `POST /v1/answers` and `POST /v1/benchmarks`.
 
-- **Price of an answer.** The most a job in the task class can cost at current quotes (the two dearest
-  low-cost quotes, the mid rung and the last rung, with the contract's percentage fee and flat fee) plus
-  `VW_MPP_MARGIN_BPS`
-  (default 1000, that is 10%), rounded up. It is one fixed amount per request, known before the job runs.
-  What the job then costs the service is usually less (an agreed job pays two low-cost providers); on this
-  path that difference stays with the service. A caller who wants to pay only what the contract charges uses
-  the caller-signed path. `GET /v1/info` (`mpp.answer_price`) and `/openapi.json` show the current amount.
+- **Price of an answer: market price, no margin, nothing below cost.** A Tempo `charge` is one amount paid
+  before the job runs, so the `402` names an **escrow**: the most a job in the task class can cost at the
+  providers' current bids (the two dearest low-cost bids, the mid rung and the last rung, each with the caller's
+  half of the contract's percentage fee, plus the flat fee), plus the settlement gas the flat fee does not
+  cover (`VW_GAS_ESTIMATE_USD_PER_JOB` less the flat fee, never below zero; the flat fee exists to pay that gas,
+  so it is not charged twice). The job's budget at the contract is that escrow less the gas share, so a job can
+  never cost more than was paid. Once the job is delivered the payment **keeps what the job actually cost**:
+  the contract's charge (the bids of the providers it paid, their fee and the flat fee) and the gas share. An
+  agreed job pays the two low-cost providers only; an escalated one pays the rung that decided. The rest of the
+  escrow is a **refund** (below). The escrow moves with the providers' bids; `GET /v1/info` (`mpp.answer_price`,
+  `mpp.pricing`), `/openapi.json` and the `402` (`offer.pricing`) say all of this. The answer's `payment` and
+  `GET /v1/payments/{payment_id}` show `cost` (`charged_by_contract`, each provider paid and its role, `fee`,
+  `flat_fee`, `settlement_gas`, `refund_gas`), `kept`, and `refund` (status, amount, the transfer's hash).
+  There is no `VW_MPP_MARGIN_BPS` any more; a deployment that still sets it refuses to start.
 - **Price of a benchmark.** `VW_BENCHMARK_PRICE_USD` (default 49), fixed.
 - **Only the `push` mode is offered.** The client broadcasts its own transfer and sends the transaction hash
   as the credential. The service never co-signs or submits a payer's transaction; verifying a payment costs
@@ -705,17 +713,38 @@ the node default to the market's. Two endpoints take the payment: `POST /v1/answ
   `VW_MPP_CHALLENGE_SECONDS` (default 300). A credential for a challenge this service issued is honoured at
   the amount that challenge named until it expires, whatever the price is by then. An expired or forged
   challenge, or one for another request body, gets a fresh `402` at the current price.
-- **Paid, and the job ended with no answer** (or failed, or a benchmark failed or was cut off by a restart).
-  The service cannot send a refund itself. It records a **refund owed** for the full amount paid, says so in
-  the response (`payment.status: "refund_owed"` and a `notice` in plain words; a failed job answers `502
-  job_failed_after_payment` with the same), shows it on the receipt (`GET /v1/receipts/{id}`, `payment`) and
-  on `GET /v1/payments/{payment_id}`, and lists it for the operator: `admin list-mpp-payments --refunds`.
-  The operator sends the refund by hand to the payer's address and records it with
-  `admin mark-refund-paid --payment-id pay_.. --tx 0x..` (which sends nothing).
+- **Refunds.** Every payment whose purchase cost less than it paid has a refund on its record
+  (`payment.refund`): the whole amount when nothing was delivered (no answer, a job that could not run or whose
+  bids rose above the escrow, a benchmark that failed or was cut off; `payment.status` is then `refund_owed`,
+  with a `notice` in plain words, and a failed job answers `502 job_failed_after_payment`), and the unused part
+  of the escrow when an answer was delivered (`status` stays `delivered`). `refund.status` is `owed`, then
+  `sending` and `sent` (with `reference`, the refund transfer's hash), or `kept` with a `note`.
+  - **With `VW_MPP_AUTO_REFUND=1`** the service sends it (`mpp_refunds.py`), on the answer jobs' 30-second
+    timer right after the reconcile below, usually within a minute. It is one `transfer(payer, amount)` of the
+    same token, signed by the custodial caller key (`VW_MARKET_CUSTODIAL_KMS_KEY`), which must therefore be the
+    address of `VW_MPP_RECIPIENT` (the service refuses to start otherwise), so a refund only moves money that
+    payments brought to that address. The transfer's own network fee is taken from the refund: the refund is
+    reduced by the most that transaction can cost (its gas limit times its max fee per gas), so the service
+    never pays for it. A refund that would be smaller than that fee, or than `VW_MPP_MIN_REFUND` (default 100
+    base units, $0.0001), is not worth a transaction and is `kept`; the record says so and why.
+  - **Never twice, never more than paid.** Only a refund in `owed` can be signed, and the ledger records it
+    with `net + gas <= owed <= amount paid` in the same statement that moves it to `sending`, together with the
+    signed transaction, its nonce and hash, before it is broadcast. After a restart a refund in `sending` is
+    looked up by hash and, while its nonce is unused, broadcast again byte for byte, so it can be mined once
+    at most. It is signed again only when the chain shows the first one can never be mined: it reverted (no
+    token moved), or its nonce went to another transaction and, ten minutes after it was sent, the node knows
+    neither the transaction nor a receipt. A successful receipt is final. After three failures it is left for
+    the operator. One refund is in flight at a time, serialised across processes by a lease row.
+  - **Caps:** `VW_MARKET_MAX_FEE_PER_GAS` (required), `VW_MARKET_MAX_GAS`, and `VW_MPP_REFUND_DAILY_USD`
+    (default 50) of refunds per UTC day; beyond any of them refunds wait and the log says `ALERT refunds:`.
+    Mainnet needs `VW_MARKET_ALLOW_MAINNET=1`; the node's chain id is checked before every pass and broadcast.
+  - **Without it** the refund stays `owed`: the operator lists it (`admin list-mpp-payments --refunds`), sends
+    it by hand to the payer's address and records it with `admin mark-refund-paid --payment-id pay_.. --tx
+    0x..` (which sends nothing). In that case the operator pays the transfer's fee.
 - **Paid, and the process running the job stopped** (a restart, a crash, a deployment that did not wait).
   The answer job carries its `payment_id`. Every 30 seconds, right after the sweep that marks failed the
   jobs whose heartbeat is more than two minutes old, the service reconciles the payments: one whose job was
-  marked failed, or is still `running` with a heartbeat that old, becomes a refund owed, so within about
+  marked failed, or is still `running` with a heartbeat that old, becomes a refund of the whole amount, so within about
   three minutes of the process stopping rather than at the next start. A job in a live process renews its
   heartbeat, so its payment is never touched. A payment with no such job (a benchmark between payment and
   acceptance, or a job stored before this link existed) becomes a refund owed only once it has been
@@ -733,7 +762,8 @@ Discovery: `GET /openapi.json` is OpenAPI 3.1 with `x-service-info` and, on both
 suite checks it with pympp's own validator (`mpp.discovery.validate`).
 
 Tested with pympp's stock client against the running app and a scripted Tempo node
-(`tests/test_mpp_payments.py`); never with a real payment. See "Not verified without a real payment" in
+(`tests/test_mpp_payments.py`, and the pricing and refunds in `tests/test_mpp_refunds.py`, where the refund is a
+signed Tempo transaction the scripted node decodes and applies); never with a real payment or a real refund. See "Not verified without a real payment" in
 `../deploy/README.md`.
 
 ### Keys by role, and sending
@@ -1056,6 +1086,9 @@ recorded and its `JobSettled` event was read back from the chain. With the in-me
 | `VW_MARKET_CUSTODIAL_KMS_KEY`, `VW_MARKET_RELAYER_KMS_KEY`, `VW_MARKET_RELAYER_KEY_ENV` | role keys: see "Keys by role, and sending" |
 | `VW_MARKET_SEND` and the sender's limits | see "Keys by role, and sending" |
 | `VW_MPP_*` | see "Paying with a stock MPP client" |
+| `VW_MPP_AUTO_REFUND` | `1`: the service sends MPP refunds itself, signed by the custodial key, which must own `VW_MPP_RECIPIENT` |
+| `VW_MPP_MIN_REFUND` | `100` base units: a smaller refund is kept as dust |
+| `VW_MPP_REFUND_DAILY_USD` | `50`: refunds sent per UTC day at most |
 | `VW_MARKET_TOKEN` | settlement token, default OUSD `0x20c0000000000000000000006a37da5c996874be` |
 | `VW_MARKET_CUSTODIAL_KEY_ENV` | the NAME of the variable holding the custodial caller key (default `VW_MARKET_CUSTODIAL_KEY`). Unset key: no custodial path and no trials |
 | `VW_MARKET_AUTO_APPROVE` | approve registrations without an operator (default off) |

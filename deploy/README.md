@@ -188,10 +188,14 @@ Outside the environment:
 - Two KMS keys (`ECC_SECG_P256K1`, `SIGN_VERIFY`), one per role, with the task role allowed `kms:Sign` and
   `kms:GetPublicKey` on exactly those two. The service prints each role's address in `GET /v1/info`.
 - The custodial caller's address funded and locked at the contract (a channel whose payee is the contract).
-  MPP and API-key answers are paid from that credit; MPP income arrives at `VW_MPP_RECIPIENT`, a different
-  address, and moving it into the caller's credit is the operator's job.
+  MPP and API-key answers are paid from that credit; MPP income arrives at `VW_MPP_RECIPIENT`, and moving it
+  into the caller's credit is the operator's job. With automatic refunds that recipient is the custodial
+  address itself, and refunds are paid out of its liquid balance: leave enough of the day's MPP income there.
 - The relayer's address funded with the fee token, if sending is on.
-- Somebody watching the log for `ALERT sender:` and for refunds owed (`admin list-mpp-payments --refunds`).
+- Somebody watching the log for `ALERT sender:` and `ALERT refunds:`, and for refunds owed
+  (`admin list-mpp-payments --refunds`).
+- For automatic MPP refunds (`VW_MPP_AUTO_REFUND=1`): `VW_MPP_RECIPIENT` set to the custodial caller's address
+  (the service refuses to start otherwise), `VW_MARKET_MAX_FEE_PER_GAS`, and optionally `VW_MPP_REFUND_DAILY_USD`.
 
 ## Not verified without a real payment or a real chain
 
@@ -210,4 +214,6 @@ of `service/tests/test_sender.py`, the `FakeKms` of `client/tests/test_signers.p
   worst-case reservation depends on; the recorded spend uses the receipt), its rules for replacing a pending
   transaction, the 60,000 gas added to the estimate for a Tempo transaction, and its behaviour under a
   reorganisation.
-- Refunds: the service only records them. No refund has been sent.
+- Refunds: the automatic refund sender (`mpp_refunds.py`) is tested only against the scripted node. No refund
+  has been sent on a real chain; the KMS-signed Tempo transfer, its gas estimate and the 60,000 extra gas are
+  unverified there.

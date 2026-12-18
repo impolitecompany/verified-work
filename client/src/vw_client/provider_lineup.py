@@ -91,7 +91,10 @@ def provider_config(common: Mapping[str, Any], entry: Mapping[str, Any], directo
         raise ConfigError(f"{name}: the recorded {intent} quotes for {model} offer none of {currencies}")
     quoted = quoted_amount(service.id, model, max_tokens, intent)
     if quoted is None:
-        warn(f"warning: {name}: no recorded quote for {service.id} {model} {intent} at {max_tokens} tokens")
+        warn(
+            f"warning: {name}: no recorded quote for {service.id} {model} {intent} at {max_tokens} tokens; "
+            "the provider reads the live 402 quote at start (quote_at_start)"
+        )
     elif quoted > int(limits.get("per_call_max", 0)):
         raise ConfigError(f"{name}: the recorded quote {quoted} is over per_call_max {limits.get('per_call_max')}")
     if bool(entry.get("kms_key")) == bool(entry.get("key_env")):
@@ -109,6 +112,9 @@ def provider_config(common: Mapping[str, Any], entry: Mapping[str, Any], directo
             "payer_key_env": str(need(common, "payer_key_env")), "chain_id": int(common.get("upstream_chain_id", 4217)),
         },
     }  # fmt: skip
+    if quoted is None:
+        # Without a recorded quote the bid would start from per_call_max; read the upstream's 402 at start.
+        config["access"]["quote_at_start"] = True
     if common.get("root_account"):
         config["access"]["root_account"] = common["root_account"]
     return config

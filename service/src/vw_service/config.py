@@ -389,8 +389,11 @@ class MppSettings:
     rpc_url: str = field(default="", repr=False)  # read-only use: a payment is looked up, nothing is sent
     realm: str = "verified-work"  # set it to the public host name of the service
     signing_key_env: str = "MPP_SECRET_KEY"  # the NAME of the variable holding the key that signs challenges
-    challenge_seconds: int = 300  # how long a challenge, and with it its price, can be paid
-    margin_bps: int = 1000  # added to the worst-case cost of an answer to make its price
+    challenge_seconds: int = 300  # how long a challenge, and with it its escrow, can be paid
+    # Refunds of what a purchase did not cost (mpp_refunds.py). Off: they are recorded as owed and sent by hand.
+    auto_refund: bool = False  # VW_MPP_AUTO_REFUND=1: the custodial caller key sends them; it must own `recipient`
+    min_refund: int = 100  # base units; a smaller refund, after its own gas, is kept and reported (dust)
+    refund_daily_cap: int = 50_000_000  # base units refunded per UTC day at most; beyond it refunds wait
     decimals: int = 6
 
     def __post_init__(self) -> None:
@@ -403,8 +406,10 @@ class MppSettings:
             raise ConfigError("VW_MPP_RECIPIENT must not be the zero address")
         if not self.rpc_url:
             raise ConfigError("MPP payment needs VW_MPP_RPC_URL (in market mode VW_MARKET_RPC_URL is used when it is unset)")
-        if self.chain_id < 1 or not 30 <= self.challenge_seconds <= 3600 or not 0 <= self.margin_bps <= 10_000:
-            raise ConfigError("VW_MPP_CHAIN_ID, VW_MPP_CHALLENGE_SECONDS (30..3600) or VW_MPP_MARGIN_BPS (0..10000) out of range")
+        if self.chain_id < 1 or not 30 <= self.challenge_seconds <= 3600:
+            raise ConfigError("VW_MPP_CHAIN_ID or VW_MPP_CHALLENGE_SECONDS (30..3600) out of range")
+        if self.min_refund < 0 or self.refund_daily_cap <= 0:
+            raise ConfigError("VW_MPP_MIN_REFUND must not be negative and VW_MPP_REFUND_DAILY_USD must be above zero")
         if not self.realm or not self.signing_key_env or self.decimals != 6:
             raise ConfigError("VW_MPP_REALM and VW_MPP_SECRET_KEY_ENV must not be empty")
 
@@ -524,6 +529,11 @@ class Settings:
     def from_env(cls, env: Mapping[str, str]) -> Settings:
         """`env` is normally `os.environ`; it is only read."""
         mode = env.get("VW_MODE", "recorded").strip().lower()
+        if env.get("VW_MPP_MARGIN_BPS", "").strip():
+            raise ConfigError(
+                "VW_MPP_MARGIN_BPS is gone: an MPP answer is charged what its job cost at the providers' bids, with no "
+                "margin (see the service README, 'Paying with a stock MPP client'). Remove the variable"
+            )
         pricing = Pricing(
             low_cost_price=_int(env, "VW_PRICE_LOW_COST_MICRO", Pricing.low_cost_price),
             trusted_price=_int(env, "VW_PRICE_TRUSTED_MICRO", Pricing.trusted_price),
@@ -575,7 +585,9 @@ class Settings:
                 realm=env.get("VW_MPP_REALM", MppSettings.realm).strip(),
                 signing_key_env=env.get("VW_MPP_SECRET_KEY_ENV", "MPP_SECRET_KEY").strip(),
                 challenge_seconds=_int(env, "VW_MPP_CHALLENGE_SECONDS", MppSettings.challenge_seconds),
-                margin_bps=_int(env, "VW_MPP_MARGIN_BPS", MppSettings.margin_bps),
+                auto_refund=env.get("VW_MPP_AUTO_REFUND", "").strip() == "1",
+                min_refund=_int(env, "VW_MPP_MIN_REFUND", MppSettings.min_refund),
+                refund_daily_cap=usd_to_micro(env.get("VW_MPP_REFUND_DAILY_USD", "50")),
             ),
             benchmark=BenchmarkSettings(
                 config_path=env.get("VW_BENCHMARK_CONFIG", "").strip(),

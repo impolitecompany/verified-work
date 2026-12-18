@@ -148,6 +148,61 @@ def test_a_wrapped_provider_starts_from_the_recorded_quote_and_defaults_to_charg
         node.access.close()  # type: ignore[attr-defined]
 
 
+def test_without_a_recorded_quote_the_provider_reads_the_live_402_once_when_told_to(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TEMPO_PRIVATE_KEY", KEY)
+    env = {"VW_PROVIDER_KEY": KEY, "TEMPO_PRIVATE_KEY": KEY}
+    unrecorded = MPP | {"max_tokens": 77}  # no recorded quote at 77 tokens
+    assert quoted_amount("openrouter", "openai/gpt-oss-120b", 77) is None
+    asked: list[Any] = []
+
+    def fake(service: Any) -> int | None:
+        asked.append(service)
+        return 12_054
+
+    for access_config, expected, calls in (
+        (unrecorded, 20_000, 0),  # not told to: the per-call limit, and nothing is asked
+        (unrecorded | {"quote_at_start": True}, 12_054, 1),  # told to: the live quote
+        (MPP | {"quote_at_start": True}, 554, 1),  # a recorded quote wins; nothing more is asked
+    ):
+        access, start_nano, _ = build_access(access_config, env, quote_live=fake)
+        access.close()  # type: ignore[attr-defined]
+        assert (start_nano, len(asked)) == (expected * 1_000, calls)
+    # A quote above the per-call limit starts at the limit; an unreadable service leaves the limit.
+    for live, expected in ((99_999, 20_000), (None, 20_000)):
+        access, start_nano, _ = build_access(unrecorded | {"quote_at_start": True}, env, quote_live=lambda _s, v=live: v)
+        access.close()  # type: ignore[attr-defined]
+        assert start_nano == expected * 1_000
+
+
+def test_the_live_quote_takes_the_largest_offer_of_the_providers_intent_and_currency() -> None:
+    from vw_client.mpp_access import UpstreamService
+    from vw_client.provider_cli import live_quote
+
+    def challenge(intent: str, amount: str, currency: str) -> str:
+        request = base64.urlsafe_b64encode(json.dumps({"amount": amount, "currency": currency}).encode()).decode().rstrip("=")
+        return f'Payment id="x", realm="r", method="tempo", intent="{intent}", request="{request}"'
+
+    other = "0x" + "99" * 20
+    headers = [
+        ("www-authenticate", challenge("session", "12054", OUSD)),
+        ("www-authenticate", challenge("session", "13000", other)),  # a currency the provider does not pay in
+        ("www-authenticate", challenge("charge", "50000", OUSD)),  # another intent
+    ]
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(402, headers=headers)
+
+    service = UpstreamService(service="anthropic", url="https://anthropic.mpp.tempo.xyz/v1/messages", model="claude",
+                              intent="session", max_tokens=1024, shape="anthropic", currencies=(OUSD,))  # fmt: skip
+    http = httpx.Client(transport=httpx.MockTransport(handle))
+    assert live_quote(service, http) == 12_054
+    assert "authorization" not in seen[0].headers and json.loads(seen[0].content)["max_tokens"] == 1024  # unpaid
+    down = httpx.Client(transport=httpx.MockTransport(lambda r: (_ for _ in ()).throw(httpx.ConnectError("down"))))
+    assert live_quote(service, down) is None
+
+
 def test_cli_check_reports_config_errors_without_starting(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     path = tmp_path / "provider.json"
     path.write_text(json.dumps(BASE | {"access": {"kind": "openai", "base_url": "https://u.example/v1", "model": "m",

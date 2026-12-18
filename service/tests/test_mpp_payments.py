@@ -158,13 +158,18 @@ def test_a_stock_client_buys_an_answer_from_the_402_alone(shop: Shop) -> None:
         price = int(body["payment"]["amount"])
         echoed = Credential.from_authorization(retry.headers["authorization"]).challenge
         assert echoed.realm == "service.test" and echoed.intent == "charge" and echoed.method == "tempo"
-        # The price is the most the job can cost at current quotes, with the flat fee, plus the margin.
+        # The amount paid is the escrow: the most the job can cost at current bids, with the flat fee. No margin.
         worst = shop.world.relayer.worst_case("arith")
-        assert price == -(-worst * 11_000 // 10_000) and worst > shop.world.backend.flat_fee() >= 0
+        assert price == worst and worst > shop.world.backend.flat_fee() >= 0
         # The payer's transfer is on the chain, to the configured recipient, for exactly that amount.
         assert shop.node.balance(OUSD, RECIPIENT) == price and shop.node.balance(OUSD, shop.payer) == 200_000_000 - price
         payment = body["payment"]
-        assert (payment["status"], payment["product"], payment["payer"], payment["refund"]) == ("delivered", "answer", shop.payer, None)
+        assert (payment["status"], payment["product"], payment["payer"]) == ("delivered", "answer", shop.payer)
+        # It keeps what the job cost at market price; the rest of the escrow is a refund owed (sent by hand here:
+        # this shop does not send refunds).
+        assert payment["cost"]["amount"] == payment["cost"]["charged_by_contract"] == str(body["charged"])
+        assert payment["kept"] == str(body["charged"]) and payment["refund"]["status"] == "owed"
+        assert int(payment["refund"]["amount"]) == price - body["charged"] > 0 and payment["refund"]["to"] == shop.payer
         assert payment["reference"] == shop.node.sent[0] and payment["receipt_id"] == body["receipt_id"]
         # The standard receipt header, naming the same transfer, and our receipt with the payment on it.
         receipt = Receipt.from_payment_receipt(response.headers["payment-receipt"])
@@ -289,12 +294,17 @@ def test_the_unpaid_request_gets_a_standard_challenge_and_nothing_runs(shop: Sho
             offer = problem["offer"]
             assert problem["status"] == 402 and problem["type"].endswith("/payment-required")
             assert (offer["recipient"], offer["currency"], offer["chain_id"], offer["product"]) == (RECIPIENT, OUSD, CHAIN, "answer")
-            assert int(offer["amount"]) == -(-shop.world.relayer.worst_case("arith") * 11_000 // 10_000)
+            assert int(offer["amount"]) == shop.world.relayer.worst_case("arith")
+            # The problem body says the amount is an escrow and what is finally charged.
+            pricing = offer["pricing"]
+            assert pricing["model"] == "market price, no margin" and "escrow" in pricing["amount"]
+            assert "agreed job pays the two low-cost providers only" in pricing["charged"] and pricing["rest"]
             # A request that could not run is refused before any price is asked.
             assert (await plain.post("/v1/answers", json={"prompt": AGREE, "task_class": "nope"})).status_code == 400
             assert (await plain.post("/v1/benchmarks", json=shop.benchmark_body(30) | {"budget_usd": "0"})).status_code == 422
             bench = await plain.post("/v1/benchmarks", json=shop.benchmark_body(30))
             assert bench.status_code == 402 and bench.json()["offer"]["amount"] == str(BENCHMARK_PRICE)
+            assert "pricing" not in bench.json()["offer"]  # a benchmark has a fixed price
         assert shop.jobs() == 0 and shop.benchmark_runs == [] and shop.node.sent == [] and shop.gateway.ledger.listing() == []
 
     run(scenario())
@@ -337,9 +347,12 @@ def test_a_credential_buys_one_job_however_often_and_however_fast_it_is_sent(sho
     run(scenario())
 
 
-def test_the_challenged_price_is_honoured_when_the_price_rises_before_payment(shop: Shop) -> None:
+def test_the_challenged_escrow_is_honoured_and_never_overspent_when_bids_rise_before_payment(shop: Shop) -> None:
+    """The credential is held to its challenge's escrow. A job that would now cost more than that escrow is not
+    run at the service's expense: it fails before any provider is paid, and the whole payment is owed back."""
+
     async def scenario() -> None:
-        old = -(-shop.world.relayer.worst_case("arith") * 11_000 // 10_000)
+        old = shop.world.relayer.worst_case("arith")
 
         async def price_rises(request: httpx.Request) -> httpx.Response | None:
             shop.world.backend.set_flat_fee(shop.world.backend.flat_fee() + 5_000)
@@ -347,10 +360,12 @@ def test_the_challenged_price_is_honoured_when_the_price_rises_before_payment(sh
 
         async with shop.stock_client(price_rises) as client:
             response = await client.post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"})
-        new = -(-shop.world.relayer.worst_case("arith") * 11_000 // 10_000)
+        new = shop.world.relayer.worst_case("arith")
         assert new > old
-        assert response.status_code == 200 and response.json()["payment"]["amount"] == str(old)
-        assert shop.node.balance(OUSD, RECIPIENT) == old
+        payment = response.json()["error"]["payment"]
+        assert response.status_code == 502 and payment["amount"] == str(old) and payment["status"] == "refund_owed"
+        assert payment["refund"]["amount"] == str(old) and payment["cost"]["amount"] == "0"
+        assert shop.node.balance(OUSD, RECIPIENT) == old and shop.jobs() == 0
         async with shop.plain_client() as plain:
             fresh = await plain.post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"})
             assert fresh.json()["offer"]["amount"] == str(new)
@@ -381,7 +396,7 @@ def test_a_credential_is_refused_unless_the_service_signed_its_challenge_and_the
         def lapsed(credential: dict[str, Any]) -> None:
             credential["challenge"]["expires"] = "2020-01-01T00:00:00+00:00"
 
-        true_price = -(-shop.world.relayer.worst_case("arith") * 11_000 // 10_000)
+        true_price = shop.world.relayer.worst_case("arith")
         for change in (cheaper, unknown_hash, lapsed):
             content, authorization = await paid_request(shop, "/v1/answers", body)
             assert Credential.from_authorization(authorization).payload["type"] == "hash"
@@ -430,8 +445,9 @@ def test_no_answer_after_payment_records_a_refund_owed_and_says_so(shop: Shop, c
         payment = body["payment"]
         assert payment["status"] == "refund_owed" and payment["refund"]["status"] == "owed"
         assert payment["refund"]["amount"] == payment["amount"] and payment["refund"]["to"] == shop.payer
-        assert "not automatic" in body["notice"] and "cannot send a transaction" in body["notice"]
+        assert "not automatic" in body["notice"] and "operator sends it by hand" in body["notice"]
         assert payment["amount"] in body["notice"] and payment["status_url"] in body["notice"]
+        assert payment["cost"]["amount"] == "0" and payment["kept"] == "0"
         assert "payment-receipt" in response.headers  # the payment did happen
         async with shop.plain_client() as plain:
             assert (await plain.get(payment["status_url"])).json()["refund"]["status"] == "owed"
@@ -623,7 +639,11 @@ def test_mpp_is_off_until_configured_and_refuses_to_start_half_configured(tmp_pa
     with pytest.raises(ConfigError, match="VW_MPP_RECIPIENT"):
         Settings.from_env(env | {"VW_MPP_RECIPIENT": "0x" + "00" * 20, "VW_MPP_RPC_URL": RPC})
     on = Settings.from_env(env | {"VW_MPP_RECIPIENT": RECIPIENT, "VW_MPP_RPC_URL": RPC, "VW_MPP_CHAIN_ID": "42431"})
-    assert (on.mpp.chain_id, on.mpp.currency.lower(), on.mpp.margin_bps, on.mpp.challenge_seconds) == (CHAIN, OUSD, 1000, 300)
+    assert (on.mpp.chain_id, on.mpp.currency.lower(), on.mpp.challenge_seconds, on.mpp.auto_refund) == (CHAIN, OUSD, 300, False)
+    assert (on.mpp.min_refund, on.mpp.refund_daily_cap) == (100, 50_000_000)
+    # The margin is gone: a deployment that still sets it is told so instead of being priced differently.
+    with pytest.raises(ConfigError, match="VW_MPP_MARGIN_BPS is gone"):
+        Settings.from_env(env | {"VW_MPP_RECIPIENT": RECIPIENT, "VW_MPP_RPC_URL": RPC, "VW_MPP_MARGIN_BPS": "1000"})
     assert RPC not in repr(on)  # an RPC URL may carry an API key
     with pytest.raises(ConfigError, match="MPP_SECRET_KEY"):
         MppGateway.from_env(on.mpp, None, lambda: 0, env)  # type: ignore[arg-type]

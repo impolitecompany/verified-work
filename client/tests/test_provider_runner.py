@@ -273,8 +273,11 @@ def test_the_lineup_generator_refuses_what_the_directory_or_the_quotes_rule_out(
         with pytest.raises(ConfigError, match=message):
             generate(entries, directory, lambda _: None)
     warnings: list[str] = []
-    generate(with_entry(max_tokens=77), directory, warnings.append)
+    generated = generate(with_entry(max_tokens=77), directory, warnings.append)
     assert warnings and "no recorded quote" in warnings[0]
+    # Without a recorded quote the provider is told to read the live 402 at start, not to bid from per_call_max.
+    assert generated["providers"][0]["config"]["access"]["quote_at_start"] is True
+    assert "quote_at_start" not in generate(lineup, directory, lambda _: None)["providers"][0]["config"]["access"]
 
 
 # ---- the session channel store -----------------------------------------------------------------------

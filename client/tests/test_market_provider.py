@@ -105,6 +105,20 @@ def test_bid_is_cost_over_pass_rate_plus_margin_and_never_under_the_floor() -> N
         assert bid.price(task_class) >= bid.floor(task_class)
 
 
+def test_a_class_with_no_call_yet_bids_from_the_calls_seen_in_other_classes() -> None:
+    """The live trusted provider's first job bid 34286 from a per_call_max of 20000 while its upstream call cost
+    12054. One call in any class is evidence of what a call costs in every class: the same request is bought."""
+    policy = BidPolicy(margin_bps=2000, prior_jobs=10, prior_pass_bps=7000)
+    bid = StandingBid(0, initial_cost_nano=20_000 * 1_000, policy=policy)  # 34286 is ungrossed: no fee
+    assert bid.price("arith") == bid.price("trace") == 34_286  # the live first bid, from the per-call limit
+    bid.observe_cost("arith", 12_054 * 1_000)
+    assert bid.mean_cost_nano("trace") == bid.mean_cost_nano("arith") == 12_054 * 1_000
+    assert bid.price("trace") == bid.price("arith") < 20_700  # down at once, in every class
+    bid.observe_cost("trace", 10_000 * 1_000)
+    assert bid.mean_cost_nano("trace") == 10_000 * 1_000  # a class's own calls win once it has some
+    assert bid.mean_cost_nano("string") == 11_027 * 1_000  # a class with none takes the pooled mean
+
+
 def test_bid_with_no_margin_sits_exactly_on_the_floor_and_the_window_forgets() -> None:
     bid = StandingBid(200, 100_000, BidPolicy(margin_bps=0, window=5, prior_jobs=1))
     assert bid.price("c") == bid.floor("c")
