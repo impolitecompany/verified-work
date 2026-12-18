@@ -197,7 +197,7 @@ def create_app(
         version=__version__,
     )  # fmt: skip
 
-    app = FastAPI(title="Verified work market API", version=__version__)
+    app = FastAPI(title="Impolite API", version=__version__)
     app.state.settings = settings
     app.state.store = store
     app.state.pipeline = pipeline

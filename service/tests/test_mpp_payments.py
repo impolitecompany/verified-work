@@ -595,6 +595,9 @@ def test_the_discovery_document_passes_the_directory_validator_and_matches_the_c
             assert served.headers["cache-control"] == "public, max-age=60"
             assert validate(document) == []  # pympp's validator: structure, 402 responses, request bodies
             assert document["openapi"].startswith("3.1") and document["x-service-info"]["categories"] == ["ai", "compute"]
+            # The directory links the listing to these: the brand's name and its documentation site.
+            assert document["info"]["title"] == "Impolite API"
+            assert document["x-service-info"]["docs"]["homepage"] == "https://impolite.io/docs/"
             for path, product, status in (("/v1/answers", "answer", "200"), ("/v1/benchmarks", "benchmark", "202")):
                 operation = document["paths"][path]["post"]
                 (offer,) = operation["x-payment-info"]["offers"]

@@ -17,7 +17,7 @@ from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 
-HOMEPAGE = "https://github.com/impolitecompany/verified-work"
+HOMEPAGE = "https://impolite.io/docs/"
 LLMS = "https://github.com/impolitecompany/verified-work/blob/main/service/README.md"
 CACHE_SECONDS = 60  # prices in the document follow the providers' quotes, so it is rebuilt at most this often
 
