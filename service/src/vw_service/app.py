@@ -15,7 +15,7 @@ from typing import Annotated, Any, TypeVar
 from fastapi import BackgroundTasks, Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -23,6 +23,7 @@ from vw_client.canonical import canonical
 
 from . import __version__
 from .accounts import Accounts, add_account_routes
+from .answer_jobs import AnswerJobs, Outcome
 from .benchmarks import ACCESS_TOKEN_PREFIX, BenchmarkSetup, add_benchmark_routes, data_cipher_from_env, setup_from_env
 from .billing import Billing, Hold
 from .checked import CheckedRun, MarketRunner, PipelineRunner, Runner
@@ -229,6 +230,9 @@ def create_app(
     shadow_queue = ShadowQueue(settings.shadow)
     app.state.billing, app.state.accounts, app.state.shadows, app.state.shadow_queue = billing, accounts, shadows, shadow_queue
     app.state.mailer = mailer
+    # Answers wait for their job at most `answer_wait_seconds`, then answer 202 with a URL to poll.
+    answer_jobs = AnswerJobs(store, billing, settings.answer_wait_seconds)
+    app.state.answer_jobs = answer_jobs
     gas = settings.billing.gas_nano_per_job
 
     def runner_for() -> Runner:
@@ -407,11 +411,11 @@ def create_app(
             "billed": report.billed,
         }
 
-    def log_job(request: Request, report: JobReport, key_id: int | None) -> None:
+    def log_job(request_id: str, report: JobReport, key_id: int | None) -> None:
         log(
             logger,
             "job",
-            request_id=_request_id(request),
+            request_id=request_id,
             receipt_id=report.receipt_id,
             job_id=report.job_id,
             key_id=key_id,
@@ -421,37 +425,30 @@ def create_app(
             model_cost_nano=report.model_cost_nano,
         )
 
-    def run_billed(key: KeyRow, prompt: str, task_class: str | None, kind: str = "answer") -> tuple[CheckedRun, Hold]:
-        """One job billed per job: held, run through the service's checked path, then kept or given back."""
+    def start_billed(
+        key: KeyRow, prompt: str, task_class: str | None, kind: str = "answer"
+    ) -> tuple[Hold, Callable[[], CheckedRun]]:
+        """One job billed per job, before it runs: checked and held. Returns the hold and the job to run; the
+        answer job that runs it keeps the hold or gives it back with the result (answer_jobs.py)."""
         job_runner = runner_for()
         prepared, resolved = job_runner.prepare(prompt, task_class, key.id)
-        holder: dict[str, Hold] = {}
+        hold = billing.hold(key, resolved, kind)
 
         def run() -> CheckedRun:
-            return job_runner.run(prepared, prompt, resolved, key.id, kind=kind, origin=origin_for(key, holder["hold"]))
+            return job_runner.run(prepared, prompt, resolved, key.id, kind=kind, origin=origin_for(key, hold))
 
-        hold = billing.hold(key, resolved, kind)
-        holder["hold"] = hold
-        try:
-            result = run()
-        except BaseException:
-            billing.release(hold)
-            raise
-        if result.completed:
-            billing.record(hold, result.receipt_id, result.decided_by, result.cost)
-        else:
-            billing.release(hold)
-        return result, hold
+        return hold, run
 
     def metered(body: dict[str, Any], run: CheckedRun, hold: Hold) -> dict[str, Any]:
-        """The customer's view of a job billed per job: what it was charged, never what it cost to run."""
+        """The customer's view of a job billed per job: what it was charged, never what it cost to run. Built
+        before the hold is settled, so the balance shown counts a hold that is to be given back as given back."""
         price = hold.price if run.completed else 0
         shown = {k: v for k, v in body.items() if k not in ("fee", "flat_fee", "model_cost_usd", "baseline")}
         shown["providers"] = [{k: v for k, v in line.items() if k not in ("paid", "charged")} for line in body.get("providers", [])]
         current = store.get_key(hold.key_id)
         return shown | {
             "charged": price, "price": hold.price, "pricing": "per_job", "decided_by": run.decided_by,
-            "balance": current.balance_micro if current else None,
+            "balance": current.balance_micro + (0 if run.completed else hold.price) if current else None,
         }
 
     def start_session(account_id: int) -> tuple[Callable[[Any], None], dict[str, Any]]:
@@ -523,7 +520,7 @@ def create_app(
             app, settings=settings, store=store, runtime=market, limit_ip=limit_ip, optional_key=optional_key,
             check_prompt=check_prompt, take_trial_runs=take_trial_runs, request_id=_request_id,
             benchmark_info=benchmark_info, gateway=gateway, paid_operations=paid_operations,
-            billed=run_billed if settings.billing.per_job else None, metered=metered,
+            billed=start_billed if settings.billing.per_job else None, metered=metered, answer_jobs=answer_jobs,
         )  # fmt: skip
 
     @app.get("/healthz")
@@ -586,35 +583,60 @@ def create_app(
             ],
         }
 
-    @route("post", "/v1/answers")
-    def answers(request: Request, body: AnswerRequest, key: Key) -> dict[str, Any]:
+    @app.get("/v1/answers/{answer_id}", responses={202: {"description": "The job is still running"}})
+    def poll_answer(answer_id: str, key: MaybeKey) -> Response:
+        """An answer that was still running when its request answered 202: 202 again while it runs, then the
+        status and body the request would have returned. A job sent with an API key is shown only to a key of
+        the same account; one sent without (a trial, a caller-signed or an MPP-paid job) to whoever has its id."""
+        row = answer_jobs.get(answer_id)
+        if row is None or (row.key_id is not None and (key is None or row.key_id not in store.account_key_ids(key.id))):
+            raise ApiError(404, "not_found", "no such answer job")
+        return answer_jobs.response(row)
+
+    @route("post", "/v1/answers", responses={202: {"description": "Still running: poll `poll_url`"}})
+    def answers(request: Request, body: AnswerRequest, key: Key) -> Response:
         check_prompt(body.prompt)
+        request_id = _request_id(request)
         if settings.billing.per_job:
-            run, hold = run_billed(key, body.prompt, body.task_class)
-            log_job(request, run.raw, key.id)
-            return metered(answer_body(run.raw), run, hold)
+            hold, run_job = start_billed(key, body.prompt, body.task_class)
+
+            def billed_work() -> Outcome:
+                run = run_job()
+                log_job(request_id, run.raw, key.id)
+                return Outcome(200, metered(answer_body(run.raw), run, hold), run=run)
+
+            return answer_jobs.submit(route="answers", key_id=key.id, work=billed_work, hold=hold, request_id=request_id)
         pipeline.task_class_for(body.task_class)
         calls = pipeline.begin(body.prompt, key.id)
-        # The only route whose jobs add to the shared selection statistics.
-        report = pipeline.run(calls, task_class=body.task_class, max_price=body.max_price, key_id=key.id, train=True)
-        log_job(request, report, key.id)
-        return answer_body(report)
 
-    @route("post", "/v1/try")
-    def try_it(request: Request, body: AnswerRequest, subject: IpSubject) -> dict[str, Any]:
+        def work() -> Outcome:
+            # The only route whose jobs add to the shared selection statistics.
+            report = pipeline.run(calls, task_class=body.task_class, max_price=body.max_price, key_id=key.id, train=True)
+            log_job(request_id, report, key.id)
+            return Outcome(200, answer_body(report))
+
+        return answer_jobs.submit(route="answers", key_id=key.id, work=work, request_id=request_id)
+
+    @route("post", "/v1/try", responses={202: {"description": "Still running: poll `poll_url`"}})
+    def try_it(request: Request, body: AnswerRequest, subject: IpSubject) -> Response:
         check_prompt(body.prompt)
-        with pipeline.lock:
-            trial_budget_or_429()
-            pipeline.task_class_for(body.task_class)
-            calls = pipeline.begin(body.prompt)  # an unanswerable prompt does not use up a trial run
-            pipeline.budget_for(body.max_price)
-            runs_left = take_trial_runs(subject)
-            try:
-                report = pipeline.run(calls, task_class=body.task_class, max_price=body.max_price, key_id=None)
-            finally:
-                pipeline.book_trial_spend(calls)
-        log_job(request, report, None)
-        return answer_body(report) | {"trial": {"runs_left_today": runs_left}}
+        request_id = _request_id(request)
+
+        def work() -> Outcome:
+            with pipeline.lock:
+                trial_budget_or_429()
+                pipeline.task_class_for(body.task_class)
+                calls = pipeline.begin(body.prompt)  # an unanswerable prompt does not use up a trial run
+                pipeline.budget_for(body.max_price)
+                runs_left = take_trial_runs(subject)
+                try:
+                    report = pipeline.run(calls, task_class=body.task_class, max_price=body.max_price, key_id=None)
+                finally:
+                    pipeline.book_trial_spend(calls)
+            log_job(request_id, report, None)
+            return Outcome(200, answer_body(report) | {"trial": {"runs_left_today": runs_left}})
+
+        return answer_jobs.submit(route="try", key_id=None, work=work, request_id=request_id)
 
     @route("post", "/v1/evaluations", status_code=202)
     def create_evaluation(

@@ -95,3 +95,47 @@ def test_a_shadow_job_runs_as_a_settled_market_job(world: Market) -> None:
     assert done["receipt_id"] and done["settlement_ref"] and done["decided_by"] == "trusted"
     row = costs(world)[0]
     assert row["kind"] == "shadow" and row["settlement_ref"] == done["settlement_ref"] and row["model_nano"] > 0
+
+
+def test_an_escalated_market_job_past_the_deadline_is_polled_and_billed_once(tmp_path: Path) -> None:
+    """The trusted provider takes longer than the wait: the request answers 202, the job runs on and settles,
+    and the poll returns the body the request would have returned. One price, however often it is polled."""
+    import threading
+
+    with running_market(tmp_path, specs(), task_classes=("arith", "trace")) as market:
+        settings = replace(
+            market.settings, answer_wait_seconds=0.3, billing=BillingSettings(mode="per_job", job_price_micro=PRICE)
+        )
+        client = TestClient(create_app(
+            settings, market=MarketRuntime(market.relayer, market.caller), store=market.store,
+            data_cipher=TokenCipher(bytes(range(32))), benchmark=None,
+        ))  # fmt: skip
+        gate, access = threading.Event(), market.providers["top"].access
+        answer = access.answer
+
+        def slow(prompt: str, task_class: str) -> Any:
+            assert gate.wait(30)
+            return answer(prompt, task_class)
+
+        access.answer = slow  # type: ignore[method-assign]
+        key_id, raw = market.store.create_key("customer")
+        market.store.credit(key_id, 1_000_000, "test", funding="paid")
+        auth = {"Authorization": f"Bearer {raw}"}
+        pending = client.post("/v1/answers", json={"prompt": SPLIT_MID_WRONG, "task_class": "arith"}, headers=auth)
+        assert pending.status_code == 202, pending.text
+        url = pending.json()["poll_url"]
+        assert client.get(url, headers=auth).status_code == 202
+        assert market.store.balance(key_id) == 1_000_000 - PRICE and costs(market) == []
+        gate.set()
+        deadline = time.monotonic() + 30
+        while (done := client.get(url, headers=auth)).status_code == 202 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert done.status_code == 200, done.text
+        body = done.json()
+        assert body["answer"] == "42" and body["decided_by"] == "trusted" and body["charged"] == PRICE
+        assert client.get(url, headers=auth).json() == body
+        assert market.store.balance(key_id) == 1_000_000 - PRICE
+        assert [row["receipt_id"] for row in costs(market)] == [body["receipt_id"]]
+        # Anybody else's key cannot read it.
+        _, other = market.store.create_key("someone else")
+        assert client.get(url, headers={"Authorization": f"Bearer {other}"}).status_code == 404

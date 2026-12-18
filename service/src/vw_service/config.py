@@ -19,6 +19,7 @@ from typing import Any
 from vw_client.model import MAX_FEE_BPS, all_in
 
 from .db import POSTGRES_SCHEMES, SQLITE_SCHEME
+from .safe_http import LocalEndpoints
 
 MICRO = 1_000_000
 NANO = 1_000_000_000
@@ -152,6 +153,8 @@ class MarketConfig:
     cross_family: bool = True
     ladder: bool = True
     allow_loopback_http: bool = False
+    # Exact http://127.0.0.1:PORT[/path] URLs of the operator's own providers in the same task (a sidecar).
+    local_provider_endpoints: tuple[str, ...] = ()
     flush_inline: bool = True
     reveal_window: int = 120
     max_fee_bps: int = 200
@@ -211,6 +214,10 @@ class MarketConfig:
                 raise ConfigError("VW_MARKET_STUCK_SECONDS, VW_MARKET_SEND_SECONDS or VW_MARKET_SEND_ATTEMPTS out of range")
             if not (self.relayer_kms_key or self.relayer_key_env):
                 raise ConfigError("VW_MARKET_SEND needs a relayer key: VW_MARKET_RELAYER_KMS_KEY or VW_MARKET_RELAYER_KEY")
+        try:
+            LocalEndpoints(self.local_provider_endpoints)
+        except ValueError as error:
+            raise ConfigError(f"VW_MARKET_LOCAL_PROVIDER_ENDPOINTS: {error}") from None
         if self.backend not in MARKET_BACKENDS:
             raise ConfigError(f"VW_MARKET_BACKEND must be one of {MARKET_BACKENDS}")
         for name, value in (("VW_MARKET_SETTLEMENT_ADDRESS", self.settlement_address), ("VW_MARKET_TOKEN", self.token)):
@@ -255,6 +262,7 @@ class BenchmarkSettings:
 
 
 BILLING_MODES = ("contract", "per_job")
+MAX_ANSWER_WAIT_SECONDS = 29
 MAILERS = ("none", "log", "http", "ses")
 
 
@@ -316,6 +324,8 @@ class SignupSettings:
     per_ip_per_day: int = 5  # signup requests per address per UTC day
     daily_trial_grant_micro: int = 500_000_000  # trial credit all new accounts together may get per UTC day
     daily_trial_spend_micro: int = 100_000_000  # trial credit all accounts together may spend per UTC day
+    # Trial credit all accounts together may spend over the deployment's whole life, holds included; None: no cap.
+    total_trial_spend_micro: int | None = None
     keys_per_account: int = 20  # active keys one account may hold
     session_seconds: int = 7 * 86_400  # how long a browser session lasts
     denylist_path: str = ""  # one blocked domain per line; empty: the list shipped with the package
@@ -346,6 +356,8 @@ class SignupSettings:
             raise ConfigError("VW_MAILER=ses needs VW_MAIL_FROM, an address on a domain verified in SES")
         if self.trial_credit_micro < 0 or self.daily_trial_grant_micro < 0 or self.daily_trial_spend_micro < 0:
             raise ConfigError("trial credit settings must not be negative")
+        if self.total_trial_spend_micro is not None and self.total_trial_spend_micro < 0:
+            raise ConfigError("VW_TRIAL_CREDIT_TOTAL_SPEND_USD must not be negative (leave it empty for no lifetime cap)")
         if self.link_seconds < 60 or self.per_ip_per_day < 1 or self.keys_per_account < 1 or self.session_seconds < 60:
             raise ConfigError("VW_SIGNUP_LINK_SECONDS (at least 60), VW_SIGNUPS_PER_IP_PER_DAY or VW_KEYS_PER_ACCOUNT out of range")
         if not self.public_url.startswith(("https://", "http://")):
@@ -415,6 +427,9 @@ class Settings:
     max_prompt_chars: int = 4000
     max_expected_chars: int = 500
     max_body_bytes: int = 512 * 1024
+    # How long POST /v1/answers and /v1/try wait for their job before answering 202 with a URL to poll. A
+    # proxy in front of the service cuts requests off (AWS API Gateway at 30 seconds), so this stays below.
+    answer_wait_seconds: float = 25.0
     eval_max_items: int = 50
     trial_eval_max_items: int = 5  # an unkeyed upload uses one trial run per item
     # The task classes callers may name. The operator sets them; the first is the default.
@@ -494,6 +509,11 @@ class Settings:
         for name in positive:
             if getattr(self, name) <= 0:
                 raise ConfigError(f"{name} must be positive")
+        if not 0 < self.answer_wait_seconds <= MAX_ANSWER_WAIT_SECONDS:
+            raise ConfigError(
+                f"VW_ANSWER_WAIT_SECONDS must be above 0 and at most {MAX_ANSWER_WAIT_SECONDS}: a gateway in front of "
+                "the service (AWS API Gateway) cuts requests off at 30 seconds"
+            )
 
     @property
     def database(self) -> str:
@@ -518,6 +538,7 @@ class Settings:
             trial_daily_spend_cap_nano=usd_to_nano(env.get("VW_TRIAL_DAILY_SPEND_CAP_USD", "1.00")),
             max_prompt_chars=_int(env, "VW_MAX_PROMPT_CHARS", cls.max_prompt_chars),
             max_body_bytes=_int(env, "VW_MAX_BODY_BYTES", cls.max_body_bytes),
+            answer_wait_seconds=_seconds(env, "VW_ANSWER_WAIT_SECONDS", cls.answer_wait_seconds),
             eval_max_items=_int(env, "VW_EVAL_MAX_ITEMS", cls.eval_max_items),
             trial_eval_max_items=_int(env, "VW_TRIAL_EVAL_MAX_ITEMS", cls.trial_eval_max_items),
             task_classes=_list(env.get("VW_TASK_CLASSES", "")) or cls.task_classes,
@@ -579,6 +600,7 @@ class Settings:
                 per_ip_per_day=_int(env, "VW_SIGNUPS_PER_IP_PER_DAY", SignupSettings.per_ip_per_day),
                 daily_trial_grant_micro=usd_to_micro(env.get("VW_TRIAL_CREDIT_DAILY_GRANT_USD", "500")),
                 daily_trial_spend_micro=usd_to_micro(env.get("VW_TRIAL_CREDIT_DAILY_SPEND_USD", "100")),
+                total_trial_spend_micro=_optional_usd(env, "VW_TRIAL_CREDIT_TOTAL_SPEND_USD"),
                 keys_per_account=_int(env, "VW_KEYS_PER_ACCOUNT", SignupSettings.keys_per_account),
                 session_seconds=_int(env, "VW_SESSION_SECONDS", SignupSettings.session_seconds),
                 denylist_path=env.get("VW_SIGNUP_DENYLIST_FILE", "").strip(),
@@ -648,6 +670,7 @@ def _market_from_env(env: Mapping[str, str]) -> MarketConfig:
         cross_family=env.get("VW_MARKET_CROSS_FAMILY", "1").strip().lower() not in ("0", "false", "no", "off"),
         ladder=env.get("VW_MARKET_LADDER", "1").strip().lower() not in ("0", "false", "no", "off"),
         allow_loopback_http=_flag(env, "VW_MARKET_ALLOW_LOOPBACK_HTTP"),
+        local_provider_endpoints=_list(env.get("VW_MARKET_LOCAL_PROVIDER_ENDPOINTS", "")),
         flush_inline=env.get("VW_MARKET_FLUSH_INLINE", "1").strip().lower() not in ("0", "false", "no", "off"),
         reveal_window=_int(env, "VW_MARKET_REVEAL_WINDOW", 120),
         max_fee_bps=_int(env, "VW_MARKET_MAX_FEE_BPS", 200),
@@ -729,6 +752,23 @@ def _int(env: Mapping[str, str], name: str, default: int) -> int:
         return int(raw)
     except ValueError:
         raise ConfigError(f"{name} must be an integer, got {raw!r}") from None
+
+
+def _optional_usd(env: Mapping[str, str], name: str) -> int | None:
+    """Micro-dollars, or None when the variable is empty or unset."""
+    raw = env.get(name, "").strip()
+    return None if not raw else usd_to_micro(raw)
+
+
+def _seconds(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(Decimal(raw))
+    except InvalidOperation:
+        raise ConfigError(f"{name} must be a number of seconds, got {raw!r}") from None
+    return value
 
 
 def _flag(env: Mapping[str, str], name: str) -> bool:

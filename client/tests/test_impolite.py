@@ -37,6 +37,51 @@ def test_answer_returns_the_body_and_raises_a_service_error() -> None:
     assert caught.value.status == 402 and caught.value.code == "credit_exhausted"
 
 
+class Replies:
+    """Answers each request with the next scripted (status, body)."""
+
+    def __init__(self, *replies: tuple[int, object]) -> None:
+        self.replies: list[tuple[int, object]] = list(replies)
+        self.requests: list[tuple[str, str]] = []
+
+    def __call__(self, method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float) -> tuple[int, bytes]:
+        self.requests.append((method, url))
+        status, reply = self.replies.pop(0)
+        return status, json.dumps(reply).encode()
+
+
+PENDING = {"id": "ans_1", "status": "pending", "poll_url": "/v1/answers/ans_1", "retry_after": 2}
+
+
+def test_answer_follows_a_202_by_polling_until_the_answer_is_there() -> None:
+    slept: list[float] = []
+    transport = Replies(
+        (202, PENDING), (202, PENDING), (429, {"error": {"code": "rate_limited", "message": "m"}}),
+        (504, {"message": "Endpoint request timed out"}), (200, {"answer": "4", "charged": 20000}),
+    )  # fmt: skip
+    client = Impolite("vwk_x", "https://svc.test", transport=transport, sleep=slept.append, poll_seconds=0.5)
+    assert client.answer("2+2") == {"answer": "4", "charged": 20000}
+    assert transport.requests == [("POST", "https://svc.test/v1/answers")] + [("GET", "https://svc.test/v1/answers/ans_1")] * 4
+    assert slept == [2.0] * 4  # the service's Retry-After, above the SDK's own interval
+
+
+def test_a_polled_job_that_failed_raises_its_own_error() -> None:
+    transport = Replies((202, PENDING), (503, {"error": {"code": "job_interrupted", "message": "m"}}))
+    client = Impolite("vwk_x", "https://svc.test", transport=transport, sleep=lambda _: None)
+    with pytest.raises(ServiceError) as caught:
+        client.answer("2+2")
+    assert (caught.value.status, caught.value.code) == (503, "job_interrupted")
+
+
+def test_answer_gives_up_after_its_total_timeout_and_names_the_poll_url() -> None:
+    transport = Replies(*[(202, PENDING)] * 10)
+    client = Impolite("vwk_x", "https://svc.test", transport=transport, sleep=lambda _: None)
+    with pytest.raises(ServiceError) as caught:
+        client.answer("2+2", timeout=1.0)  # less than one Retry-After
+    assert caught.value.code == "answer_pending" and "/v1/answers/ans_1" in caught.value.message
+    assert transport.requests == [("POST", "https://svc.test/v1/answers")]
+
+
 def test_shadow_is_fire_and_forget_and_never_raises() -> None:
     transport = Scripted(500, {"error": {"code": "internal_error", "message": "x"}})
     client = Impolite("vwk_x", "https://svc.test", transport=transport)

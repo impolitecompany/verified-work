@@ -7,6 +7,7 @@ connection would go, so these tests show both what is refused and which address 
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -17,11 +18,11 @@ from vw_client.bids import StandingBid
 from vw_client.provider_server import ProviderNode, RecordedAccess, create_provider_app
 from vw_client.settlement_backend import MemorySettlement
 
-from vw_service.config import MarketConfig, Settings
+from vw_service.config import ConfigError, MarketConfig, Settings
 from vw_service.errors import ApiError
 from vw_service.market_store import MarketStore
 from vw_service.relayer import MarketSettings, Relayer
-from vw_service.safe_http import EndpointRefused, GuardedTransport, guarded_client, is_public, vet
+from vw_service.safe_http import EndpointRefused, GuardedTransport, LocalEndpoints, guarded_client, is_public, vet
 from vw_service.store import Store
 
 PUBLIC = "93.184.216.34"
@@ -257,3 +258,102 @@ def test_rebinding_between_registration_and_use_is_refused_on_every_kind_of_call
         assert failed.value.code == "unreachable", name
     assert world.relayer._quote(row, "arith") is None
     assert len(world.network.requests) == before  # nothing left the guard after the rebind
+
+
+# ---- the operator's own local providers (VW_MARKET_LOCAL_PROVIDER_ENDPOINTS) ----------------------
+
+
+def test_only_literal_loopback_addresses_with_an_explicit_port_can_be_listed() -> None:
+    LocalEndpoints(["http://127.0.0.1:9001", "http://127.0.0.1:9000/p1", "http://[::1]:9002"])
+    for bad in (
+        "http://localhost:9001", "https://127.0.0.1:9001", "http://127.0.0.1", "http://127.0.0.1:0",
+        "http://10.0.0.5:9001", "http://169.254.169.254:80", "http://provider.example.com:9001",
+        "http://127.0.0.1:9001/", "http://127.0.0.1:9001/p1/", "http://127.0.0.1:9001/a/../b", "http://u@127.0.0.1:9001",
+        "http://127.0.0.1:9001?x=1", "http://127.0.0.1:9001#f", "http://127.1:9001", "http://[::ffff:127.0.0.1]:9001", "",
+    ):  # fmt: skip
+        with pytest.raises(ValueError):
+            LocalEndpoints([bad])
+    with pytest.raises(ConfigError):
+        MarketConfig(settlement_address="0x" + "11" * 20, backend="memory", local_provider_endpoints=("http://localhost:9001",))
+
+
+def test_a_listed_local_endpoint_is_matched_exactly_at_registration_and_on_every_call() -> None:
+    local = LocalEndpoints(["http://127.0.0.1:9001", "http://127.0.0.1:9000/p1"])
+    assert local.registered("http://127.0.0.1:9001") and local.registered("http://127.0.0.1:9000/p1")
+    for other in (
+        "http://127.0.0.1:9002", "http://127.0.0.1:9001/x", "http://127.0.0.1:9001/", "http://localhost:9001",
+        "http://127.0.0.1:9000", "http://127.0.0.1:9000/p2", "http://127.0.0.1:9000/p1/v1/quote", "http://127.0.0.2:9001",
+        "https://127.0.0.1:9001",
+    ):  # fmt: skip
+        assert not local.registered(other), other
+    assert vet("http://127.0.0.1:9001/v1/quote", False, None, local) is None
+    assert vet("http://127.0.0.1:9000/p1/v1/commit", False, None, local) is None
+    for refused in (
+        "http://127.0.0.1:9001", "http://127.0.0.1:9002/v1/quote", "http://127.0.0.1:9001/x/v1/quote",
+        "http://127.0.0.1:9001/v1/quote/x", "http://127.0.0.1:9001/v1/../admin", "http://127.0.0.1:9001/admin",
+        "http://localhost:9001/v1/quote", "http://127.0.0.1:9000/p1x/v1/quote", "http://127.0.0.1:9000/v1/quote",
+        "http://127.0.0.1:9001/v1/quote?x=1", "http://[::1]:9001/v1/quote",
+    ):  # fmt: skip
+        with pytest.raises(EndpointRefused):
+            vet(refused, False, None, local)
+
+
+def test_a_listed_local_endpoint_is_called_directly_and_its_redirects_are_not_followed() -> None:
+    network = Network()
+    network.reply = httpx.Response(302, headers={"Location": "http://127.0.0.1:9002/v1/quote"})
+    client = guarded_client(inner=httpx.MockTransport(network), local=LocalEndpoints(["http://127.0.0.1:9001"]))
+    response = client.post("http://127.0.0.1:9001/v1/quote", json={})
+    assert response.status_code == 302 and [str(r.url) for r in network.requests] == ["http://127.0.0.1:9001/v1/quote"]
+    with pytest.raises(EndpointRefused):  # where the redirect pointed is refused when asked for directly
+        client.post("http://127.0.0.1:9002/v1/quote", json={})
+    assert len(network.requests) == 1
+
+
+def test_the_relayer_registers_and_calls_listed_local_providers_and_refuses_every_other_loopback(tmp_path: Path) -> None:
+    from market_harness import running_market
+    from test_market_api import AGREE, specs
+
+    with running_market(tmp_path, specs(), register=False) as market:
+        endpoints = {name: provider.endpoint for name, provider in market.providers.items()}
+        listed = tuple(endpoints[name] for name in ("a", "b", "mid", "top"))
+        relayer = Relayer(
+            settings=market.settings, store=market.store, market_store=market.market_store, backend=market.backend,
+            market=replace(market.relayer.market, allow_loopback_http=False, local_provider_endpoints=listed),
+            rng=random.Random(0), clock=market.clock,
+        )  # fmt: skip
+        try:
+            for name in ("a", "b", "mid", "top"):
+                market.clock.advance(1)
+                node = market.providers[name].node
+                assert relayer.register(node.registration(endpoints[name])).status == "approved"
+            c = market.providers["c"]
+            port = endpoints["c"].rsplit(":", 1)[1]
+            for unlisted in (
+                endpoints["c"], f"http://localhost:{port}", endpoints["a"] + "/other", endpoints["a"] + "/",
+                endpoints["a"].replace("127.0.0.1", "localhost"),
+            ):  # fmt: skip
+                market.clock.advance(1)
+                with pytest.raises(ApiError) as refused:
+                    relayer.register(c.node.registration(unlisted))
+                assert refused.value.code == "endpoint_unusable", unlisted
+            result = relayer.answer_custodial(
+                market.caller, AGREE, "arith", relayer.worst_case("arith"), key_id=None, origin="operator"
+            )
+            assert result.answer == "42" and result.status == "agreed"
+
+            # Every call is checked again: a provider whose endpoint is no longer listed is not called.
+            narrower = Relayer(
+                settings=market.settings, store=market.store, market_store=market.market_store, backend=market.backend,
+                market=replace(relayer.market, local_provider_endpoints=listed[1:]), rng=random.Random(0), clock=market.clock,
+            )  # fmt: skip
+            try:
+                row = next(row for row in narrower.db.providers("approved") if row.endpoint == endpoints["a"])
+                assert narrower._quote(row, "arith") is None
+                calls_before = market.providers["a"].access.calls
+                with pytest.raises(EndpointRefused):
+                    narrower._http.get(endpoints["a"] + "/v1/provider")
+                assert market.providers["a"].access.calls == calls_before
+            finally:
+                narrower.close()
+        finally:
+            relayer.close()

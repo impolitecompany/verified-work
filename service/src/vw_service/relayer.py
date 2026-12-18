@@ -77,7 +77,7 @@ from .config import Settings
 from .db import Connection
 from .errors import ApiError
 from .market_store import POSTED_BUILT, POSTED_DONE, MarketStore, ProviderRow, QueuedJob
-from .safe_http import EndpointRefused, Resolver, guarded_client, vet
+from .safe_http import EndpointRefused, LocalEndpoints, Resolver, guarded_client, vet
 from .selection_state import shared_state
 from .store import Store
 
@@ -105,6 +105,9 @@ class MarketSettings:
     ladder: bool = True  # name a mid provider (the contract's middle rung) when one is available
     auto_approve: bool = False  # False: a registration waits for the operator
     allow_loopback_http: bool = False  # tests and local runs only
+    # The operator's own providers on plain http at a loopback address (a sidecar), listed exactly
+    # (VW_MARKET_LOCAL_PROVIDER_ENDPOINTS). Only these may be plain-http loopback when the setting above is off.
+    local_provider_endpoints: tuple[str, ...] = ()
     registration_max_age: int = 600
     top_trusted: Address | None = None  # which trusted provider is the last rung; None: the dearest
     middle: Address | None = None  # which mid-role provider is the middle rung; None: the cheapest
@@ -186,10 +189,15 @@ ENDPOINT_UNUSABLE = (
 )
 
 
-def endpoint_allowed(endpoint: str, allow_loopback_http: bool, resolver: Resolver | None = None) -> bool:
+def endpoint_allowed(
+    endpoint: str, allow_loopback_http: bool, resolver: Resolver | None = None, local: LocalEndpoints | None = None
+) -> bool:
     """A provider endpoint must be an https URL whose host resolves only to public addresses (see
-    `safe_http`). This is the check at registration; the same check runs again, with the connection
-    pinned to the checked address, on every request the relayer makes."""
+    `safe_http`), or exactly one of the operator's listed local endpoints. This is the check at
+    registration; the same check runs again, with the connection pinned to the checked address, on every
+    request the relayer makes."""
+    if local and local.registered(endpoint):
+        return True
     try:
         parts = urlsplit(endpoint)
     except ValueError:
@@ -226,9 +234,11 @@ class Relayer:
         # Every call to a provider endpoint goes through this client and no other: each request is
         # vetted and pinned (safe_http). `resolver` and `transport` exist for tests.
         self._resolver = resolver
+        self._local = LocalEndpoints(market.local_provider_endpoints)
         self._http = guarded_client(
-            allow_loopback=market.allow_loopback_http, resolver=resolver, inner=transport, timeout=market.provider_timeout
-        )
+            allow_loopback=market.allow_loopback_http, resolver=resolver, inner=transport, timeout=market.provider_timeout,
+            local=self._local,
+        )  # fmt: skip
         self._rng = rng or random.SystemRandom()
         self._clock = clock or backend.now
         self._lock = threading.Lock()  # selection and admission
@@ -282,7 +292,7 @@ class Relayer:
         # One answer for every way the endpoint can fail, so that registering cannot be used to learn
         # what is reachable from this service.
         unusable = ApiError(400, "endpoint_unusable", ENDPOINT_UNUSABLE)
-        if not endpoint_allowed(registration.endpoint, self.market.allow_loopback_http, self._resolver):
+        if not endpoint_allowed(registration.endpoint, self.market.allow_loopback_http, self._resolver, self._local):
             raise unusable
         unknown = [c for c in registration.task_classes if c not in self.settings.task_classes]
         if unknown or not registration.task_classes:

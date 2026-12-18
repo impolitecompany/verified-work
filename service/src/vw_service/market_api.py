@@ -36,6 +36,7 @@ from vw_client.settlement_backend import (
 from vw_client.signers import SignerError, distinct_roles, signer_for
 
 from . import __version__
+from .answer_jobs import AnswerJobs, Outcome, outcome_of
 from .config import TASK_CLASS_PATTERN, ConfigError, MarketConfig, Settings, public_pricing
 from .discovery import PaymentInfo
 from .errors import ApiError
@@ -150,6 +151,7 @@ def market_settings(config: MarketConfig) -> MarketSettings:
         ladder=config.ladder,
         auto_approve=config.auto_approve,
         allow_loopback_http=config.allow_loopback_http,
+        local_provider_endpoints=config.local_provider_endpoints,
         operator_callers=frozenset(from_hex(caller, 20) for caller in config.operator_callers),
         flush_inline=config.flush_inline,
         post_margin=config.post_margin,
@@ -236,9 +238,13 @@ def add_market_routes(
     paid_operations: dict[str, PaymentInfo] | None = None,
     billed: Callable[..., Any] | None = None,
     metered: Callable[..., dict[str, Any]] | None = None,
+    answer_jobs: AnswerJobs | None = None,
 ) -> None:
-    """`billed`, when keyed jobs are billed per job: runs one through the same custodial path, held and
-    recorded by billing.py; `metered` shapes its answer for the customer."""
+    """`billed`, when keyed jobs are billed per job: checks and holds one job of the same custodial path and
+    returns (hold, the job to run); `metered` shapes its answer for the customer. `answer_jobs` runs every
+    answer under the deadline of `VW_ANSWER_WAIT_SECONDS` (answer_jobs.py)."""
+    assert answer_jobs is not None
+    jobs = answer_jobs
     config = settings.market
     assert config is not None
     relayer = runtime.relayer
@@ -310,7 +316,9 @@ def add_market_routes(
 
     def paid_answer(request: Request, body: MarketAnswerRequest, task_class: str) -> Response:
         """An answer paid for with an MPP credential. Custodial for the length of one job: the payment goes
-        to the service's recipient account, and the job is signed and funded by the service's caller account."""
+        to the service's recipient account, and the job is signed and funded by the service's caller account.
+        A job still running at the deadline is answered 202 with the payment's receipt; its result, delivered
+        or refunded as below, is then polled."""
         assert gateway is not None
         if runtime.custodial is None:
             raise ApiError(501, "custodial_path_off", "this service holds no caller account; sign the job yourself")
@@ -322,28 +330,36 @@ def add_market_routes(
             return outcome
         paid = outcome
         origin = "operator" if from_hex(paid.payer, 20) in relayer.market.operator_callers else "third_party"
-        try:
-            budget = relayer.worst_case(task_class)
-            result = relayer.answer_custodial(
-                runtime.custodial, body.prompt, task_class, budget, key_id=None, origin=origin
-            )
-        except Exception as error:  # noqa: BLE001 - whatever stopped the job, the payment was taken: say what is owed
-            code = error.code if isinstance(error, ApiError) else type(error).__name__
-            row = gateway.owe_refund(paid, f"the job could not be run ({code})")
-            log(logger, "market_job_failed_after_payment", request_id=request_id(request), payment_id=row.payment_id, error=code)
-            return failed_after_payment(paid, row, "job_failed_after_payment", "The job could not be run.")
-        log_job(request, result, None, origin)
-        if result.answer is None:
-            row = gateway.owe_refund(paid, "the job ended with no answer", result.receipt_id)
-            content = answer_body(result, "custodial", False) | {"payment": row.public(), "notice": refund_notice(row)}
-        else:
-            row = gateway.deliver(paid, result.receipt_id)
-            content = answer_body(result, "custodial", True) | {"payment": row.public()}
-        return paid.receipt(JSONResponse(content))
+        rid = request_id(request)
+        custodial = runtime.custodial
 
-    def log_job(request: Request, result: MarketResult, key_id: int | None, origin: str) -> None:
+        def work() -> Outcome:
+            assert gateway is not None
+            try:
+                budget = relayer.worst_case(task_class)
+                result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin=origin)
+            except Exception as error:  # noqa: BLE001 - whatever stopped the job, the payment was taken: say what is owed
+                code = error.code if isinstance(error, ApiError) else type(error).__name__
+                row = gateway.owe_refund(paid, f"the job could not be run ({code})")
+                log(logger, "market_job_failed_after_payment", request_id=rid, payment_id=row.payment_id, error=code)
+                return outcome_of(failed_after_payment(paid, row, "job_failed_after_payment", "The job could not be run."))
+            log_job(rid, result, None, origin)
+            if result.answer is None:
+                row = gateway.owe_refund(paid, "the job ended with no answer", result.receipt_id)
+                content = answer_body(result, "custodial", False) | {"payment": row.public(), "notice": refund_notice(row)}
+            else:
+                row = gateway.deliver(paid, result.receipt_id)
+                content = answer_body(result, "custodial", True) | {"payment": row.public()}
+            return outcome_of(paid.receipt(JSONResponse(content)))
+
+        return jobs.submit(
+            route="answers", key_id=None, work=work, request_id=rid, pending=paid.receipt,
+            pending_extra={"payment": paid.row.public()},
+        )  # fmt: skip
+
+    def log_job(rid: str, result: MarketResult, key_id: int | None, origin: str) -> None:
         log(
-            logger, "market_job", request_id=request_id(request), receipt_id=result.receipt_id, key_id=key_id,
+            logger, "market_job", request_id=rid, receipt_id=result.receipt_id, key_id=key_id,
             origin=origin, status=result.status, settlement=result.settlement_status, charged=result.charged,
             decided_by=result.decided_by,
         )  # fmt: skip
@@ -526,73 +542,99 @@ def add_market_routes(
         )  # fmt: skip
         return descriptor, int(body.cumulative_amount), from_hex(body.signature)
 
-    @app.post("/v1/answers", responses={402: {"description": "Payment required"}})
-    def answers(request: Request, body: MarketAnswerRequest, key: MaybeKey) -> Any:
+    pending_doc: dict[int | str, dict[str, Any]] = {202: {"description": "Still running at VW_ANSWER_WAIT_SECONDS: poll `poll_url`"}}
+
+    @app.post("/v1/answers", responses={402: {"description": "Payment required"}, **pending_doc})
+    def answers(request: Request, body: MarketAnswerRequest, key: MaybeKey) -> Response:
         """A verified answer. Three ways to pay: an `authorization` the caller signed itself (non-custodial:
         the contract charges the caller's own channel credit); an API key (custodial: the service signs the job
         from an account it holds and debits the key's credit); or neither, which gets a 402 with an MPP
-        challenge to pay with a stock MPP client (custodial for that one job; see mpp_gateway.py)."""
+        challenge to pay with a stock MPP client (custodial for that one job; see mpp_gateway.py). A job still
+        running after `VW_ANSWER_WAIT_SECONDS` is answered 202 with a `poll_url` (GET /v1/answers/{id})."""
         check_prompt(body.prompt)
         task_class = task_class_of(body.task_class)
+        rid = request_id(request)
         if body.authorization is not None:
             try:
                 auth = JobAuthorization.from_json(body.authorization.authorization)
                 signature = from_hex(body.authorization.signature)
             except (KeyError, TypeError, ValueError):
                 raise ApiError(400, "bad_authorization", "the authorization is malformed") from None
-            channel_id = None
-            if body.voucher is not None:
-                channel_id = relayer.accept_voucher(*_voucher(body.voucher))["channel_id"]
-            result = relayer.answer_signed(body.prompt, task_class, auth, signature, channel_id=channel_id)
-            origin = "operator" if auth.caller in relayer.market.operator_callers else "third_party"
-            log_job(request, result, None, origin)
-            if result.settlement_status == "abandoned" and result.attempt.declined:
-                raise ApiError(
-                    409, "provider_declined",
-                    "a provider named in the authorization has no answer for this prompt, so the job was not run: "
-                    "nothing is charged and its nonce is unused. Ask POST /v1/jobs again and sign the new authorization",
-                    declined=[to_hex(provider) for provider in result.attempt.declined], receipt_id=result.receipt_id,
-                )  # fmt: skip
-            return answer_body(result, "non_custodial", False)
+            voucher = body.voucher
+
+            def signed_work() -> Outcome:
+                channel_id = None
+                if voucher is not None:
+                    channel_id = relayer.accept_voucher(*_voucher(voucher))["channel_id"]
+                result = relayer.answer_signed(body.prompt, task_class, auth, signature, channel_id=channel_id)
+                origin = "operator" if auth.caller in relayer.market.operator_callers else "third_party"
+                log_job(rid, result, None, origin)
+                if result.settlement_status == "abandoned" and result.attempt.declined:
+                    raise ApiError(
+                        409, "provider_declined",
+                        "a provider named in the authorization has no answer for this prompt, so the job was not run: "
+                        "nothing is charged and its nonce is unused. Ask POST /v1/jobs again and sign the new authorization",
+                        declined=[to_hex(provider) for provider in result.attempt.declined], receipt_id=result.receipt_id,
+                    )  # fmt: skip
+                return Outcome(200, answer_body(result, "non_custodial", False))
+
+            return jobs.submit(route="answers", key_id=None, work=signed_work, request_id=rid)
         if key is None:
             return payment_required() if gateway is None else paid_answer(request, body, task_class)
-        if runtime.custodial is None:
+        custodial = runtime.custodial
+        if custodial is None:
             raise ApiError(501, "custodial_path_off", "this service holds no caller account; sign the job yourself")
         if billed is not None and metered is not None:
-            run, hold = billed(key, body.prompt, task_class)
-            log_job(request, run.raw, key.id, run.origin)
-            return metered(answer_body(run.raw, "custodial", True), run, hold)
-        origin = "operator" if key.id in config.operator_key_ids else "third_party"
-        budget = body.max_price or relayer.worst_case(task_class)
-        result = relayer.answer_custodial(
-            runtime.custodial, body.prompt, task_class, budget, key_id=key.id, origin=origin, train=True
-        )
-        log_job(request, result, key.id, origin)
-        return answer_body(result, "custodial", True)
+            hold, run_job = billed(key, body.prompt, task_class)
+            shape = metered
 
-    @app.post("/v1/try")
-    def try_it(request: Request, body: MarketAnswerRequest, subject: IpSubject) -> dict[str, Any]:
+            def billed_work() -> Outcome:
+                run = run_job()
+                log_job(rid, run.raw, key.id, run.origin)
+                return Outcome(200, shape(answer_body(run.raw, "custodial", True), run, hold), run=run)
+
+            return jobs.submit(route="answers", key_id=key.id, work=billed_work, hold=hold, request_id=rid)
+        origin = "operator" if key.id in config.operator_key_ids else "third_party"
+
+        def work() -> Outcome:
+            budget = body.max_price or relayer.worst_case(task_class)
+            result = relayer.answer_custodial(
+                custodial, body.prompt, task_class, budget, key_id=key.id, origin=origin, train=True
+            )
+            log_job(rid, result, key.id, origin)
+            return Outcome(200, answer_body(result, "custodial", True))
+
+        return jobs.submit(route="answers", key_id=key.id, work=work, request_id=rid)
+
+    @app.post("/v1/try", responses=pending_doc)
+    def try_it(request: Request, body: MarketAnswerRequest, subject: IpSubject) -> Response:
         """A free trial run, paid for by the operator and counted as `trial`, never as customer traffic."""
         check_prompt(body.prompt)
         task_class = task_class_of(body.task_class)
-        if runtime.custodial is None:
+        custodial = runtime.custodial
+        if custodial is None:
             raise ApiError(501, "custodial_path_off", "trial runs need the service-held caller account")
-        budget = relayer.worst_case(task_class)
-        # Trials that are running count against today's budget with their whole budget, in the same
-        # locked step that checks it: requests arriving together cannot all pass under the cap.
-        with trial_lock:
-            if store.spend_today(TRIAL_BUCKET) + trials_running[0] >= settings.trial_daily_spend_cap_nano:
-                raise ApiError(429, "trial_budget_exhausted", "the shared trial budget for today is used up")
-            trials_running[0] += budget * 1_000
-        try:
-            runs_left = take_trial_runs(subject)
-            result = relayer.answer_custodial(runtime.custodial, body.prompt, task_class, budget, key_id=None, origin="trial")
-            store.spend_add(TRIAL_BUCKET, result.charged * 1_000)
-        finally:
+        rid = request_id(request)
+
+        def work() -> Outcome:
+            budget = relayer.worst_case(task_class)
+            # Trials that are running count against today's budget with their whole budget, in the same
+            # locked step that checks it: requests arriving together cannot all pass under the cap.
             with trial_lock:
-                trials_running[0] -= budget * 1_000
-        log_job(request, result, None, "trial")
-        return answer_body(result, "custodial", False) | {"trial": {"runs_left_today": runs_left}}
+                if store.spend_today(TRIAL_BUCKET) + trials_running[0] >= settings.trial_daily_spend_cap_nano:
+                    raise ApiError(429, "trial_budget_exhausted", "the shared trial budget for today is used up")
+                trials_running[0] += budget * 1_000
+            try:
+                runs_left = take_trial_runs(subject)
+                result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin="trial")
+                store.spend_add(TRIAL_BUCKET, result.charged * 1_000)
+            finally:
+                with trial_lock:
+                    trials_running[0] -= budget * 1_000
+            log_job(rid, result, None, "trial")
+            return Outcome(200, answer_body(result, "custodial", False) | {"trial": {"runs_left_today": runs_left}})
+
+        return jobs.submit(route="try", key_id=None, work=work, request_id=rid)
 
     @app.post("/v1/evaluations", status_code=501)
     def evaluations_off(_: IpSubject) -> JSONResponse:

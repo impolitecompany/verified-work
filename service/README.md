@@ -183,6 +183,34 @@ recorded mode and `null` in live mode. Other errors: 401 `missing_api_key` /
 tasks"), 422 `max_price_too_low`, 422 `unknown_task_class`, 429 `rate_limited`, and in live mode 429
 `key_spend_cap_reached` (the key's daily model spend cap) and 503 `upstream_budget_exhausted`.
 
+### Slow answers: 202 and GET /v1/answers/{id}
+
+`POST /v1/answers` and `POST /v1/try` wait for their job at most `VW_ANSWER_WAIT_SECONDS` (default 25,
+at most 29), because a gateway in front of the service cuts every request off at 30 seconds (AWS API
+Gateway). An escalated job can take longer: the low-cost pair, then the mid and the trusted provider, each
+call allowed up to the provider timeout. A job that finishes in time is answered exactly as above. One that
+does not is answered `202` and keeps running:
+
+```
+{"id":"ans_...","status":"pending","poll_url":"/v1/answers/ans_...","retry_after":2}
+```
+
+with `Location` and `Retry-After` headers. `GET /v1/answers/{id}` returns the same `202` while the job runs,
+then the status code and body the request would have returned (an error included). It takes the same
+authorization as the request: a job sent with an API key is shown only to a key of the same account
+(`404 not_found` otherwise); a job sent without one (a trial run, a caller-signed or an MPP-paid job) to
+whoever has its id, which is given only to the sender. Results are kept for a day after the job finished.
+An MPP-paid job's `202` carries the `Payment-Receipt` header and the `payment`, whose status says whether
+it was delivered or a refund is owed once the job ends.
+
+Billing is unchanged: the price is held when the job starts, kept only when the job completes with an
+answer and given back otherwise, in the same transaction that stores the result, so a job is charged once
+however often it is polled. A job whose process stops (a restart, a crash) is marked failed by the next
+process within about two minutes, its hold given back (trial credit as trial credit), and polling it
+returns `503 job_interrupted`; if the old job finishes after that, nothing is charged for it.
+`vw_client.Impolite.answer()` follows a `202` by polling, up to `answer_timeout` seconds in all (default
+600), and returns the answer as before.
+
 ### POST /v1/evaluations and GET /v1/evaluations/{id}
 
 "See it on your own data." Upload a JSON list of `{"prompt", "expected"}` (1..50 items with a key,
@@ -273,7 +301,11 @@ with the data key when `VW_BENCHMARK_DATA_KEY` is set, for sign-in links and cre
 global total granted per UTC day (`VW_TRIAL_CREDIT_DAILY_GRANT_USD`; past it the account is created with
 `paused_today` and verifying again on a later day grants it) and a global total of trial credit spent per
 UTC day (`VW_TRIAL_CREDIT_DAILY_SPEND_USD`; past it a job that paid credit cannot cover is
-`429 trial_credit_paused`). Verification links expire after `VW_SIGNUP_LINK_SECONDS`. Disposable domains
+`429 trial_credit_paused`). `VW_TRIAL_CREDIT_TOTAL_SPEND_USD`, when set, caps the trial credit all accounts
+together may spend over the deployment's whole life; past it a job that paid credit cannot cover is
+`402 trial_credit_ended`, shadow jobs included, and paid credit keeps working. Both caps count a job's price
+from the moment it is held until it is given back, so jobs running at the same time cannot pass them, and a
+job with no answer does not count. Verification links expire after `VW_SIGNUP_LINK_SECONDS`. Disposable domains
 come from a packaged list or the file named by `VW_SIGNUP_DENYLIST_FILE` (one domain per line, subdomains
 included). All keys of an account share one balance; trial credit is spent before paid credit.
 
@@ -443,6 +475,7 @@ writes to the environment.
 | `VW_TRIAL_DAILY_SPEND_CAP_USD` | `1.00` | real model cost all unkeyed use may reach per UTC day |
 | `VW_MAX_PROMPT_CHARS` | `4000` | prompt length cap |
 | `VW_MAX_BODY_BYTES` | `524288` | request body cap |
+| `VW_ANSWER_WAIT_SECONDS` | `25` | how long `POST /v1/answers` and `/v1/try` wait for their job before answering `202` with a URL to poll; above 0 and at most 29 (API Gateway cuts requests off at 30) |
 | `VW_EVAL_MAX_ITEMS` | `50` | items per evaluation upload with a key |
 | `VW_TRIAL_EVAL_MAX_ITEMS` | `5` | items per evaluation upload without a key (each item is one trial run) |
 | `VW_BASELINE_MARGIN_BPS` | `2000` | PLACEHOLDER margin on billed baseline calls in keyed live evaluations |
@@ -465,6 +498,7 @@ writes to the environment.
 | `VW_TRIAL_CREDIT_USD` | `10` | trial credit granted once per verified address |
 | `VW_TRIAL_CREDIT_DAILY_GRANT_USD` | `500` | trial credit granted per UTC day, all accounts together |
 | `VW_TRIAL_CREDIT_DAILY_SPEND_USD` | `100` | trial credit spent per UTC day, all accounts together |
+| `VW_TRIAL_CREDIT_TOTAL_SPEND_USD` | none (no cap) | trial credit spent over the deployment's life, all accounts together, running jobs included; past it trial-funded jobs get `402 trial_credit_ended` |
 | `VW_KEYS_PER_ACCOUNT` | `20` | active keys per account |
 | `VW_SESSION_SECONDS` | `604800` | how long a browser session lasts |
 | `VW_BILLING` | `per_job` | `per_job` or `contract` |
@@ -885,7 +919,12 @@ goes through `safe_http.py`: https only, the host name is resolved and every add
 address, the connection is pinned to the checked address (original Host header and TLS server name),
 redirects are never followed, and the check runs on every call, not only at registration. Registration
 answers every probe failure with the same error. `VW_MARKET_ALLOW_LOOPBACK_HTTP=1` allows a literal
-`127.0.0.1` or `localhost` for local development and tests only.
+`127.0.0.1` or `localhost` for local development and tests only. The operator's own providers in the same
+task (a sidecar on plain http) are listed exactly in `VW_MARKET_LOCAL_PROVIDER_ENDPOINTS`: each entry is
+`http://127.0.0.1:PORT`, optionally with a path, and the service refuses to start with anything that is not
+a literal loopback address with an explicit port. A registration must name one entry exactly, and every call
+must go to an entry's path followed by one protocol operation (`/v1/quote`); any other loopback URL, another
+port or path, or `localhost`, is refused as before, and redirects are still never followed.
 
 ### Upstream payments: charge or session
 
@@ -1019,6 +1058,7 @@ recorded and its `JobSettled` event was read back from the chain. With the in-me
 | `VW_MARKET_JOBS_PER_IP_PER_MINUTE` | proposals (`POST /v1/jobs`) per requester address per minute (default 20) |
 | `VW_MARKET_POST_MARGIN` | seconds before the end of a trusted window at which a still unsettled trusted answer is put on record (default 300) |
 | `VW_MARKET_ALLOW_LOOPBACK_HTTP` | local development only |
+| `VW_MARKET_LOCAL_PROVIDER_ENDPOINTS` | comma-separated exact `http://127.0.0.1:PORT[/path]` URLs of the operator's own providers in the same task; only these may be plain-http loopback. Default none |
 | `MPP_SECRET_KEY` | binds the ids of the 402 challenges this service issues; at least 32 characters when `VW_MPP_RECIPIENT` is set |
 
 Every variable, with what is required for a mainnet launch: `../deploy/README.md`.

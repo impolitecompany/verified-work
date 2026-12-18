@@ -7,6 +7,10 @@
     client.label(ref, "4")                                    # the reviewed correct answer, by your own reference
     client.benchmark(task_spec, examples, wait=True)          # a benchmark run, and its report when done
 
+`answer` waits for the answer however long the job takes, up to `answer_timeout` seconds: when the service
+answers 202 (a job still running at its deadline, which it keeps under a gateway's request limit) the SDK
+polls the job's `poll_url` until the answer is there.
+
 `shadow` is fire and forget: it puts the item on a bounded queue that one background thread sends, and
 returns at once with the reference it gave the item. When the queue is full the item is dropped and counted
 (`stats["dropped"]`); a send that fails is counted (`stats["failed"]`) and not retried. Nothing it does can
@@ -48,12 +52,18 @@ def _urllib(method: str, url: str, headers: Mapping[str, str], body: bytes | Non
 class Impolite:
     def __init__(
         self, api_key: str, base_url: str, *, queue_size: int = 1000, timeout: float = 30.0,
-        transport: Transport | None = None,
+        transport: Transport | None = None, answer_timeout: float = 600.0, poll_seconds: float = 2.0,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:  # fmt: skip
-        """`transport(method, url, headers, body, timeout) -> (status, body)` is an injection point for tests."""
+        """`timeout` is per HTTP request; `answer_timeout` is the most `answer` waits in all, polls included.
+        `transport(method, url, headers, body, timeout) -> (status, body)` and `sleep` are injection points for
+        tests."""
         self._key = api_key
         self._base = base_url.rstrip("/")
         self._timeout = timeout
+        self._answer_timeout = answer_timeout
+        self._poll_seconds = poll_seconds
+        self._sleep = sleep
         self._transport = transport or _urllib
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=queue_size)
         self._lock = threading.Lock()
@@ -67,6 +77,9 @@ class Impolite:
     # ---- plain calls ---------------------------------------------------------------------
 
     def _call(self, method: str, path: str, body: Any = None) -> Any:
+        return self._request(method, path, body)[1]
+
+    def _request(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
         data = None if body is None else json.dumps(body).encode()
         headers = {"Authorization": f"Bearer {self._key}", "Accept": "application/json"}
         if data is not None:
@@ -82,16 +95,40 @@ class Impolite:
         if not 200 <= status < 300:
             problem = (parsed or {}).get("error", {}) if isinstance(parsed, dict) else {}
             raise ServiceError(status, str(problem.get("code", "http_error")), str(problem.get("message", "")))
-        return parsed
+        return status, parsed
 
-    def answer(self, prompt: str, task_class: str | None = None) -> dict[str, Any]:
-        """One verified answer (`POST /v1/answers`). Raises `ServiceError` (402 `credit_exhausted` when the
-        credit is used up)."""
+    def answer(self, prompt: str, task_class: str | None = None, *, timeout: float | None = None) -> dict[str, Any]:
+        """One verified answer (`POST /v1/answers`). A job the service is still running when it answers (202)
+        is polled until it is done, for at most `timeout` seconds in all (default: `answer_timeout`). Raises
+        `ServiceError`: 402 `credit_exhausted` when the credit is used up; `answer_pending` (status 202, with the
+        URL to poll in the message) when the answer is not there in time; the job's own error otherwise."""
         body: dict[str, Any] = {"prompt": prompt}
         if task_class is not None:
             body["task_class"] = task_class
-        result: dict[str, Any] = self._call("POST", "/v1/answers", body)
-        return result
+        deadline = time.monotonic() + (self._answer_timeout if timeout is None else timeout)
+        status, result = self._request("POST", "/v1/answers", body)
+        while status == 202 and isinstance(result, dict) and result.get("poll_url"):
+            url = str(result["poll_url"])
+            wait = self._poll_wait(result)
+            if time.monotonic() + wait > deadline:
+                raise ServiceError(202, "answer_pending", f"the answer is not ready yet; poll {url}")
+            self._sleep(wait)
+            try:
+                status, polled = self._request("GET", url)
+            except ServiceError as error:
+                # The poll itself did not get through (rate limit, a gateway): try again within the time left.
+                if error.status not in (0, 429, 502, 504):
+                    raise
+                continue
+            result = polled if status != 202 else result | (polled if isinstance(polled, dict) else {})
+        answer: dict[str, Any] = result
+        return answer
+
+    def _poll_wait(self, pending: Mapping[str, Any]) -> float:
+        try:
+            return max(self._poll_seconds, float(pending.get("retry_after") or 0))
+        except (TypeError, ValueError):
+            return self._poll_seconds
 
     def label(self, reference: str, correct_answer: str) -> dict[str, Any] | None:
         """Attaches the reviewed correct answer to a shadow job, by the reference `shadow` returned (or the

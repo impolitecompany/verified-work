@@ -131,6 +131,9 @@ MIGRATIONS = (
     ("accounts", "address_key", "TEXT"),
 )
 TRIAL_SPEND_BUCKET = "trial_credit"  # trial credit spent per UTC day, all accounts together (nano-dollars)
+# The same bucket under this `day`: trial credit spent over the deployment's whole life, all accounts together,
+# holds included (nano-dollars). Seeded from the ledger the first time it is needed.
+LIFETIME_DAY = "lifetime"
 
 
 def hash_key(raw_key: str) -> str:
@@ -322,11 +325,13 @@ class Store:
             ).fetchone()
             trial = max(0, min(amount_micro, int(taken) - int(given)))
             if trial:
-                # Trial credit given back was never really spent today.
-                con.execute(
-                    "UPDATE spend SET nano = CASE WHEN nano > ? THEN nano - ? ELSE 0 END WHERE day = ? AND bucket = ?",
-                    (trial * 1000, trial * 1000, self.today(), TRIAL_SPEND_BUCKET),
-                )
+                # Trial credit given back was never really spent, today or at all.
+                self.trial_spent_total_in(con)
+                for day in (self.today(), LIFETIME_DAY):
+                    con.execute(
+                        "UPDATE spend SET nano = CASE WHEN nano > ? THEN nano - ? ELSE 0 END WHERE day = ? AND bucket = ?",
+                        (trial * 1000, trial * 1000, day, TRIAL_SPEND_BUCKET),
+                    )
         cursor = con.execute(
             "UPDATE keys SET balance_micro = balance_micro + ?, trial_micro = trial_micro + ? WHERE id = ?",
             (amount_micro, trial, wallet),
@@ -347,10 +352,41 @@ class Store:
             )
         return wallet
 
-    def debit(self, key_id: int, amount_micro: int, reference: str, *, trial_daily_cap_micro: int | None = None) -> bool:
+    def trial_spent_total_in(self, con: Connection) -> int:
+        """Trial credit spent over the deployment's life, all wallets together, holds included, in micro-dollars.
+        The counter is seeded from the ledger the first time (every trial part debited, less every trial part
+        given back), so trial credit spent before the counter existed counts too."""
+        row = con.execute("SELECT nano FROM spend WHERE day = ? AND bucket = ?", (LIFETIME_DAY, TRIAL_SPEND_BUCKET)).fetchone()
+        if row is not None:
+            return int(row[0]) // 1000
+        taken, given = con.execute(
+            "SELECT COALESCE(-SUM(CASE WHEN kind = 'debit' THEN trial_micro END), 0),"
+            " COALESCE(SUM(CASE WHEN kind = 'credit' AND funding IS NULL AND source IS NOT NULL THEN trial_micro END), 0)"
+            " FROM ledger"
+        ).fetchone()
+        spent = max(0, int(taken) - int(given))
+        con.execute("INSERT INTO spend (day, bucket, nano) VALUES (?, ?, ?)", (LIFETIME_DAY, TRIAL_SPEND_BUCKET, spent * 1000))
+        return spent
+
+    def trial_spend_left(self, daily_cap_micro: int | None, total_cap_micro: int | None) -> tuple[int | None, int | None]:
+        """(trial credit that may still be spent today, over the deployment's life); None where there is no cap."""
+        with self._db.begin(True) as con:
+            spent = con.execute(
+                "SELECT nano FROM spend WHERE day = ? AND bucket = ?", (self.today(), TRIAL_SPEND_BUCKET)
+            ).fetchone()
+            daily = None if daily_cap_micro is None else max(0, daily_cap_micro - (0 if spent is None else int(spent[0]) // 1000))
+            total = None if total_cap_micro is None else max(0, total_cap_micro - self.trial_spent_total_in(con))
+        return daily, total
+
+    def debit(
+        self, key_id: int, amount_micro: int, reference: str, *, trial_daily_cap_micro: int | None = None,
+        trial_total_cap_micro: int | None = None,
+    ) -> bool:  # fmt: skip
         """Takes `amount_micro` if the balance covers it, in one transaction. False (nothing changed) if not.
         Trial credit is spent first; with `trial_daily_cap_micro`, only as much trial credit as is left of that
-        cap today (all wallets together) may be spent, and the rest must be paid credit."""
+        cap today (all wallets together) may be spent, with `trial_total_cap_micro` only as much as is left of
+        that cap over the deployment's life, and the rest must be paid credit. Both count a hold as spent from
+        the moment it is taken until it is given back, so jobs running together cannot pass either cap."""
         if amount_micro <= 0:
             raise ValueError("debit must be a positive integer of micro-dollars")
         with self._db.begin(True) as con:
@@ -364,7 +400,11 @@ class Store:
                     "SELECT nano FROM spend WHERE day = ? AND bucket = ?", (self.today(), TRIAL_SPEND_BUCKET)
                 ).fetchone()
                 left = trial_daily_cap_micro - (0 if spent is None else int(spent[0]) // 1000)
-                usable_trial = max(0, min(trial, left))
+                usable_trial = max(0, min(usable_trial, left))
+            # Read (and seeded) before this debit is in the ledger, so the seed does not count it.
+            spent_total = self.trial_spent_total_in(con) if trial > 0 else 0
+            if trial_total_cap_micro is not None:
+                usable_trial = max(0, min(usable_trial, trial_total_cap_micro - spent_total))
             from_trial = min(usable_trial, amount_micro)
             if balance - trial < amount_micro - from_trial:
                 return False
@@ -378,11 +418,12 @@ class Store:
                 (wallet, -amount_micro, reference, self.now(), -from_trial),
             )
             if from_trial:
-                con.execute(
-                    "INSERT INTO spend (day, bucket, nano) VALUES (?, ?, ?)"
-                    " ON CONFLICT (day, bucket) DO UPDATE SET nano = spend.nano + excluded.nano",
-                    (self.today(), TRIAL_SPEND_BUCKET, from_trial * 1000),
-                )
+                for day in (self.today(), LIFETIME_DAY):
+                    con.execute(
+                        "INSERT INTO spend (day, bucket, nano) VALUES (?, ?, ?)"
+                        " ON CONFLICT (day, bucket) DO UPDATE SET nano = spend.nano + excluded.nano",
+                        (day, TRIAL_SPEND_BUCKET, from_trial * 1000),
+                    )
         return True
 
     def balance(self, key_id: int) -> int:

@@ -4,7 +4,9 @@ The flow for every keyed job billed this way (`/v1/answers` with `VW_BILLING=per
 
 1. `hold`: the price is debited before any work, as a hold (`hold:<id>`), trial credit first. A balance that
    cannot cover it is `402 credit_exhausted`; trial credit that may not be spent today because the daily
-   trial spend cap is reached, with no paid credit to cover the job, is `429 trial_credit_paused`.
+   trial spend cap is reached, with no paid credit to cover the job, is `429 trial_credit_paused`; trial
+   credit that may never be spent again because the lifetime cap (`VW_TRIAL_CREDIT_TOTAL_SPEND_USD`) is
+   reached, with no paid credit to cover the job, is `402 trial_credit_ended`. Both caps count holds.
 2. The job runs. A job that ends with no answer, or fails, gets its hold back in full (`release`), trial
    credit as trial credit.
 3. A completed job keeps the debit and gets a row in `job_costs`: the price, and the execution cost from
@@ -107,9 +109,20 @@ class Billing:
     def hold(self, key: KeyRow, task_class: str, kind: str) -> Hold:
         price = self.price(task_class, kind)
         reference = f"hold:{kind}:{secrets.token_urlsafe(9)}"
-        if not self.store.debit(key.id, price, reference, trial_daily_cap_micro=self.signup.daily_trial_spend_micro):
+        daily_cap, total_cap = self.signup.daily_trial_spend_micro, self.signup.total_trial_spend_micro
+        if not self.store.debit(key.id, price, reference, trial_daily_cap_micro=daily_cap, trial_total_cap_micro=total_cap):
             current = self.store.get_key(key.id)
             assert current is not None
+            daily_left, total_left = self.store.trial_spend_left(daily_cap, total_cap)
+            if current.balance_micro >= price and total_left is not None and (daily_left is None or total_left < daily_left):
+                # The lifetime cap is what stops this job: waiting for tomorrow does not help.
+                raise ApiError(
+                    402, "trial_credit_ended",
+                    "trial credit can no longer be spent (the service's total trial allowance is used up) and the paid "
+                    f"credit does not cover this job; {self.settings.topup_instructions}",
+                    price=price, balance=current.balance_micro, trial=current.trial_micro, paid=current.paid_micro,
+                    add_credit=self.settings.topup_instructions,
+                )  # fmt: skip
             if current.balance_micro >= price:
                 raise ApiError(
                     429, "trial_credit_paused",
@@ -133,30 +146,42 @@ class Billing:
 
     def release(self, hold: Hold) -> None:
         """The job ended with no answer or failed: the hold comes back in full."""
-        self.store.credit(hold.key_id, hold.price, f"release:{hold.reference}", source=hold.reference)
+        with self.store.database.begin(True) as con:
+            self.release_in(con, hold)
+
+    def release_in(self, con: Connection, hold: Hold) -> None:
+        """`release` inside a transaction the caller holds (trial credit comes back as trial credit)."""
+        self.store.credit_in(con, hold.key_id, hold.price, f"release:{hold.reference}", source=hold.reference)
 
     def record(self, hold: Hold, receipt_id: str, decided_by: str, cost: ExecutionCost) -> dict[str, Any]:
         """The job completed: the hold stays debited as its price, and its cost is recorded beside it."""
-        over = cost.total_nano > hold.price * 1000
         with self.store.database.begin(True) as con:
-            wallet = self.store.wallet_in(con, hold.key_id)
-            con.execute(
-                "INSERT INTO job_costs (receipt_id, key_id, wallet_id, kind, task_class, price_micro, trial_micro,"
-                " hold_reference, model_nano, fee_micro, gas_nano, cost_nano, over_price, decided_by, attempts,"
-                " settlement_ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    receipt_id, hold.key_id, wallet, hold.kind, hold.task_class, hold.price, hold.trial, hold.reference,
-                    cost.model_nano, cost.fee_micro, cost.gas_nano, cost.total_nano, int(over), decided_by,
-                    cost.attempts, cost.settlement_ref, self.store.now(),
-                ),
-            )  # fmt: skip
-        if over:
+            self.record_in(con, hold, receipt_id, decided_by, cost)
+        self.recorded(hold, receipt_id, cost)
+        return {"price": hold.price, "receipt_id": receipt_id}
+
+    def record_in(self, con: Connection, hold: Hold, receipt_id: str, decided_by: str, cost: ExecutionCost) -> None:
+        """`record` inside a transaction the caller holds; the caller calls `recorded` once it is committed."""
+        wallet = self.store.wallet_in(con, hold.key_id)
+        con.execute(
+            "INSERT INTO job_costs (receipt_id, key_id, wallet_id, kind, task_class, price_micro, trial_micro,"
+            " hold_reference, model_nano, fee_micro, gas_nano, cost_nano, over_price, decided_by, attempts,"
+            " settlement_ref, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                receipt_id, hold.key_id, wallet, hold.kind, hold.task_class, hold.price, hold.trial, hold.reference,
+                cost.model_nano, cost.fee_micro, cost.gas_nano, cost.total_nano, int(cost.total_nano > hold.price * 1000),
+                decided_by, cost.attempts, cost.settlement_ref, self.store.now(),
+            ),
+        )  # fmt: skip
+
+    def recorded(self, hold: Hold, receipt_id: str, cost: ExecutionCost) -> None:
+        """After a completed job's record is committed: the over-price flag in the log, and the credit notices."""
+        if cost.total_nano > hold.price * 1000:
             log(
                 logger, "job_over_price", receipt_id=receipt_id, key_id=hold.key_id, kind=hold.kind,
                 price=hold.price, cost_nano=cost.total_nano,
             )  # fmt: skip
         self.after_debit(hold.key_id)
-        return {"price": hold.price, "receipt_id": receipt_id}
 
     def charge(self, key: KeyRow, task_class: str, kind: str, run: Callable[[], Any], outcome: Callable[[Any], Any]) -> Any:
         """Hold, run, then record or release. `outcome(result)` gives (receipt_id, completed, decided_by, cost)."""

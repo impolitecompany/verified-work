@@ -473,6 +473,38 @@ def test_a_job_that_cannot_run_after_payment_is_a_refund_owed(shop: Shop, monkey
     run(scenario())
 
 
+def test_a_paid_answer_past_the_deadline_is_202_with_the_receipt_and_then_delivered(shop: Shop, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    gate, inner = threading.Event(), shop.world.relayer.answer_custodial
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        assert gate.wait(30)
+        return inner(*args, **kwargs)
+
+    async def scenario() -> None:
+        content, authorization = await paid_request(shop, "/v1/answers", {"prompt": AGREE, "task_class": "arith"})
+        monkeypatch.setattr(shop.world.relayer, "answer_custodial", slow)
+        monkeypatch.setattr(shop.app.state.answer_jobs, "_wait", 0.2)
+        pending = await send(shop, "/v1/answers", content, authorization)
+        body = pending.json()
+        assert pending.status_code == 202, body
+        assert body["status"] == "pending" and body["payment"]["status"] == "running"
+        assert "payment-receipt" in pending.headers  # the payment was taken
+        gate.set()
+        async with shop.plain_client() as plain:
+            for _ in range(1000):
+                done = await plain.get(body["poll_url"])
+                if done.status_code != 202:
+                    break
+                await asyncio.sleep(0.02)
+        result = done.json()
+        assert done.status_code == 200 and result["answer"] == "42" and result["payment"]["status"] == "delivered"
+        assert "payment-receipt" in done.headers and shop.jobs() == 1
+
+    run(scenario())
+
+
 def test_a_paid_benchmark_that_fails_or_is_cut_off_is_a_refund_owed(shop: Shop, monkeypatch: pytest.MonkeyPatch) -> None:
     async def scenario() -> None:
         def broken(task: Any, examples: Any) -> Any:
