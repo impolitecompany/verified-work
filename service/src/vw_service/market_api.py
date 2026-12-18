@@ -14,7 +14,7 @@ from typing import Annotated, Any
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
-from vw_client.caller import find_settlement
+from vw_client.caller import SETTLEMENT_LOOKBACK_BLOCKS, find_settlement
 from vw_client.canonical import keccak256
 from vw_client.provider_protocol import PROTOCOL, JobRequest, Registration
 from vw_client.settlement import (
@@ -760,8 +760,18 @@ def confirm_batch(runtime: MarketRuntime, batch_id: int, tx_hash: str) -> dict[s
         raise ValueError("confirming a batch needs the chain backend")
     rpc = runtime.rpc
     contract = runtime.relayer.domain.verifying_contract
+    # Search a bounded window ending at the block that mined this transaction: a node refuses a range from
+    # genesis, and a job settled by an earlier send of the same batch is still inside the window.
+    receipt = rpc("eth_getTransactionReceipt", [tx_hash])
+    end = receipt.get("blockNumber") if isinstance(receipt, dict) else None
+    if not isinstance(end, str):
+        end = rpc("eth_blockNumber", [])
+    window: tuple[int | str, int | str] = (0, "latest")  # a node that reports no block number: unbounded
+    if isinstance(end, str):
+        top = int(end, 16)
+        window = (max(0, top - SETTLEMENT_LOOKBACK_BLOCKS), top)
     return runtime.relayer.confirm(
-        batch_id, tx_hash, lambda auth: find_settlement(rpc, contract, auth),
+        batch_id, tx_hash, lambda auth: find_settlement(rpc, contract, auth, window[0], window[1]),
         pulled=lambda tx, voucher: voucher_pulled(rpc, contract, tx, voucher),
     )  # fmt: skip
 

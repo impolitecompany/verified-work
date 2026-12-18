@@ -248,9 +248,18 @@ def encode_job_settled(event: JobSettled, address: Address) -> dict[str, Any]:
     }
 
 
-def find_settlement(rpc: Any, settlement: Address, auth: JobAuthorization, from_block: int | str = 0) -> JobSettled | None:
+# How far before a settling transaction's block a job's `JobSettled` event is looked for: under the 100,000-block
+# range public nodes allow, and longer than a job lives, so a job settled by an earlier send is still found.
+SETTLEMENT_LOOKBACK_BLOCKS = 99_000
+
+
+def find_settlement(
+    rpc: Any, settlement: Address, auth: JobAuthorization, from_block: int | str = 0, to_block: int | str = "latest",
+) -> JobSettled | None:
     """Reads the chain (one `eth_getLogs`) for the job's `JobSettled` event, emitted by `settlement`
-    and nobody else, and verifies it against the authorization. None while the job is not settled."""
+    and nobody else, and verifies it against the authorization. None while the job is not settled.
+    Public nodes refuse a range wider than about 100,000 blocks (Tempo's does), so callers on a long chain pass
+    a bounded `from_block` and `to_block` (see `SETTLEMENT_LOOKBACK_BLOCKS`)."""
     logs = rpc(
         "eth_getLogs",
         [
@@ -258,7 +267,7 @@ def find_settlement(rpc: Any, settlement: Address, auth: JobAuthorization, from_
                 "address": to_hex(settlement),
                 "topics": [to_hex(JOB_SETTLED_TOPIC), to_hex(auth.job_key())],
                 "fromBlock": hex(from_block) if isinstance(from_block, int) else from_block,
-                "toBlock": "latest",
+                "toBlock": hex(to_block) if isinstance(to_block, int) else to_block,
             }
         ],
     )

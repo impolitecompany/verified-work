@@ -476,3 +476,21 @@ def test_the_service_builds_its_role_keys_from_kms_and_sends_with_the_relayer_ke
         build_market(settings, store, rpc=chain, kms_client=lambda: kms)
     # The operator's view, from the database alone.
     assert admin(["--db", env["VW_DB_PATH"], "send-status"]) == 0 and admin(["--db", env["VW_DB_PATH"], "retry-batch", "--id", str(batch_id)]) == 0
+
+
+def test_a_read_back_that_raises_counts_against_the_batch_and_does_not_resend_it_forever(tmp_path: Any) -> None:
+    # Production on 2026-12-18: the node refused the read-back's log range, the exception left the pass before
+    # the failure was counted, and every pass sent the same batch again.
+    bench = Bench(tmp_path)
+    bench.batch(1)
+
+    def failing(batch_id: int, tx_hash: str) -> dict[str, Any]:
+        bench.confirmed.append((batch_id, tx_hash))
+        raise RuntimeError("query exceeds max block range 100000")
+
+    bench.confirm = failing  # type: ignore[method-assign]
+    bench.sender = bench.make()
+    for _ in range(bench.config.send_attempts + 3):
+        bench.sender.run_once()
+    assert len(bench.chain.sent) == bench.config.send_attempts
+    assert "left for the operator" in str(bench.sender.run_once()["skipped"].get(1, ""))

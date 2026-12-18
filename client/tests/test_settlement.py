@@ -349,7 +349,7 @@ def test_a_posted_answer_is_read_back_whole_from_its_event() -> None:
     chain = ChainSettlement(rpc, backend.address)
     assert chain.posted_answer(auth.job_key(), "mid") == mid and chain.posted_answer(auth.job_key(), "trusted") == trusted
     assert chain.posted_answer(keccak256(b"another job"), "mid") is None
-    assert asked[0]["fromBlock"] == hex(800_000) and asked[0]["toBlock"] == hex(1_000_000)
+    assert asked[0]["fromBlock"] == hex(1_000_000 - 99_000) and asked[0]["toBlock"] == hex(1_000_000)  # under 100,000
     assert asked[0]["topics"] == [to_hex(MID_ANSWER_POSTED_TOPIC), to_hex(auth.job_key())]
 
 

@@ -485,7 +485,15 @@ class Sender:
             _LOG.error("batch %d: transaction %s was included and REVERTED (%d of %d)", row.batch_id, tx_hash, count, self.config.send_attempts)
             return
         self.ledger.finish(row, "confirmed", cost, note=tx_hash)
-        result = dict(self._confirm(row.batch_id, tx_hash))
+        try:
+            result = dict(self._confirm(row.batch_id, tx_hash))
+        except Exception as error:  # noqa: BLE001 - counted, so a failing read can never resend a batch forever
+            count = self.ledger.failed(row.batch_id, f"{tx_hash} succeeded and reading it back failed: {error}")
+            self._alert(
+                "batch %d: transaction %s succeeded but reading it back failed (%d of %d): %s",
+                row.batch_id, tx_hash, count, self.config.send_attempts, error,
+            )  # fmt: skip
+            return
         shown = bool(result.get("confirmed") or result.get("pulled") or result.get("posted"))
         if shown:
             summary["confirmed"] += 1

@@ -1461,3 +1461,30 @@ def test_a_benchmark_in_market_mode_takes_its_fee_terms_from_the_contract(world:
     assert live["benchmark"]["contract_terms"]["source"].startswith("read from the settlement contract 0x")
     # A benchmark opens no job: nothing is reserved, nothing settles, no job count moves.
     assert world.market_store.open_budget(to_hex(world.caller.address)) == 0 and world.backend.events == []
+
+
+def test_confirming_a_batch_reads_a_bounded_block_range_ending_at_its_transaction(world: Market) -> None:
+    # Public nodes refuse eth_getLogs over more than 100,000 blocks; a search from genesis failed in production.
+    from vw_client.caller import SETTLEMENT_LOOKBACK_BLOCKS
+
+    _key_id, headers = new_key(world)
+    world.relayer.backend = ChainSettlement(Node(world), world.backend.address)
+    api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"}, headers=headers)
+    (batch,) = world.market_store.batches(unsent_only=True)
+    queries: list[dict[str, Any]] = []
+
+    def node(method: str, params: list[Any]) -> Any:
+        if method == "eth_getTransactionReceipt":
+            return {"blockNumber": hex(54_484_000), "status": "0x1"}
+        if method == "eth_getLogs":
+            query = params[0]
+            if int(query["toBlock"], 16) - int(query["fromBlock"], 16) > 100_000:
+                raise RuntimeError("query exceeds max block range 100000")
+            queries.append(query)
+            return []
+        raise AssertionError(method)
+
+    runtime = MarketRuntime(world.relayer, world.caller, rpc=node)
+    assert confirm_batch(runtime, batch["id"], "0x" + "cd" * 32) == {"confirmed": 0, "not_found": 1}
+    assert queries and all(int(q["toBlock"], 16) == 54_484_000 for q in queries)
+    assert all(int(q["fromBlock"], 16) == 54_484_000 - SETTLEMENT_LOOKBACK_BLOCKS for q in queries)

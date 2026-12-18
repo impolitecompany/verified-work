@@ -784,7 +784,7 @@ class ChainSettlement:
         self._rpc = rpc
         self.chain_id = chain_id
         self.address = address
-        self.log_lookback_blocks = 200_000  # how far back `posted_answer` looks for an event
+        self.log_lookback_blocks = 99_000  # how far back `posted_answer` looks: public nodes refuse over 100,000
         self.sender = sender  # the `from` used in simulations; any address, it signs nothing
         self.domain = Domain(chain_id, address)
         self._simulated: dict[bytes, JobSettled] = {}
