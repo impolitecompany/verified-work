@@ -527,7 +527,7 @@ def test_reads_back_are_spaced_out_and_alerted_once(tmp_path: Any, caplog: pytes
         bench.clock.sleep(10)
     assert len(bench.chain.sent) == 1
     assert 3 <= len(bench.confirmed) <= 5  # about one read a minute, not one per pass
-    assert sum("read-backs did not show" in r.getMessage() for r in caplog.records) == 1
+    assert sum("read-backs did not show" in r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL) == 1
 
 
 def test_a_node_that_counts_the_nonce_before_it_serves_the_receipt_does_not_drop_the_batch(tmp_path: Any) -> None:
@@ -567,3 +567,12 @@ def test_sending_a_batch_again_after_a_revert_is_alerted(tmp_path: Any, caplog: 
     bench.sender.run_once()
     assert len(chain.sent) == 2 and bench.batches == []
     assert any("sending it again" in r.getMessage() for r in caplog.records)
+
+
+def test_an_alert_is_also_one_json_line_with_event_alert(tmp_path: Any, caplog: pytest.LogCaptureFixture) -> None:
+    # The alarm counts only {"event":"alert"} lines: a request path cannot produce one.
+    bench = Bench(tmp_path)
+    with caplog.at_level(logging.INFO, logger="vw_service.sender"):
+        bench.sender._alert("batch %d: test %s", 7, "HTTP/1.1 502 from the node")
+    lines = [__import__("json").loads(r.getMessage()) for r in caplog.records if r.getMessage().startswith("{")]
+    assert lines == [{"ts": lines[0]["ts"], "event": "alert", "source": "sender", "message": "batch 7: test HTTP/1.1 502 from the node"}]

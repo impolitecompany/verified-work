@@ -52,6 +52,7 @@ from .token_vault import TokenCipher, TokenKeyError
 
 logger = logging.getLogger("vw_service")
 TRIAL_BUCKET = "market_trial"
+INFO_CACHE_SECONDS = 30  # how long a built /v1/info body is served before it is built again
 HEX_ADDRESS = r"^0x[0-9a-fA-F]{40}$"
 HEX = r"^0x[0-9a-fA-F]*$"
 
@@ -448,8 +449,20 @@ def add_market_routes(
         headers = {"Cache-Control": f"public, max-age={config.stats_cache_seconds}"}
         return JSONResponse(stats_body(), headers=headers)
 
+    info_cache: dict[str, Any] = {}
+    info_lock = threading.Lock()
+
     @app.get("/v1/info")
     def info(_: IpSubject) -> dict[str, Any]:
+        # Built at most once per INFO_CACHE_SECONDS: each build reads the chain several times, and the node it
+        # reads is the one settlement depends on, so a burst of page loads must not become a burst of RPC calls.
+        with info_lock:
+            now = time.monotonic()
+            if info_cache.get("body") is None or now - info_cache["at"] >= INFO_CACHE_SECONDS:
+                info_cache["body"], info_cache["at"] = build_info(), now
+            return dict(info_cache["body"])
+
+    def build_info() -> dict[str, Any]:
         providers = relayer.db.providers("approved")
         return {
             "mode": "market",

@@ -21,6 +21,7 @@ from vw_client.provider_protocol import Registration
 from vw_client.settlement import JobAuthorization, Outcome, Reason, Settlement, from_hex, to_hex, trusted_hash
 from vw_client.settlement_backend import ChainSettlement, RpcError, SettlementRejected
 
+from vw_service import market_api
 from vw_service.app import create_app
 from vw_service.market_api import MarketRuntime, confirm_batch
 from vw_service.relayer import endpoint_allowed
@@ -657,7 +658,8 @@ def test_the_flat_fee_is_in_the_price_the_budget_the_authorization_and_the_recei
     verify_settlement(auth, world.backend.settled_event(auth.job_key()), answer=body["answer"])  # type: ignore[arg-type]
 
 
-def test_deposit_caps_are_published_and_a_voucher_over_them_gets_a_clear_refusal(world: Market) -> None:
+def test_deposit_caps_are_published_and_a_voucher_over_them_gets_a_clear_refusal(world: Market, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(market_api, "INFO_CACHE_SECONDS", 0)  # the contract changes within the test
     held = world.backend.total_credit(TOKEN)
     assert api(world).get("/v1/info").json()["deposit_caps"] == {
         "max_credit_per_account": None, "max_total_per_token": None, "total_credit": held, "room": None,
@@ -1429,7 +1431,8 @@ def test_with_the_chain_backend_unsent_answers_become_unsigned_posts_for_the_ope
     assert world.market_store.at_risk(window_end, built=True) == []
 
 
-def test_a_benchmark_in_market_mode_takes_its_fee_terms_from_the_contract(world: Market) -> None:
+def test_a_benchmark_in_market_mode_takes_its_fee_terms_from_the_contract(world: Market, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(market_api, "INFO_CACHE_SECONDS", 0)  # the contract changes within the test
     """Fee and flat fee are read from the settlement backend when the benchmark is queued, never from a constant."""
     from test_benchmarks import setup_for
     from vw_client.benchmark_demo import demo_set
@@ -1539,3 +1542,20 @@ def test_a_queued_job_whose_nonce_is_already_used_is_never_refunded(world: Marke
         status, reason = con.execute("SELECT status, reason FROM market_jobs WHERE job_key = ?", (job_key,)).fetchone()
     assert status == "rejected" and "not refunded" in reason
     assert world.store.balance(key_id) == paid and body["charged"] > 0
+
+
+def test_info_is_built_once_per_cache_window(world: Market, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Each build reads the chain; a burst of page loads must not become a burst of RPC calls.
+    built: list[int] = []
+    real = world.relayer.deposit_limits
+
+    def counted() -> Any:
+        built.append(1)
+        return real()
+
+    monkeypatch.setattr(world.relayer, "deposit_limits", counted)
+    client = api(world)
+    first = client.get("/v1/info").json()
+    for _ in range(5):
+        assert client.get("/v1/info").json() == first
+    assert len(built) == 1

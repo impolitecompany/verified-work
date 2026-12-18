@@ -49,6 +49,7 @@ from vw_client.signers import Signer
 
 from .config import TEMPO_MAINNET, ConfigError, MarketConfig, MppSettings
 from .db import Database
+from .logs import log
 from .mpp_gateway import PaymentLedger, PaymentRow
 from .sender import FEE_MANAGER, TEMPO_EXTRA_GAS, TRANSFER_TOPIC, fee_micro
 
@@ -123,6 +124,8 @@ class Refunder:
 
     def _alert(self, message: str, *args: Any) -> None:
         _LOG.critical("ALERT refunds: " + message, *args)
+        # The line the alarm counts: a JSON field no request can set (request lines carry event "request").
+        log(_LOG, "alert", source="refunds", message=(message % args if args else message)[:500])
 
     # -- one pass -------------------------------------------------------------------------------------
 

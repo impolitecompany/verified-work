@@ -50,6 +50,7 @@ from vw_client.signers import Signer
 
 from .config import TEMPO_MAINNET, MarketConfig
 from .db import Database
+from .logs import log
 
 _LOG = logging.getLogger("vw_service.sender")
 
@@ -357,6 +358,8 @@ class Sender:
 
     def _alert(self, message: str, *args: Any) -> None:
         _LOG.critical("ALERT sender: " + message, *args)
+        # The line the alarm counts: a JSON field no request can set (request lines carry event "request").
+        log(_LOG, "alert", source="sender", message=(message % args if args else message)[:500])
 
     # -- one pass -------------------------------------------------------------------------------------
 
