@@ -50,8 +50,11 @@ registered with can give it work; set `"access_token_env"` to keep the token acr
 "session" (a channel: two transactions per session, vouchers off-chain in between). Limits are in
 base units of the 6-decimal payment token. `"currencies"` lists the tokens the provider pays in (OUSD
 and USDC.e by default); a session's deposit, and the total its vouchers may authorize, is at most
-`session_deposit_cap`. `"channel_store"` names a file that keeps an open session channel across
-restarts; without it a restart opens a new channel and the old deposit stays locked until closed.
+`session_deposit_cap`; a channel within `per_call_max` of that total is closed cooperatively before
+the next call, which opens a new one. `"channel_store"` names a file that keeps an open session
+channel across restarts; without it a restart opens a new channel and the old deposit stays locked
+until closed. `GET /v1/provider` answers 503 while no call can be bought (an open breaker, the daily
+cap reached, or a spent channel that cannot be replaced).
 """
 
 from __future__ import annotations
@@ -137,7 +140,17 @@ def build_access(access: Mapping[str, Any], env: Mapping[str, str], ledger: Any 
         return model_access, round((200 * price_in + max_tokens / 4 * price_out) * 1e3), "openai"
     if kind != "mpp":
         raise ConfigError("access.kind must be 'mpp', 'openai' or 'recorded'")
-    from .mpp_access import OUSD, USDC_E, MppAccess, SpendLedger, SpendLimits, UpstreamService, tempo_methods
+    from .mpp_access import (
+        OUSD,
+        USDC_E,
+        MppAccess,
+        SessionChannels,
+        SpendLedger,
+        SpendLimits,
+        UpstreamService,
+        tempo_methods,
+        tempo_session,
+    )
     from .mpp_directory import Directory, DirectoryError, quoted_amount
 
     limits_raw = access.get("limits") or {}
@@ -173,17 +186,19 @@ def build_access(access: Mapping[str, Any], env: Mapping[str, str], ledger: Any 
         raise ConfigError(str(error)) from None
     key_env = str(access.get("payer_key_env", "TEMPO_PRIVATE_KEY"))
     secret_from(env, key_env, "the payer wallet key or Tempo access key")  # presence only; pympp reads it
+    channels: SessionChannels | None = None
     try:
-        methods = tempo_methods(
-            service, limits, key_env=key_env, root_account=access.get("root_account"),
-            channel_store=access.get("channel_store") or None,
-        )  # fmt: skip
+        if intent == "session":
+            channels = tempo_session(service, limits, key_env=key_env, channel_store=access.get("channel_store") or None)
+            methods = [channels.client_method]
+        else:
+            methods = tempo_methods(service, limits, key_env=key_env, root_account=access.get("root_account"))
     except ValueError as error:
         raise ConfigError(str(error)) from None
     quoted = quoted_amount(listed.id, model, max_tokens, intent)
     # Starting estimate: the recorded 402 quote for this request when there is one, else the per-call limit.
     start_nano = (quoted if quoted is not None else limits.per_call_max) * 1_000
-    return MppAccess(service, methods, ledger or SpendLedger(limits)), start_nano, "mpp"
+    return MppAccess(service, methods, ledger or SpendLedger(limits), channels=channels), start_nano, "mpp"
 
 
 def chain_reader(config: Mapping[str, Any], env: Mapping[str, str], rpc: Any = None) -> tuple[Any, Any]:

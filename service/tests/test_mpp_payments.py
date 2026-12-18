@@ -505,6 +505,58 @@ def test_a_paid_answer_past_the_deadline_is_202_with_the_receipt_and_then_delive
     run(scenario())
 
 
+def test_a_paid_answer_whose_job_lost_its_process_is_a_refund_owed_on_the_timer(shop: Shop, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ledger's reconcile runs right after each answer-job sweep: a payment whose job is still alive is
+    left alone, and one whose job's process stopped becomes a refund owed within minutes, not at a restart."""
+    import threading
+
+    from vw_service.answer_jobs import STALE_SECONDS
+
+    gate, inner = threading.Event(), shop.world.relayer.answer_custodial
+
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        assert gate.wait(30)
+        return inner(*args, **kwargs)
+
+    async def scenario() -> None:
+        jobs = shop.app.state.answer_jobs
+        content, authorization = await paid_request(shop, "/v1/answers", {"prompt": AGREE, "task_class": "arith"})
+        monkeypatch.setattr(shop.world.relayer, "answer_custodial", slow)
+        monkeypatch.setattr(jobs, "_wait", 0.2)
+        pending = (await send(shop, "/v1/answers", content, authorization)).json()
+        payment_id = pending["payment"]["payment_id"]
+        try:
+            # Alive: this process renews the job's heartbeat on every pass, so the payment stays running.
+            shop.world.clock.advance(STALE_SECONDS + 60)
+            jobs.tick()
+            row = shop.gateway.ledger.get(payment_id)
+            assert row is not None and row.status == "running"
+            # The process dies (another owner stops beating), and the next pass finds it, well before 900 s.
+            with shop.world.store.database.begin(True) as con:
+                con.execute("UPDATE answer_jobs SET owner = 'a-process-that-died' WHERE payment_id = ?", (payment_id,))
+            shop.world.clock.advance(STALE_SECONDS + 1)
+            jobs.tick()
+            row = shop.gateway.ledger.get(payment_id)
+            assert row is not None and (row.status, row.refund_amount) == ("refund_owed", row.amount)
+            assert row.refund_reason == "the purchase was interrupted before it was delivered"
+            assert row.finished_at is not None and row.finished_at - row.created_at < 900
+            async with shop.plain_client() as plain:
+                polled = await plain.get(pending["poll_url"])
+                assert polled.status_code == 503 and polled.json()["error"]["code"] == "job_interrupted"
+                assert (await plain.get(f"/v1/payments/{payment_id}")).json()["status"] == "refund_owed"
+        finally:
+            gate.set()
+        # The old job finishing afterwards delivers nothing over the refund already recorded.
+        for _ in range(500):
+            if jobs._running == 0:
+                break
+            await asyncio.sleep(0.02)
+        row = shop.gateway.ledger.get(payment_id)
+        assert row is not None and row.status == "refund_owed"
+
+    run(scenario())
+
+
 def test_a_paid_benchmark_that_fails_or_is_cut_off_is_a_refund_owed(shop: Shop, monkeypatch: pytest.MonkeyPatch) -> None:
     async def scenario() -> None:
         def broken(task: Any, examples: Any) -> Any:

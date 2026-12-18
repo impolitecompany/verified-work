@@ -18,6 +18,10 @@ heartbeat stopped (its process died: a restart, a crash, a deployment that did n
 whichever process looks next, and its hold is given back in the same transaction, the trial part as trial
 credit. Two processes sharing one database therefore never take each other's running jobs.
 
+An MPP-paid job carries its `payment_id`. The same timer that sweeps dead jobs runs the hooks given to
+`every_sweep` right after the sweep, among them the MPP ledger's `reconcile`, so that a payment whose job lost
+its process becomes a refund owed within a few minutes, not at the next start.
+
 Results are kept for `KEEP_SECONDS` after the job finished. Log lines carry ids only.
 """
 
@@ -39,7 +43,7 @@ from starlette.responses import Response
 
 from .billing import Billing, Hold
 from .checked import CheckedRun
-from .db import has_table
+from .db import add_missing_columns, has_table
 from .errors import ApiError, error_body
 from .logs import log
 from .store import DAY, Store
@@ -62,6 +66,7 @@ CREATE TABLE IF NOT EXISTS answer_jobs (
     beat_at BIGINT NOT NULL,
     hold_reference TEXT,
     hold_micro BIGINT NOT NULL DEFAULT 0,
+    payment_id TEXT,
     status_code BIGINT,
     body TEXT,
     headers TEXT,
@@ -70,6 +75,7 @@ CREATE TABLE IF NOT EXISTS answer_jobs (
 );
 CREATE INDEX IF NOT EXISTS answer_jobs_status ON answer_jobs(status, beat_at)
 """
+MIGRATIONS = (("answer_jobs", "payment_id", "TEXT"),)  # the MPP payment that bought the job, when one did
 INTERRUPTED = error_body(
     "job_interrupted",
     "the job stopped before it finished because the service was restarted; nothing was charged for it on this "
@@ -115,10 +121,12 @@ class AnswerJobs:
         self._lock = threading.Lock()
         self._running = 0
         self._stop = threading.Event()
+        self._hooks: list[Callable[[], object]] = []
         with self._db.begin(True) as con:
             for statement in SCHEMA.split(";"):
                 if statement.strip():
                     con.execute(statement)
+        add_missing_columns(self._db, MIGRATIONS)
         self.sweep()
         if watch:
             threading.Thread(target=self._watch, daemon=True, name="answer-jobs").start()
@@ -128,21 +136,22 @@ class AnswerJobs:
     def submit(
         self, *, route: str, key_id: int | None, work: Callable[[], Outcome], hold: Hold | None = None,
         request_id: str = "", pending: Callable[[Response], Response] | None = None,
-        pending_extra: dict[str, Any] | None = None,
+        pending_extra: dict[str, Any] | None = None, payment_id: str | None = None,
     ) -> Response:  # fmt: skip
         """Starts `work` and waits for it up to the deadline. Its exceptions are raised here when it ends in
         time, so the app's handlers shape them as before; either way they are stored as its result. A hold is
-        given back if the job cannot even be stored. `pending` wraps the 202 (an MPP receipt header)."""
+        given back if the job cannot even be stored. `pending` wraps the 202 (an MPP receipt header);
+        `payment_id` names the MPP payment that bought the job, so that it is reconciled once the job is dead."""
         job_id = "ans_" + secrets.token_urlsafe(16)
         try:
             now = self._store.now()
             with self._db.begin(True) as con:
                 con.execute(
                     "INSERT INTO answer_jobs (id, key_id, route, status, owner, beat_at, hold_reference, hold_micro,"
-                    " created_at) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)",
+                    " payment_id, created_at) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)",
                     (
                         job_id, key_id, route, self._owner, now, hold.reference if hold else None,
-                        hold.price if hold else 0, now,
+                        hold.price if hold else 0, payment_id, now,
                     ),
                 )  # fmt: skip
         except BaseException:
@@ -271,11 +280,25 @@ class AnswerJobs:
             log(logger, "answer_jobs_interrupted", jobs=len(rows))
         return len(rows)
 
+    def every_sweep(self, hook: Callable[[], object]) -> None:
+        """Runs `hook` on the timer right after each sweep (the MPP ledger's `reconcile`), so that it sees the
+        jobs this sweep just marked failed."""
+        self._hooks.append(hook)
+
+    def tick(self) -> None:
+        """One pass of the timer: renew heartbeats, sweep, then the hooks. A failing hook does not stop the others."""
+        self.beat()
+        self.sweep()
+        for hook in list(self._hooks):
+            try:
+                hook()
+            except Exception as error:  # noqa: BLE001 - the next pass tries again
+                log(logger, "answer_jobs_hook_failed", hook=getattr(hook, "__qualname__", "hook"), error_type=type(error).__name__)
+
     def _watch(self) -> None:
         while not self._stop.wait(BEAT_SECONDS):
             try:
-                self.beat()
-                self.sweep()
+                self.tick()
             except Exception as error:  # noqa: BLE001 - a lost database must not end the timer
                 log(logger, "answer_jobs_watch_failed", error_type=type(error).__name__)
 

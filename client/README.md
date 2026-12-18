@@ -299,7 +299,10 @@ as spent whatever the service answers, a 402 included (the service holds a signe
 did not take it is not proof; the ledger has no way to give a reservation back), and a breaker per upstream
 service: after three payments in a row with nothing usable delivered (a refusal, an error, an answer without
 text) no payment goes to that service for an hour; then exactly one trial payment is let through, whoever
-else asks meanwhile is refused, and only a delivered answer closes the breaker. Not tested against a real service: every MPP test uses a mocked one.
+else asks meanwhile is refused, and only a delivered answer closes the breaker. For the session intent,
+the closing and replacing of a spent channel (`SessionChannels`, below). Not tested against a real
+service: every MPP test uses a mocked one, and the session tests run pympp's own voucher and close
+signing with only the on-chain open transaction stubbed.
 
 **Watcher duty.** Signatures carry no time, so the contract honours only what reached the chain: a reveal
 must be on record before the reveal deadline, a mid or a trusted answer before `revealDeadline + trustedWindow`, or
@@ -325,8 +328,13 @@ before. `python -m vw_client.selection_eval` reports both.
 `provider_runner.py` starts one `provider_cli serve` process per provider from one JSON file, restarts a
 process that exits (the delay doubles from 1 second up to 60 and falls back after a minute of uptime),
 stops them all on SIGTERM, and prefixes every line they print with the provider's name. `GET /healthz`
-on 127.0.0.1:9100 answers 200 when every provider's process runs and answers `GET /v1/provider`, and 503
-with the failing provider named otherwise. The provider configs are inline in that one file, so that one
+on 127.0.0.1:9100 answers 200 when every provider's process runs and answers `GET /v1/provider` with 200,
+and 503 with the failing provider named otherwise. A provider answers `GET /v1/provider` with 503 and the
+reason while it cannot buy a model call: its upstream breaker is open, today's spend is within
+`per_call_max` of `daily_cap`, or a spent session channel cannot be replaced. The runner reports such a
+provider as `unavailable` with that reason and does not restart it, because a restart would clear its
+breaker and its daily ledger, which live in memory; an orchestrator acting on the health check should
+alert on it, not replace the container. The provider configs are inline in that one file, so that one
 check covers the whole set: every provider listens on 127.0.0.1 on its own port, has its own signing
 key and its own `access_token_env`, and on chain 4217 says `"allow_mainnet": true` and uses neither
 recorded answers nor `allow_unfunded_jobs`. Each process gets the environment minus the secrets that
@@ -344,7 +352,7 @@ among its assets and offered for that intent, and the recorded quote is within `
 the variables to set. `examples/provider-lineup.example.json` has placeholder values only.
 
 The image is `client/Dockerfile.providers` (`docker build -f client/Dockerfile.providers .` from the
-repository root): the locked `market`, `mpp` and `kms` extras plus uvicorn, run as a non-root user, with
+repository root): the locked `market` (uvicorn included), `mpp` and `kms` extras, run as a non-root user, with
 no key, token or config inside. Its default command reads the runner config from `VW_PROVIDERS_JSON`.
 
 Registration is a separate command, not part of start-up. A registration is signed and changes what
@@ -356,11 +364,21 @@ provider is added or its endpoint, roles, task classes or family change, then ap
 Session providers keep their open channel in `channel_store`, by default
 `/data/providers/<name>/channels.json`, so that a restarted process signs vouchers on the channel it
 opened instead of opening another. One deposit is at most `session_deposit_cap`, which also caps what the
-channel's vouchers may authorize in total: a channel within `per_call_max` of that total is forgotten at
-the next start and a new one is opened, but a running process does not rotate it, so once a channel is
-spent every call fails until the process restarts. The file lives as long as its volume: a new container without
-it opens new channels, and the old deposits stay locked in escrow until the service closes the channel
-or the payer requests the close and withdraws.
+channel's vouchers may authorize in total, and pympp neither closes a channel nor opens another by
+itself. So before each call the provider looks for a channel whose vouchers authorize more than
+`session_deposit_cap - per_call_max` (it cannot pay for another call), whether it was spent in this
+process or found in the file at start. It gets a fresh challenge with one unpaid request, signs a
+cooperative close at the amount the vouchers already authorize, and POSTs it to the service, which
+settles that amount and returns the rest of the deposit to the payer; the call then opens a new channel.
+The close runs under pympp's lock for that channel and inside the provider's call lock, so a voucher is
+never signed on a channel being closed and a channel is never closed twice. When the service does not
+confirm the close, the channel is still dropped from the file and a new one opened: the old one's
+vouchers stay redeemable by the service, and its unauthorized remainder, under `per_call_max`, stays
+locked in escrow until the service closes the channel or the payer requests the close on chain and
+withdraws after the grace period. A spent channel whose last top-up has an unknown outcome is left in
+place, as pympp requires, and the provider reports itself unavailable until an operator reconciles it.
+The file lives as long as its volume: a new container without it opens new channels, and the old
+deposits stay locked in escrow the same way.
 
 ## The benchmark (`benchmark.py`)
 

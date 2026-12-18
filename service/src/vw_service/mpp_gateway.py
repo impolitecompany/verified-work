@@ -44,6 +44,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
+from .answer_jobs import STALE_SECONDS as JOB_STALE_SECONDS
 from .config import ConfigError, MppSettings
 from .db import Database
 from .errors import ApiError
@@ -81,6 +82,7 @@ CREATE TABLE IF NOT EXISTS mpp_replay (
 )
 PRODUCTS = ("answer", "benchmark")
 STALE_RUNNING_SECONDS = 900  # a purchase still `running` after this was cut off (a restart, a crash)
+INTERRUPTED_REASON = "the purchase was interrupted before it was delivered"
 REFUND_HOW = (
     "This service cannot send a transaction, so a refund is not automatic: it is recorded as owed to the paying "
     "account and the operator sends it by hand. This record shows when it has been sent."
@@ -209,24 +211,39 @@ class PaymentLedger:
 
     def reconcile(self) -> int:
         """Finds what was paid and can no longer be delivered: a purchase cut off while it ran, and a paid
-        benchmark whose run failed. Each becomes a refund owed. Returns how many it found."""
+        benchmark whose run failed. Each becomes a refund owed. Returns how many it found. Runs at start and
+        on the answer jobs' timer (answer_jobs.py), so it is safe on a live service with several processes:
+
+        - A purchase whose answer job is known dead is refunded at once: the job was marked failed by a sweep
+          (its process stopped), or it is still `running` with a heartbeat older than the one the sweep uses.
+          A job in a live process renews its heartbeat, so its payment is left alone.
+        - Any other purchase still `running` (a benchmark between payment and acceptance, an answer whose job
+          was never stored or that predates the link) only after `STALE_RUNNING_SECONDS`, as before.
+
+        A delivery that comes after the refund was recorded changes nothing: `deliver` acts only on a
+        `running` payment."""
         found = 0
         now = self._now()
+        jobs = self._has_table("answer_jobs")
         with self._db.begin(True) as con:
+            if jobs:
+                found += int(
+                    con.execute(
+                        "UPDATE mpp_payments SET status = 'refund_owed', refund_amount = amount, finished_at = ?,"
+                        " refund_reason = ? WHERE status = 'running' AND product = 'answer' AND payment_id IN"
+                        " (SELECT payment_id FROM answer_jobs WHERE payment_id IS NOT NULL"
+                        " AND (status = 'failed' OR (status = 'running' AND beat_at < ?)))",
+                        (now, INTERRUPTED_REASON, now - JOB_STALE_SECONDS),
+                    ).rowcount
+                )
             found += int(
                 con.execute(
                     "UPDATE mpp_payments SET status = 'refund_owed', refund_amount = amount, finished_at = ?,"
-                    " refund_reason = 'the purchase was interrupted before it was delivered'"
-                    " WHERE status = 'running' AND created_at < ?",
-                    (now, now - STALE_RUNNING_SECONDS),
+                    " refund_reason = ? WHERE status = 'running' AND created_at < ?",
+                    (now, INTERRUPTED_REASON, now - STALE_RUNNING_SECONDS),
                 ).rowcount
             )
-            tables = con.execute(
-                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'benchmarks'"
-                if self._db.kind == "postgres"
-                else "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'benchmarks'"
-            ).fetchone()
-            if int(tables[0]):
+            if self._has_table("benchmarks", con):
                 found += int(
                     con.execute(
                         "UPDATE mpp_payments SET status = 'refund_owed', refund_amount = amount,"
@@ -236,6 +253,17 @@ class PaymentLedger:
                     ).rowcount
                 )
         return found
+
+    def _has_table(self, table: str, con: Any = None) -> bool:
+        query = (
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?"
+            if self._db.kind == "postgres"
+            else "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?"
+        )
+        if con is not None:
+            return bool(int(con.execute(query, (table,)).fetchone()[0]))
+        with self._db.begin(False) as own:
+            return bool(int(own.execute(query, (table,)).fetchone()[0]))
 
     def get(self, payment_id: str) -> PaymentRow | None:
         return self._one("payment_id", payment_id)

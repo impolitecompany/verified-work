@@ -712,6 +712,15 @@ the node default to the market's. Two endpoints take the payment: `POST /v1/answ
   on `GET /v1/payments/{payment_id}`, and lists it for the operator: `admin list-mpp-payments --refunds`.
   The operator sends the refund by hand to the payer's address and records it with
   `admin mark-refund-paid --payment-id pay_.. --tx 0x..` (which sends nothing).
+- **Paid, and the process running the job stopped** (a restart, a crash, a deployment that did not wait).
+  The answer job carries its `payment_id`. Every 30 seconds, right after the sweep that marks failed the
+  jobs whose heartbeat is more than two minutes old, the service reconciles the payments: one whose job was
+  marked failed, or is still `running` with a heartbeat that old, becomes a refund owed, so within about
+  three minutes of the process stopping rather than at the next start. A job in a live process renews its
+  heartbeat, so its payment is never touched. A payment with no such job (a benchmark between payment and
+  acceptance, or a job stored before this link existed) becomes a refund owed only once it has been
+  `running` for 15 minutes, as at start. A delivery that comes after the refund was recorded changes
+  nothing.
 - **What the payer gets to keep.** For an answer: the answer, the `receipt_id` and the `payment_id`. None of
   them is a credential: no keyed route accepts a receipt id, a payment id or a payment credential in place of
   an API key. For a benchmark: an `access_token` (`vwb_..`), shown once, stored hashed on that benchmark's

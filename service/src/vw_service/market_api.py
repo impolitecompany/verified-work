@@ -354,7 +354,7 @@ def add_market_routes(
 
         return jobs.submit(
             route="answers", key_id=None, work=work, request_id=rid, pending=paid.receipt,
-            pending_extra={"payment": paid.row.public()},
+            pending_extra={"payment": paid.row.public()}, payment_id=paid.row.payment_id,
         )  # fmt: skip
 
     def log_job(rid: str, result: MarketResult, key_id: int | None, origin: str) -> None:

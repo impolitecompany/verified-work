@@ -19,10 +19,8 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app/client
 COPY client/pyproject.toml client/uv.lock client/README.md /app/client/
 COPY client/src /app/client/src
-# The locked market, mpp and kms extras. uvicorn (provider_cli serve) is only in the dev group of the
-# lock, so it and click are added at the locked versions without resolving anything else.
+# The locked market (which includes uvicorn, for provider_cli serve), mpp and kms extras.
 RUN uv sync --frozen --no-dev --no-editable --extra market --extra mpp --extra kms \
-    && uv pip install --python /app/client/.venv/bin/python --no-deps uvicorn==0.57.0 click==8.5.1 \
     && rm -rf /root/.cache
 
 # The runtime image: the virtual environment without uv or the sources it was built from.

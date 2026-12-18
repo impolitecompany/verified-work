@@ -511,7 +511,10 @@ def create_app(
     add_payment_routes(app, gateway, limit_ip)
     if gateway is not None:
         # After the benchmark table exists: a paid run that a restart cut off, or that failed, is a refund owed.
+        # Then on the answer jobs' timer, right after each sweep, so that a payment whose job lost its process
+        # is found within minutes, not at the next start (mpp_gateway.PaymentLedger.reconcile).
         gateway.ledger.reconcile()
+        answer_jobs.every_sweep(gateway.ledger.reconcile)
     if benchmark is _DEFAULT and settings.benchmark.purge_seconds > 0:
         # Retention must hold on an idle service too: expired reports go on a timer, like the market's watcher.
         app.state.benchmarks.watch_in_thread(settings.benchmark.purge_seconds)

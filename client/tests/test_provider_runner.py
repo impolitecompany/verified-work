@@ -112,7 +112,11 @@ signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         body = json.dumps({"address": "0x" + "ab" * 20}).encode()
-        self.send_response(200 if self.path == "/v1/provider" else 404)
+        status = 200 if self.path == "/v1/provider" else 404
+        if mode == "unavailable" and status == 200:
+            status = 503
+            body = json.dumps({"error": {"code": "unavailable", "message": "the breaker is open"}}).encode()
+        self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -159,6 +163,33 @@ def test_a_child_that_exits_is_restarted_with_growing_backoff_and_logged(tmp_pat
     assert "flaky | RUNNER: EXITED with code 3" in log and "restart 1 in 0.05s" in log and "restart 2 in 0.1s" in log
     assert "restart 4 in 0.2s" in log  # capped at max_seconds
     assert sup.children[0].restarts == 0 and all(c.state == "stopped" for c in sup.children)
+
+
+def test_a_provider_that_cannot_buy_calls_makes_health_503_with_its_reason(tmp_path: Path) -> None:
+    loaded = load_runner(runner(provider("good", free_port()), provider("broke", free_port(), mode="unavailable"),
+                                stop_grace_seconds=0.5))  # fmt: skip
+    sup, _ = supervisor(tmp_path, loaded)
+
+    async def scenario() -> None:
+        task = asyncio.ensure_future(sup.run())
+        broke = sup.children[1]
+        await until(lambda: sup.children[0].process is not None and broke.process is not None)
+
+        async def reported() -> bool:
+            await sup.health()
+            return broke.state == "unavailable"
+
+        await until(reported)
+        status, body = await sup.health()
+        assert status == 503 and body["status"] == "degraded"
+        assert body["providers"]["broke"] == body["providers"]["broke"] | {"up": False, "state": "unavailable",
+                                                                           "reason": "the breaker is open"}  # fmt: skip
+        assert body["providers"]["good"]["up"] is True and "reason" not in body["providers"]["good"]
+        assert broke.restarts == 0  # running but unable to buy is reported, not restarted
+        sup.stop()
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(scenario())
 
 
 def test_health_is_ok_when_every_provider_answers_and_stop_ends_every_child(tmp_path: Path) -> None:
@@ -258,11 +289,7 @@ def test_the_channel_store_survives_a_restart_and_refuses_a_damaged_file(tmp_pat
     first.delete("chan:y")
     assert FileChannelKv(path).get("chan:x") == '{"deposit":"5"}' and FileChannelKv(path).get("chan:y") is None
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    full, room = json.dumps({"channelId": "0xfull", "cumulativeAmount": "950"}), json.dumps({"cumulativeAmount": "100"})
-    first.set("chan:full", full)
-    first.set("chan:room", room)
-    assert FileChannelKv(path).retire_spent(1_000, 100) == ["0xfull"]  # 950 + 100 > 1000: cannot pay another call
-    assert FileChannelKv(path).get("chan:full") is None and FileChannelKv(path).get("chan:room") == room
+    assert FileChannelKv(path).items() == {"chan:x": '{"deposit":"5"}'}
     path.write_text("{not json")
     with pytest.raises(ValueError, match="refusing to start"):
         FileChannelKv(path)

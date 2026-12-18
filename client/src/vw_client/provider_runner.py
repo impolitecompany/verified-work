@@ -31,8 +31,12 @@ that doubles from `initial_seconds` up to `max_seconds`, and falls back once a c
 `reset_after_seconds`. SIGTERM or SIGINT stops every child (SIGTERM, then SIGKILL after
 `stop_grace_seconds`) and the runner exits 0. Every line a child prints goes to stdout as `name | line`.
 
-`GET /healthz` answers 200 when every provider's process is running and answers `GET /v1/provider`, and
-503 otherwise; the body names the state, pid, restart count and address of each provider.
+`GET /healthz` answers 200 when every provider's process is running and answers `GET /v1/provider` with
+200, and 503 otherwise; the body names the state, pid, restart count and address of each provider. A
+provider that runs but cannot buy a model call (its breaker is open, its daily cap is reached, or a spent
+session channel cannot be replaced) answers `/v1/provider` with 503: its state is `unavailable` and the
+body gives its reason. The runner does not restart it for that: a restart would reset its breaker and
+its daily ledger, which are kept in memory.
 """
 
 from __future__ import annotations
@@ -180,16 +184,28 @@ def provider_command(config_path: Path, command: str = "serve") -> list[str]:
     return [sys.executable, "-u", "-m", "vw_client.provider_cli", command, "--config", str(config_path)]
 
 
+async def _read_all(reader: asyncio.StreamReader, limit: int) -> bytes:
+    """Reads until the peer closes (the probe asks for `Connection: close`) or `limit` bytes arrive."""
+    chunks: list[bytes] = []
+    size = 0
+    while size < limit and (chunk := await reader.read(limit - size)):
+        chunks.append(chunk)
+        size += len(chunk)
+    return b"".join(chunks)
+
+
 @dataclass
 class Child:
     provider: Provider
     config_path: Path
-    state: str = "starting"  # starting, running, waiting (to restart), stopped
+    # starting, running, unavailable (runs, but cannot buy a model call), waiting (to restart), stopped
+    state: str = "starting"
     pid: int | None = None
     restarts: int = 0
     process: asyncio.subprocess.Process | None = None
     started: float = 0.0
     address: str | None = None
+    reason: str | None = None  # why an unavailable provider cannot buy a call, from its 503
 
 
 class Supervisor:
@@ -237,7 +253,7 @@ class Supervisor:
         name, restart = child.provider.name, self.runner.restart
         delay = restart.initial_seconds
         while not self._stop.is_set():
-            child.state, child.started, child.address = "starting", time.monotonic(), None
+            child.state, child.started, child.address, child.reason = "starting", time.monotonic(), None, None
             try:
                 process = await asyncio.create_subprocess_exec(
                     *self.command(child.config_path), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
@@ -295,21 +311,30 @@ class Supervisor:
             self.log(name, line.decode(errors="replace").rstrip("\n"))
 
     async def probe(self, child: Child) -> bool:
-        """Whether the child's process runs and answers GET /v1/provider with 200; records its address."""
+        """Whether the child's process runs and answers GET /v1/provider with 200; records its address.
+        A 503 means the process runs but cannot buy a model call (see `ProviderNode.unavailable`): the
+        child is `unavailable`, with the reason it gave, and not up."""
         if child.process is None or child.process.returncode is not None:
             return False
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", child.provider.port), 2)
             writer.write(b"GET /v1/provider HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            raw = await asyncio.wait_for(reader.read(65536), 2)
+            raw = await asyncio.wait_for(_read_all(reader, 65536), 2)  # one read can stop before the body
             writer.close()
         except (OSError, TimeoutError):
             return False
         head, _, body = raw.partition(b"\r\n\r\n")
         status = head.split(b"\r\n", 1)[0].split()
+        if len(status) >= 2 and status[1] == b"503":
+            child.state = "unavailable"
+            try:
+                child.reason = str(json.loads(body)["error"]["message"])[:300]
+            except (ValueError, KeyError, TypeError):
+                child.reason = None
+            return False
         if len(status) < 2 or status[1] != b"200":
             return False
-        child.state = "running"
+        child.state, child.reason = "running", None
         try:
             child.address = str(json.loads(body)["address"])
         except (ValueError, KeyError, TypeError):
@@ -321,6 +346,7 @@ class Supervisor:
         report = {
             child.provider.name: {"up": ok, "state": child.state, "pid": child.pid, "restarts": child.restarts,
                                   "port": child.provider.port, "address": child.address}
+            | ({"reason": child.reason} if not ok and child.reason else {})
             for child, ok in zip(self.children, up, strict=True)
         }  # fmt: skip
         healthy = all(up)

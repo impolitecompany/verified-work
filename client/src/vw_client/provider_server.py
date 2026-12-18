@@ -382,6 +382,19 @@ class ProviderNode:
             self.domain.verifying_contract, self.token,
         )  # fmt: skip
 
+    def unavailable(self) -> str | None:
+        """Why this provider cannot buy a model call now, or None when it can. Asked of the model access
+        (`MppAccess.unavailable`: an open breaker, the daily cap reached, a spent session channel that
+        cannot be replaced); an access without the method is always available."""
+        check = getattr(self.access, "unavailable", None)
+        if not callable(check):
+            return None
+        try:
+            reason = check()
+        except Exception as error:  # noqa: BLE001 - a health check that fails says unhealthy
+            return f"the model access health check failed: {type(error).__name__}"
+        return str(reason) if reason else None
+
     def registration(self, endpoint: str) -> Registration:
         """A signed registration for a relayer."""
         unsigned = Registration(
@@ -847,6 +860,11 @@ def create_provider_app(node: ProviderNode, max_body_bytes: int = 256 * 1024) ->
         return route
 
     def info(_: dict[str, Any]) -> dict[str, Any]:
+        # Identity is public. While no model call can be bought it answers 503 with the reason instead,
+        # so that a health check (the runner's /healthz) and a relayer see the provider as unavailable.
+        reason = node.unavailable()
+        if reason is not None:
+            raise ProviderError("unavailable", reason, 503)
         return node.info().to_json()
 
     def quote(body: dict[str, Any]) -> dict[str, Any]:

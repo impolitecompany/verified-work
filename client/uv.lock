@@ -2087,6 +2087,7 @@ market = [
     { name = "eth-account" },
     { name = "httpx" },
     { name = "starlette" },
+    { name = "uvicorn" },
 ]
 mpp = [
     { name = "pympp", extra = ["tempo"] },
@@ -2117,6 +2118,7 @@ requires-dist = [
     { name = "pycryptodome", specifier = ">=3.20" },
     { name = "pympp", extras = ["tempo"], marker = "extra == 'mpp'", specifier = ">=0.32,<0.33" },
     { name = "starlette", marker = "extra == 'market'", specifier = ">=0.40" },
+    { name = "uvicorn", marker = "extra == 'market'", specifier = ">=0.30" },
 ]
 provides-extras = ["market", "mpp", "kms"]
 
