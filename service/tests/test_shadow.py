@@ -203,3 +203,40 @@ def test_a_restart_fails_interrupted_shadow_jobs_and_gives_their_holds_back(tmp_
     rows = {row.id: row for row in shadows.rows([key.id], 0)}
     assert rows[queued].status == "failed" and rows[queued].price_micro == 0
     assert rows[billed].status == "failed" and rows[billed].price_micro == SHADOW_PRICE
+
+
+CASES = [  # (answer, label) pairs where a generic canonical form and a task rule can disagree
+    ("1,000.00", "1000"), ("1000.004", "1000"), ("$12.50", "12.5"), ("12.6", "12.5"), ("Forty Two", "forty two"),
+    (" sku-0042 ", "SKU-0042"), ("sku-9", "SKU-0042"), ("", "0"), ("abc", "1"),
+]
+RULES = [
+    {"rule": "numeric", "tolerance": "0.01"}, {"rule": "exact"}, {"rule": "casefold"},
+    {"rule": "catalog", "catalog": ["SKU-0042", "SKU-0043"]},
+]
+
+
+@pytest.mark.parametrize("scoring", RULES)
+def test_shadow_scoring_gives_the_benchmark_verdict_on_every_case(scoring: dict[str, Any]) -> None:
+    from vw_service.shadow import scorer, shadow_task
+
+    task, compare = shadow_task(scoring), scorer(scoring)
+    for answer, label in CASES:
+        canon_answer, canon_label = task.canonical(answer), task.canonical(label)
+        benchmark = canon_answer is not None and canon_label is not None and task.correct(canon_answer, canon_label)
+        assert compare(answer, label) is benchmark, (scoring, answer, label)
+
+
+def test_a_shadow_job_with_a_rule_is_compared_and_labelled_by_that_rule(tmp_path: Path) -> None:
+    world = world_for(tmp_path)
+    owner = world.sign_up("ada@example.com")
+    numeric = {"rule": "numeric", "tolerance": "0.01"}
+    job = shadow(world, owner["auth"], AGREE, "42.00", scoring=numeric)  # ours is "42"
+    assert job["agree"] is True and job["scoring"] == numeric
+    assert shadow(world, owner["auth"], AGREE, "42.00")["agree"] is False  # the generic comparison differs
+    labelled = world.client.post(f"/v1/shadow/{job['id']}/label", json={"label": "42.004"}, headers=owner["auth"]).json()
+    assert labelled["ours_correct"] is True and labelled["theirs_correct"] is True
+    bad = world.client.post(
+        "/v1/shadow", json={"task": AGREE, "their_answer": "42", "scoring": {"rule": "catalog"}}, headers=owner["auth"]
+    )
+    assert bad.status_code == 422 and bad.json()["error"]["code"] == "bad_scoring"
+    assert world.client.get("/v1/account", headers=owner["auth"]).json()["balance"] == 10_000_000 - 2 * SHADOW_PRICE

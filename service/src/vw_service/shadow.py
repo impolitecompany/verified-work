@@ -23,10 +23,13 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Annotated, Any
+from decimal import Decimal, InvalidOperation
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, Query
 from pydantic import BaseModel, ConfigDict, Field
+from vw_client.benchmark import BenchmarkError
+from vw_client.benchmark import Task as BenchmarkTask
 from vw_client.canonical import canonical
 
 from .billing import Billing, Hold
@@ -72,6 +75,31 @@ MIGRATIONS = (
     ("shadow_jobs", "hold_reference", "TEXT"),
 )
 EXTERNAL_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
+
+
+def scorer(scoring: dict[str, Any] | None) -> Callable[[str | None, str | None], bool]:
+    """How two answers are compared: with `scoring` (a benchmark task's rule, tolerance and catalog), exactly as a
+    benchmark compares an answer with its label, so shadow and benchmark results agree; without it, `same`."""
+    if not scoring:
+        return same
+    task = shadow_task(scoring)
+
+    def compare(answer: str | None, reference: str | None) -> bool:
+        ours, theirs = task.canonical(answer), task.canonical(reference)
+        return ours is not None and theirs is not None and task.correct(ours, theirs)
+
+    return compare
+
+
+def shadow_task(scoring: dict[str, Any]) -> BenchmarkTask:
+    try:
+        return BenchmarkTask(
+            name="shadow", instruction="shadow comparison", field="answer", answer_format="", rule=str(scoring["rule"]),
+            tolerance=Decimal(str(scoring.get("tolerance") or "0")),
+            catalog=tuple((str(item), "") for item in scoring.get("catalog") or ()),
+        )  # fmt: skip
+    except (BenchmarkError, InvalidOperation, KeyError) as error:
+        raise ApiError(422, "bad_scoring", f"scoring is not valid: {error}") from None
 
 
 def same(a: str | None, b: str | None) -> bool:
@@ -228,8 +256,9 @@ class ShadowStore:
         if row.status in OPEN:
             raise ApiError(409, "not_finished", "label a shadow job once it is done")
         content = row.content | {"label": label}
-        ours = same(content.get("our_answer"), label) if row.status == "done" else None
-        theirs = same(content.get("their_answer"), label)
+        compare = scorer(content.get("scoring"))
+        ours = compare(content.get("our_answer"), label) if row.status == "done" else None
+        theirs = compare(content.get("their_answer"), label)
         with self._db.begin(True) as con:
             con.execute(
                 "UPDATE shadow_jobs SET labelled = 1, labelled_at = ?, ours_correct = ?, theirs_correct = ?, sealed = ?"
@@ -318,8 +347,18 @@ class ShadowQueue:
         self._pool.submit(run)
 
 
+class ScoringIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    rule: Literal["exact", "casefold", "numeric", "catalog"]
+    tolerance: str | None = Field(default=None, pattern=r"^[0-9]{1,9}(\.[0-9]{1,12})?$")
+    catalog: list[str] | None = Field(default=None, max_length=10_000)
+
+
 class ShadowIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    scoring: ScoringIn | None = Field(
+        default=None, description="compare answers by this benchmark rule (as a benchmark does); default: canonical forms"
+    )
     task: str = Field(min_length=1)
     their_answer: str = Field(max_length=2000)
     their_cost_usd: str | None = Field(default=None, pattern=r"^[0-9]{1,6}(\.[0-9]{1,12})?$")
@@ -347,7 +386,8 @@ class ShadowOut(BaseModel):
     created_at: int
     finished_at: int | None
     expires_at: int
-    agree: bool | None = Field(description="our answer equals your system's (canonical forms)")
+    agree: bool | None = Field(description="our answer equals your system's (by `scoring`, else canonical forms)")
+    scoring: dict[str, Any] | None = None
     decided_by: str | None = Field(description="low_cost, mid, trusted or nobody")
     price: int = Field(description="micro-dollars charged; 0 when the job ended with no answer")
     their_cost_usd: float | None
@@ -381,7 +421,7 @@ def public(row: ShadowRow) -> dict[str, Any]:
         "agree": row.agree, "decided_by": row.decided_by, "price": row.price_micro,
         "their_cost_usd": None if row.their_cost_nano is None else row.their_cost_nano / 1e9,
         "their_answer": content.get("their_answer"), "our_answer": content.get("our_answer"),
-        "label": content.get("label"), "labelled": row.labelled, "ours_correct": row.ours_correct,
+        "label": content.get("label"), "scoring": content.get("scoring"), "labelled": row.labelled, "ours_correct": row.ours_correct,
         "theirs_correct": row.theirs_correct, "receipt_id": row.receipt_id, "settlement_ref": row.settlement_ref,
         "content_stored": row.content is not None, "error": row.error,
     }  # fmt: skip
@@ -407,7 +447,10 @@ def add_shadow_routes(
     Account = Annotated[KeyRow, Depends(require_account)]
     storage_off = "no shadow job is accepted: the service has no data key to seal its content with"
 
-    def work(shadow_id: str, prepared: Any, task: str, their_answer: str, task_class: str, hold: Hold, key: KeyRow) -> None:
+    def work(
+        shadow_id: str, prepared: Any, task: str, their_answer: str, task_class: str, hold: Hold, key: KeyRow,
+        scoring: dict[str, Any] | None = None,
+    ) -> None:  # fmt: skip
         shadows.running(shadow_id)
         try:
             run = runner_for().run(prepared, task, task_class, key.id, kind="shadow", origin=origin_for(key, hold))
@@ -426,7 +469,7 @@ def add_shadow_routes(
         else:
             billing.release(hold)
             price = 0
-        agree = same(run.answer, their_answer) if run.completed else False
+        agree = scorer(scoring)(run.answer, their_answer) if run.completed else False
         shadows.finish(
             shadow_id, status="done", agree=agree, decided_by=run.decided_by, receipt_id=run.receipt_id,
             settlement_ref=run.cost.settlement_ref, price=price, cost_nano=run.cost.total_nano, our_answer=run.answer,
@@ -439,6 +482,9 @@ def add_shadow_routes(
         if not shadows.can_store:
             raise ApiError(503, "shadow_storage_off", storage_off)
         check_prompt(body.task)
+        scoring = None if body.scoring is None else body.scoring.model_dump(exclude_none=True)
+        if scoring is not None:
+            shadow_task(scoring)  # refused here, before anything is held, when the rule is not valid
         if body.id is not None:
             if not EXTERNAL_ID.fullmatch(body.id):
                 raise ApiError(422, "bad_id", "id may hold letters, digits and _ . : - only, up to 100 characters")
@@ -458,14 +504,14 @@ def add_shadow_routes(
             raise
         try:
             shadow_id = shadows.create(
-                key.id, body.id, task_class, their_cost, hold.price, {"task": body.task, "their_answer": body.their_answer},
+                key.id, body.id, task_class, their_cost, hold.price, {"task": body.task, "their_answer": body.their_answer} | ({"scoring": scoring} if scoring else {}),
                 hold.reference,
             )
         except BaseException:
             queue.unreserve()
             billing.release(hold)
             raise
-        queue.submit(lambda: work(shadow_id, prepared, body.task, body.their_answer, task_class, hold, key))
+        queue.submit(lambda: work(shadow_id, prepared, body.task, body.their_answer, task_class, hold, key, scoring))
         log(logger, "shadow_queued", shadow_id=shadow_id, key_id=key.id)
         return {"id": shadow_id, "status": "queued", "status_url": f"/v1/shadow/{shadow_id}", "price": hold.price}
 
