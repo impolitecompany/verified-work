@@ -23,10 +23,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .provider_server import ANSWER_SYSTEM_PROMPT, ModelFailure, ModelReply, read_answer
@@ -395,6 +397,77 @@ class MppAccess:
             self._thread.join(5)
 
 
+class FileChannelKv:
+    """A JSON file as the key-value backend of pympp's session channel store, so that a restarted
+    process finds the channel it opened and keeps signing vouchers on it instead of opening another
+    and leaving the first deposit locked. One file per provider process: pympp keys a channel by payee,
+    token, escrow and chain, not by payer, so two processes must never share a file. Writes go to a
+    temporary file that replaces the old one. A file that cannot be read is an error, never treated as
+    empty: forgetting a channel strands its deposit."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._read()  # refuse to start on a damaged file
+
+    def _read(self) -> dict[str, str]:
+        try:
+            data = json.loads(self.path.read_text())
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as error:
+            raise ValueError(f"refusing to start: the channel store {self.path} cannot be read ({error})") from None
+        if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+            raise ValueError(f"refusing to start: the channel store {self.path} is not a JSON object of strings")
+        return data
+
+    def _write(self, data: dict[str, str]) -> None:
+        temporary = self.path.with_name(self.path.name + ".tmp")
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "w") as handle:
+            handle.write(json.dumps(data, indent=1, sort_keys=True))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, self.path)
+
+    def get(self, key: str) -> str | None:
+        with self._lock:
+            return self._read().get(key)
+
+    def set(self, key: str, value: str) -> None:
+        with self._lock:
+            self._write(self._read() | {key: value})
+
+    def delete(self, key: str) -> None:
+        with self._lock:
+            data = self._read()
+            if data.pop(key, None) is not None:
+                self._write(data)
+
+    def retire_spent(self, cumulative_limit: int, headroom: int) -> list[str]:
+        """Forgets every channel whose vouchers already authorize more than `cumulative_limit - headroom`:
+        pympp refuses a voucher past `max_deposit`, so such a channel cannot pay for another call, and
+        reusing it after a restart would fail every call. At most `headroom` of its deposit is left
+        unauthorized; that part comes back when the channel is closed. Returns the channel ids forgotten.
+        Call it before the store is in use."""
+        retired = []
+        with self._lock:
+            data = self._read()
+            for key, value in list(data.items()):
+                try:
+                    entry = json.loads(value)
+                    spent = int(entry["cumulativeAmount"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if spent + headroom > cumulative_limit:
+                    retired.append(str(entry.get("channelId", key)))
+                    del data[key]
+            if retired:
+                self._write(data)
+        return retired
+
+
 def tempo_methods(
     service: UpstreamService,
     limits: SpendLimits,
@@ -402,10 +475,15 @@ def tempo_methods(
     key_env: str = "TEMPO_PRIVATE_KEY",
     root_account: str | None = None,
     expected_recipients: Sequence[str] | None = None,
+    channel_store: str | Path | None = None,
 ) -> list[Any]:
     """pympp client methods for `service`, signing with the key named by the environment variable
     `key_env` (read by pympp; never read, returned or logged here). `root_account` is the wallet
     address when the key is a Tempo access key. Refuses a chain other than Tempo mainnet or testnet.
+
+    For the session intent the channel is pinned to the service's origin and currencies, and
+    `channel_store` names a file that keeps the open channel across restarts (`FileChannelKv`);
+    without it the channel is remembered in memory only, and a restart opens a new one.
     """
     if service.chain_id not in (TEMPO_MAINNET, TEMPO_TESTNET):
         raise ValueError("refusing to start: upstream payments are only made on Tempo")
@@ -425,8 +503,22 @@ def tempo_methods(
             )
         ]
     from decimal import Decimal
+    from urllib.parse import urlsplit
 
-    from mpp.methods.tempo.session.client import session
+    from mpp.methods.tempo.session.client import create_json_channel_store, session
 
+    # max_deposit caps both the channel's deposit and the cumulative amount its vouchers authorize.
     deposit = str(Decimal(limits.session_deposit_cap) / Decimal(10**6))
-    return [session(account=account, max_deposit=deposit, allowed_chain_ids=[service.chain_id])]
+    parts = urlsplit(service.url)
+    store = None
+    if channel_store:
+        kv = FileChannelKv(channel_store)
+        for channel in kv.retire_spent(limits.session_deposit_cap, limits.per_call_max):
+            print(f"session channel {channel} is spent up to session_deposit_cap; a new one will be opened", flush=True)
+        store = create_json_channel_store(kv)
+    method = session(
+        account=account, max_deposit=deposit, allowed_chain_ids=[service.chain_id],
+        currencies=list(service.currencies), origin=f"{parts.scheme}://{parts.netloc}",
+        expected_recipients=list(expected_recipients) if expected_recipients else None, channel_store=store,
+    )  # fmt: skip
+    return [method]

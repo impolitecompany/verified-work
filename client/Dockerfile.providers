@@ -1,0 +1,44 @@
+# Several reference providers in one container, supervised by vw_client.provider_runner. Build from the
+# repository root, like the service image:
+#
+#     docker build -f client/Dockerfile.providers -t vw-providers .
+#
+# The image holds no key, no token, no runner config and no recorded model calls. The runner config comes
+# from a file mounted at run time or from the variable VW_PROVIDERS_JSON (see "Several providers in one
+# container" in client/README.md); secrets come from the task's environment.
+FROM python:3.12-slim AS build
+
+COPY --from=ghcr.io/astral-sh/uv:0.13.8 /uv /bin/uv
+
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /app/client
+COPY client/pyproject.toml client/uv.lock client/README.md /app/client/
+COPY client/src /app/client/src
+# The locked market, mpp and kms extras. uvicorn (provider_cli serve) is only in the dev group of the
+# lock, so it and click are added at the locked versions without resolving anything else.
+RUN uv sync --frozen --no-dev --no-editable --extra market --extra mpp --extra kms \
+    && uv pip install --python /app/client/.venv/bin/python --no-deps uvicorn==0.57.0 click==8.5.1 \
+    && rm -rf /root/.cache
+
+# The runtime image: the virtual environment without uv or the sources it was built from.
+FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+COPY --from=build /app/client/.venv /app/client/.venv
+
+# Not root. /data/providers keeps each session provider's open channel (channel_store), so that a
+# restarted process reuses it; mount a volume there for it to outlive the container.
+RUN useradd --uid 10001 --no-create-home --home-dir /app --shell /usr/sbin/nologin app \
+    && mkdir -p /data/providers && chown -R app /data
+USER app
+ENV PATH="/app/client/.venv/bin:$PATH"
+
+# Providers listen on 127.0.0.1 (9101 and up by convention); the runner's health endpoint on 9100.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD ["python", "-m", "vw_client.provider_runner", "health", "--port", "9100"]
+CMD ["python", "-m", "vw_client.provider_runner", "serve", "--config-env", "VW_PROVIDERS_JSON"]

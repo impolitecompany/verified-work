@@ -283,6 +283,7 @@ Installed with the extras `market` (signing, the provider protocol and server, t
 | `provider_protocol.py` | The provider protocol `vw-provider/2` (low-cost, mid and trusted roles; `prepare` before a job exists, and a commit that is declined when there is no answer): its specification, messages and the client a relayer uses |
 | `provider_server.py` | The reference provider: `ProviderNode` and its HTTP app; model access is pluggable (`RecordedAccess`, `OpenAICompatibleAccess`, `mpp_access.MppAccess`) |
 | `provider_cli.py` | `python -m vw_client.provider_cli check|serve|register --config provider.json`. The provider's signing key is a local key (`"key_env"`: the name of a variable) or a KMS key (`"kms_key"`: id, alias or ARN), never both. The payer key of its upstream MPP payments (`"payer_key_env"`) can only be local: pympp 0.32 signs Tempo transactions from the raw key (`TempoAccount.private_key`) and offers no signer hook, so keep that account's balance small |
+| `provider_runner.py`, `provider_lineup.py` | Several providers in one container, and the config generator for them (below) |
 | `bids.py` | A provider's standing bid per task class: rolling upstream cost and pass rate, a margin, and a floor at expected cost |
 | `mpp_access.py` | Buys one model answer over MPP with pympp. Refuses to start without a daily cap, a per-call maximum and a session deposit cap; intent `charge` (default) or `session` per upstream service |
 | `mpp_directory.py` | The cached directory listing, its refresh, unpaid 402 quotes, and the pricing table. Cannot pay |
@@ -318,6 +319,48 @@ from the chain; when the chain cannot be read the job counts as unsettled and th
 
 `run_job` gained the ladder (`middle_address`) and the family rule (`families`); without them it behaves as
 before. `python -m vw_client.selection_eval` reports both.
+
+### Several providers in one container
+
+`provider_runner.py` starts one `provider_cli serve` process per provider from one JSON file, restarts a
+process that exits (the delay doubles from 1 second up to 60 and falls back after a minute of uptime),
+stops them all on SIGTERM, and prefixes every line they print with the provider's name. `GET /healthz`
+on 127.0.0.1:9100 answers 200 when every provider's process runs and answers `GET /v1/provider`, and 503
+with the failing provider named otherwise. The provider configs are inline in that one file, so that one
+check covers the whole set: every provider listens on 127.0.0.1 on its own port, has its own signing
+key and its own `access_token_env`, and on chain 4217 says `"allow_mainnet": true` and uses neither
+recorded answers nor `allow_unfunded_jobs`. Each process gets the environment minus the secrets that
+only other providers name. The module docstring has the format.
+
+    python -m vw_client.provider_lineup lineup.json --out providers.json   # short lineup -> runner config
+    python -m vw_client.provider_runner check    --config providers.json   # builds every node, starts nothing
+    python -m vw_client.provider_runner serve    --config providers.json   # or --config-env VW_PROVIDERS_JSON
+    python -m vw_client.provider_runner register --config providers.json [--only NAME ...]
+
+`provider_lineup.py` turns one line per provider (name, directory service id or URL, model, family,
+roles, intent, max_tokens, port, KMS key) plus shared settings into the runner's file, checked against
+the cached MPP directory and the recorded 402 quotes: the service lists the intent, the currencies are
+among its assets and offered for that intent, and the recorded quote is within `per_call_max`. It prints
+the variables to set. `examples/provider-lineup.example.json` has placeholder values only.
+
+The image is `client/Dockerfile.providers` (`docker build -f client/Dockerfile.providers .` from the
+repository root): the locked `market`, `mpp` and `kms` extras plus uvicorn, run as a non-root user, with
+no key, token or config inside. Its default command reads the runner config from `VW_PROVIDERS_JSON`.
+
+Registration is a separate command, not part of start-up. A registration is signed and changes what
+the relayer stores; an approved provider that registers with changed details goes back to pending.
+Because every provider keeps its access token in a variable, a restarted process still holds the token
+its registration signed, and nothing has to be registered again after a restart. Run `register` when a
+provider is added or its endpoint, roles, task classes or family change, then approve it.
+
+Session providers keep their open channel in `channel_store`, by default
+`/data/providers/<name>/channels.json`, so that a restarted process signs vouchers on the channel it
+opened instead of opening another. One deposit is at most `session_deposit_cap`, which also caps what the
+channel's vouchers may authorize in total: a channel within `per_call_max` of that total is forgotten at
+the next start and a new one is opened, but a running process does not rotate it, so once a channel is
+spent every call fails until the process restarts. The file lives as long as its volume: a new container without
+it opens new channels, and the old deposits stay locked in escrow until the service closes the channel
+or the payer requests the close and withdraws.
 
 ## The benchmark (`benchmark.py`)
 

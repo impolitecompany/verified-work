@@ -1,0 +1,32 @@
+{
+ "common": {
+  "allow_mainnet": false,
+  "chain_id": 42431,
+  "settlement": "0x0000000000000000000000000000000000000001",
+  "token": "0x20c000000000000000000000b9537d11c60e8b50",
+  "fee_bps": 200,
+  "task_classes": ["arith", "string", "trace"],
+  "rpc_url_env": "VW_PROVIDER_RPC_URL",
+  "relayer": "http://127.0.0.1:8000",
+  "payer_key_env": "VW_PAYER_KEY",
+  "upstream_chain_id": 4217,
+  "currencies": ["0x20c000000000000000000000b9537d11c60e8b50"],
+  "limits": {"daily_cap": 2000000, "per_call_max": 20000, "session_deposit_cap": 500000},
+  "bid": {"margin_bps": 2000}
+ },
+ "runner": {
+  "health": {"port": 9100},
+  "state_dir": "/data/providers"
+ },
+ "providers": [
+  {"name": "example-a", "service": "openrouter", "model": "openai/gpt-oss-120b", "family": "openai",
+   "roles": ["low_cost"], "intent": "session", "max_tokens": 1024, "port": 9101,
+   "kms_key": "alias/example-provider-a"},
+  {"name": "example-b", "service": "https://openrouter.mpp.tempo.xyz", "model": "google/gemma-3-27b-it",
+   "family": "google", "roles": ["low_cost"], "intent": "session", "max_tokens": 1024, "port": 9102,
+   "kms_key": "alias/example-provider-b"},
+  {"name": "example-trusted", "service": "openrouter", "model": "anthropic/claude-sonnet-5.5",
+   "family": "anthropic", "roles": ["trusted"], "intent": "session", "max_tokens": 1024, "port": 9103,
+   "kms_key": "alias/example-provider-trusted"}
+ ]
+}

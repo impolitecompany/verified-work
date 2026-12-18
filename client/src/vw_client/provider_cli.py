@@ -48,7 +48,10 @@ registered with can give it work; set `"access_token_env"` to keep the token acr
 
 `intent` is "charge" (the default: one on-chain payment per model call, each visible on Tempo) or
 "session" (a channel: two transactions per session, vouchers off-chain in between). Limits are in
-base units of the 6-decimal payment token.
+base units of the 6-decimal payment token. `"currencies"` lists the tokens the provider pays in (OUSD
+and USDC.e by default); a session's deposit, and the total its vouchers may authorize, is at most
+`session_deposit_cap`. `"channel_store"` names a file that keeps an open session channel across
+restarts; without it a restart opens a new channel and the old deposit stays locked until closed.
 """
 
 from __future__ import annotations
@@ -56,6 +59,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -133,7 +137,7 @@ def build_access(access: Mapping[str, Any], env: Mapping[str, str], ledger: Any 
         return model_access, round((200 * price_in + max_tokens / 4 * price_out) * 1e3), "openai"
     if kind != "mpp":
         raise ConfigError("access.kind must be 'mpp', 'openai' or 'recorded'")
-    from .mpp_access import MppAccess, SpendLedger, SpendLimits, UpstreamService, tempo_methods
+    from .mpp_access import OUSD, USDC_E, MppAccess, SpendLedger, SpendLimits, UpstreamService, tempo_methods
     from .mpp_directory import Directory, DirectoryError, quoted_amount
 
     limits_raw = access.get("limits") or {}
@@ -154,16 +158,28 @@ def build_access(access: Mapping[str, Any], env: Mapping[str, str], ledger: Any 
     if intent not in listed.intents:
         raise ConfigError(f"service {listed.id} does not list the {intent} intent (it lists {listed.intents})")
     model = str(_need(access, "model"))
+    currencies = access.get("currencies", [OUSD, USDC_E])
+    if (
+        not isinstance(currencies, list) or not currencies
+        or not all(isinstance(c, str) and re.fullmatch(r"0x[0-9a-fA-F]{40}", c) for c in currencies)
+    ):  # fmt: skip
+        raise ConfigError("access.currencies must be a non-empty list of token addresses")
     try:
         service = UpstreamService(
             service=listed.id, url=listed.url + endpoint.path, model=model, intent=intent, max_tokens=max_tokens,
-            shape=shape, chain_id=int(access.get("chain_id", 4217)),
+            shape=shape, chain_id=int(access.get("chain_id", 4217)), currencies=tuple(c.lower() for c in currencies),
         )  # fmt: skip
     except ValueError as error:
         raise ConfigError(str(error)) from None
     key_env = str(access.get("payer_key_env", "TEMPO_PRIVATE_KEY"))
     secret_from(env, key_env, "the payer wallet key or Tempo access key")  # presence only; pympp reads it
-    methods = tempo_methods(service, limits, key_env=key_env, root_account=access.get("root_account"))
+    try:
+        methods = tempo_methods(
+            service, limits, key_env=key_env, root_account=access.get("root_account"),
+            channel_store=access.get("channel_store") or None,
+        )  # fmt: skip
+    except ValueError as error:
+        raise ConfigError(str(error)) from None
     quoted = quoted_amount(listed.id, model, max_tokens, intent)
     # Starting estimate: the recorded 402 quote for this request when there is one, else the per-call limit.
     start_nano = (quoted if quoted is not None else limits.per_call_max) * 1_000

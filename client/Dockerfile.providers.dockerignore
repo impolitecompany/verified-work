@@ -1,0 +1,8 @@
+# The build context is the repository root. Only the client package goes in.
+*
+!client/pyproject.toml
+!client/uv.lock
+!client/README.md
+!client/src
+**/__pycache__
+**/*.pyc
