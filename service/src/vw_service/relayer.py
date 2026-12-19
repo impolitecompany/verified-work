@@ -17,6 +17,7 @@ What the relayer is trusted for, and what it is not:
 
 from __future__ import annotations
 
+import json
 import logging
 import random
 import secrets
@@ -26,6 +27,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -36,6 +38,7 @@ from vw_client.provider_protocol import (
     ROLES,
     CommitReply,
     JobRequest,
+    PrepareReport,
     ProtocolError,
     ProviderClient,
     Quote,
@@ -44,7 +47,7 @@ from vw_client.provider_protocol import (
     TrustedReply,
 )
 from vw_client.ranking import NotEnoughProviders
-from vw_client.selection import select_pair_by_agreement
+from vw_client.selection import score_pairs, select_pair_by_agreement
 from vw_client.settlement import (
     ZERO32,
     Domain,
@@ -94,9 +97,28 @@ OLD_FORMAT = "OLD_FORMAT"  # a stored settlement written for an earlier contract
 
 _LOG = logging.getLogger("vw_service.relayer")
 
-# Where a request's time goes, per step, for the `job_timing` log line: set by the thread that runs the
-# request, so steps run for other requests at the same time are not mixed in.
-_timing = threading.local()
+@dataclass
+class _Trace:
+    """What one request did, for routing studies: where its time went, which providers were asked to
+    prepare and what they said it cost, and which jobs it proposed. Held by the thread that serves the
+    request, so other requests at the same time are not mixed in."""
+
+    ref: str
+    custody: str
+    origin: str
+    task_class: str
+    began: float = field(default_factory=time.monotonic)
+    steps: dict[str, int] = field(default_factory=dict)
+    prepares: list[tuple[Address, PrepareReport | None]] = field(default_factory=list)
+    proposed: list[tuple[str, Address, Address]] = field(default_factory=list)  # job key, provider A, provider B
+    receipts: list[str] = field(default_factory=list)
+
+
+_traces = threading.local()
+
+
+def _trace() -> _Trace | None:
+    return getattr(_traces, "current", None)
 
 
 @contextmanager
@@ -105,9 +127,9 @@ def _timed(step: str) -> Iterator[None]:
     try:
         yield
     finally:
-        steps = getattr(_timing, "steps", None)
-        if steps is not None:
-            steps[step] = steps.get(step, 0) + round((time.monotonic() - began) * 1000)
+        trace = _trace()
+        if trace is not None:
+            trace.steps[step] = trace.steps.get(step, 0) + round((time.monotonic() - began) * 1000)
 
 
 @dataclass(frozen=True)
@@ -145,6 +167,7 @@ class MarketSettings:
     # A proposal request signed by the caller key (`JobRequest`) is accepted this many seconds either side of
     # its `issuedAt`, and once.
     request_max_age: int = 300
+    release: str = ""  # the deployed release, recorded with each job and prepare row
 
     def __post_init__(self) -> None:
         if self.reveal_window < 10 or self.settle_grace < 60:
@@ -458,11 +481,12 @@ class Relayer:
                     require=keep,
                 )  # fmt: skip
 
-        def is_ready(provider: Address) -> bool | None:
-            """Whether the provider has an answer; None when it would not or could not say."""
+        def is_ready(provider: Address) -> PrepareReport | None:
+            """Whether the provider has an answer, with what it says that cost; None when it would not or
+            could not say."""
             row = candidates[to_hex(provider)][0]
             try:
-                return self._client(row.endpoint, row.access_token).prepare(caller, prompt, task_class)
+                return self._client(row.endpoint, row.access_token).prepare_report(caller, prompt, task_class)
             except ProtocolError:
                 return None
 
@@ -489,7 +513,11 @@ class Relayer:
             unknown = [record.address for record in pair if record.address not in asked]
             asked.update(unknown)
             with _timed("prepare"):
-                answers = dict(zip(unknown, self._pool.map(is_ready, unknown), strict=True))
+                reports = dict(zip(unknown, self._pool.map(is_ready, unknown), strict=True))
+            trace = _trace()
+            if trace is not None:
+                trace.prepares.extend(reports.items())
+            answers = {address: None if report is None else report.ready for address, report in reports.items()}
             ready.update(address for address, answer in answers.items() if answer is True)
             empty = [address for address, answer in answers.items() if answer is False]
             if not empty:
@@ -517,7 +545,38 @@ class Relayer:
         )  # fmt: skip
         rungs = [judge for judge in (middle, top) if judge is not None]
         used = [quotes[to_hex(address)][1] for address in (first.address, second.address, *(j.provider for j in rungs))]
+        trace = _trace()
+        if trace is not None:
+            trace.proposed.append((to_hex(authorization.job_key()), first.address, second.address))
+            self._log_pair_scores(trace, candidates, class_id, task_class, budget - reserved, middle, top, (first, second))
         return Proposal(task_class, authorization, tuple(used))
+
+    def _log_pair_scores(
+        self, trace: _Trace, candidates: Mapping[str, tuple[ProviderRow, Quote]], class_id: bytes, task_class: str,
+        max_total: int, middle: Quote | None, top: Quote, chosen: tuple[ProviderRecord, ProviderRecord],
+    ) -> None:  # fmt: skip
+        """Every pair the selector could have taken, scored as it ranks them and through the whole ladder,
+        next to the pair it took. Telemetry only: nothing here changes the choice."""
+        try:
+            fee_bps = self.backend.fee_bps()
+            names = {address: quote.provider for address, (_, quote) in candidates.items()}
+            with self._lock:
+                history, reputation = shared_state(self.store, self.settings, task_class, class_id, names)
+            records = [ProviderRecord(q.provider, class_id, *reputation.get(q.provider, (0, 0)), q.price) for _, q in candidates.values()]
+            by_mid, by_top = self.db.split_deciders(task_class)
+            rows = score_pairs(
+                records, history, class_id, fee_bps, mid_cost=charge_for(middle.price, fee_bps) if middle else None,
+                top_cost=charge_for(top.price, fee_bps), mid_settles=Fraction(by_mid + 1, by_mid + by_top + 2),
+                policy=self.policy, max_total_cost=max_total,
+                families={q.provider: row.family for row, q in candidates.values()} if self.market.cross_family else None,
+            )  # fmt: skip
+            log(
+                _LOG, "pair_scores", request_ref=trace.ref, task_class=task_class, release=self.market.release,
+                chosen=json.dumps(sorted(to_hex(r.address) for r in chosen)), split_mid=by_mid, split_top=by_top,
+                candidates=json.dumps(rows, separators=(",", ":")),
+            )  # fmt: skip
+        except Exception:  # noqa: BLE001 - telemetry must never fail a request
+            _LOG.exception("pair_scores failed")
 
     # ---- admission -----------------------------------------------------------------------
 
@@ -854,6 +913,9 @@ class Relayer:
         signature: bytes, origin: str, custody: str, key_id: int | None, channel_id: str | None,
     ) -> MarketResult:  # fmt: skip
         receipt_id = "rcpt_" + secrets.token_urlsafe(16)
+        trace = _trace()
+        if trace is not None:
+            trace.receipts.append(receipt_id)
         attempt = self._attempt(rows, auth, signature, prompt, task_class)
         event = self._expected(attempt.settlement) if attempt.settlement is not None else None
         job_key = to_hex(auth.job_key())
@@ -869,7 +931,8 @@ class Relayer:
             paid=(event.paid_a, event.paid_b, event.paid_mid, event.paid_trusted) if event else (0, 0, 0, 0),
             fee=event.fee if event else 0, not_before=attempt.not_before,
             settlement=attempt.settlement.to_json() if attempt.settlement else None, channel_id=channel_id,
-            reason=attempt.reason or None, settle_by=attempt.settle_by,
+            reason=attempt.reason or None, settle_by=attempt.settle_by, release=self.market.release,
+            request_ref=trace.ref if trace is not None else "",
         )  # fmt: skip
         for provider, details in attempt.upstream.items():
             try:
@@ -930,17 +993,57 @@ class Relayer:
         """A request paid from an API key's credit. The service signs the job authorization with a
         caller key it holds: custodial. The key is debited `budget` before any provider works and gets
         back whatever the job does not charge, so two requests can never spend the same credit."""
-        _timing.steps = {}
-        began = time.monotonic()
-        try:
+        with self.traced("custodial", origin, task_class):
             return self._answer_custodial(signer, prompt, task_class, budget, key_id=key_id, origin=origin, train=train, debit=debit)
-        finally:
-            self._log_timing("custodial", origin, began)
 
-    def _log_timing(self, custody: str, origin: str, began: float) -> None:
-        steps, _timing.steps = getattr(_timing, "steps", None) or {}, None
-        total = round((time.monotonic() - began) * 1000)
-        log(_LOG, "job_timing", custody=custody, origin=origin, total_ms=total, **{f"{k}_ms": v for k, v in steps.items()})
+    @contextmanager
+    def traced(self, custody: str, origin: str, task_class: str) -> Iterator[_Trace]:
+        """Traces one request on this thread (see `_Trace`). On the way out, whatever happened: one
+        `job_timing` log line, and one market_prepares row per provider asked to prepare. A request inside
+        another traced request joins it."""
+        outer = _trace()
+        if outer is not None:
+            yield outer
+            return
+        trace = _Trace("req_" + secrets.token_urlsafe(12), custody, origin, task_class)
+        _traces.current = trace
+        try:
+            yield trace
+        finally:
+            _traces.current = None
+            self._close_trace(trace)
+
+    def _close_trace(self, trace: _Trace) -> None:
+        try:
+            log(
+                _LOG, "job_timing", request_ref=trace.ref, custody=trace.custody, origin=trace.origin,
+                task_class=trace.task_class, release=self.market.release, jobs=",".join(k for k, _, _ in trace.proposed),
+                receipts=",".join(trace.receipts), total_ms=round((time.monotonic() - trace.began) * 1000),
+                **{f"{k}_ms": v for k, v in trace.steps.items()},
+            )  # fmt: skip
+            final = trace.proposed[-1][0] if trace.proposed else ""
+            rows = []
+            for provider, report in trace.prepares:
+                named = next((key for key, a, b in trace.proposed if provider in (a, b)), None)
+                upstream = report.upstream if report is not None else {}
+                try:
+                    amount = max(0, int(upstream.get("amount", "0")))
+                except ValueError:
+                    amount = 0
+                rows.append(
+                    {
+                        "request_ref": trace.ref, "release": self.market.release, "origin": trace.origin,
+                        "task_class": trace.task_class, "provider": to_hex(provider),
+                        "ready": None if report is None else report.ready,
+                        "paid_now": None if report is None else report.paid_now,
+                        "cost_nano": None if report is None else report.cost_nano,
+                        "service": upstream.get("service", ""), "intent": upstream.get("intent", ""), "amount": amount,
+                        "reference": upstream.get("reference", ""), "job_key": named or final, "in_job": named is not None,
+                    }
+                )  # fmt: skip
+            self.db.add_prepares(rows)
+        except Exception:  # noqa: BLE001 - telemetry must never fail a request
+            _LOG.exception("request trace failed")
 
     def _answer_custodial(
         self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,
@@ -986,7 +1089,8 @@ class Relayer:
         """A request whose authorization the caller signed itself: non-custodial. The service holds
         nothing of the caller's; the contract charges the caller's own credit."""
         origin = "operator" if auth.caller in self.market.operator_callers else "third_party"
-        result = self.run(prompt, task_class, auth, signature, origin=origin, custody="non_custodial", channel_id=channel_id)
+        with self.traced("non_custodial", origin, task_class):
+            result = self.run(prompt, task_class, auth, signature, origin=origin, custody="non_custodial", channel_id=channel_id)
         self._finish(result, prompt, None, train=False)
         return result
 

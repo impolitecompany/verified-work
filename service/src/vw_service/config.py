@@ -149,6 +149,7 @@ class MarketConfig:
     token_key_env: str = "VW_MARKET_TOKEN_KEY"  # the NAME of the variable holding the key that encrypts provider tokens
     watch_seconds: int = 30  # how often the service flushes and watches deadlines on its own; 0: never
     post_margin: int = 300  # seconds before the end of a trusted window at which an unsettled answer is posted
+    release: str = ""  # VW_RELEASE: the deployed release, written on each job for routing studies
     auto_approve: bool = False
     cross_family: bool = True
     ladder: bool = True
@@ -683,6 +684,7 @@ def _market_from_env(env: Mapping[str, str]) -> MarketConfig:
         token_key_env=env.get("VW_MARKET_TOKEN_KEY_ENV", "VW_MARKET_TOKEN_KEY").strip(),
         watch_seconds=_int(env, "VW_MARKET_WATCH_SECONDS", 30),
         post_margin=_int(env, "VW_MARKET_POST_MARGIN", 300),
+        release=env.get("VW_RELEASE", "").strip()[:40],
         auto_approve=_flag(env, "VW_MARKET_AUTO_APPROVE"),
         cross_family=env.get("VW_MARKET_CROSS_FAMILY", "1").strip().lower() not in ("0", "false", "no", "off"),
         ladder=env.get("VW_MARKET_LADDER", "1").strip().lower() not in ("0", "false", "no", "off"),

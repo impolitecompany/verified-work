@@ -103,6 +103,17 @@ def _upstream(data: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
 
 
 @dataclass(frozen=True)
+class PrepareReport:
+    """A provider's answer to `prepare`: whether it holds a usable answer, and, as it states them, whether
+    this request paid for the model call (None: it did not say), what that cost and the upstream payment."""
+
+    ready: bool
+    paid_now: bool | None = None
+    cost_nano: int | None = None
+    upstream: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class Quote:
     """A provider's standing bid for a task class, signed, valid until a time."""
 
@@ -402,11 +413,22 @@ class ProviderClient:
 
     def prepare(self, caller: Address, prompt: str, task_class: str) -> bool:
         """Whether the provider has a usable answer for this caller's prompt. It runs its model to find out."""
+        return self.prepare_report(caller, prompt, task_class).ready
+
+    def prepare_report(self, caller: Address, prompt: str, task_class: str) -> PrepareReport:
+        """`prepare` with what the provider says the call cost it. Only `ready` is required of a provider;
+        the rest is self-reported and defaults to unknown."""
         body = {"caller": to_hex(caller), "prompt": prompt, "task_class": task_class}
         reply = self._request("POST", "/v1/prepare", body)
         if not isinstance(reply.get("ready"), bool):
             raise ProtocolError("bad_reply", "prepare must answer {ready: true|false}")
-        return bool(reply["ready"])
+        cost = reply.get("cost_nano")
+        return PrepareReport(
+            ready=bool(reply["ready"]),
+            paid_now=reply.get("paid_now") if isinstance(reply.get("paid_now"), bool) else None,
+            cost_nano=cost if isinstance(cost, int) and not isinstance(cost, bool) and cost >= 0 else None,
+            upstream=dict(_upstream(reply)),
+        )
 
     def commit(
         self, auth: JobAuthorization, caller_signature: bytes, prompt: str, task_class: str, blank_ok: bool = False

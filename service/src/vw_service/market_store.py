@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -73,7 +73,9 @@ CREATE TABLE IF NOT EXISTS market_jobs (
     batch_id BIGINT,
     channel_id TEXT,
     reason TEXT,
-    settled_at BIGINT
+    settled_at BIGINT,
+    release_tag TEXT NOT NULL DEFAULT '',
+    request_ref TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS market_jobs_status ON market_jobs(status, not_before);
 CREATE INDEX IF NOT EXISTS market_jobs_receipt ON market_jobs(receipt_id);
@@ -91,6 +93,25 @@ CREATE TABLE IF NOT EXISTS market_upstream (
     created_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS market_upstream_job ON market_upstream(job_key);
+CREATE TABLE IF NOT EXISTS market_prepares (
+    id {serial},
+    request_ref TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    release_tag TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    task_class TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    ready BIGINT,
+    paid_now BIGINT,
+    cost_nano BIGINT,
+    service TEXT NOT NULL,
+    intent TEXT NOT NULL,
+    amount BIGINT NOT NULL,
+    reference TEXT NOT NULL,
+    job_key TEXT NOT NULL,
+    in_job BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS market_prepares_request ON market_prepares(request_ref);
 CREATE TABLE IF NOT EXISTS market_nonces (
     caller TEXT PRIMARY KEY,
     next_nonce BIGINT NOT NULL
@@ -151,6 +172,10 @@ MIGRATIONS = (
     # What a job charges on-chain beyond what its API key was debited: the operator bears it. Set when a
     # settlement was rebuilt with an answer its provider posted on-chain (`MarketStore.adopt`).
     ("market_jobs", "absorbed", "BIGINT NOT NULL DEFAULT 0"),
+    # Telemetry for routing studies: the release that ran the job (its prompt and parser come with it) and
+    # the request it belongs to, shared with its rows in market_prepares. '' for jobs written before.
+    ("market_jobs", "release_tag", "TEXT NOT NULL DEFAULT ''"),
+    ("market_jobs", "request_ref", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -324,7 +349,7 @@ class MarketStore:
         mid: str = "", outcome: str | None = None, decided_by: str | None = None, agreed: bool = False,
         paid: tuple[int, int, int, int] = (0, 0, 0, 0), fee: int = 0,
         not_before: int = 0, settlement: dict[str, Any] | None = None, channel_id: str | None = None,
-        reason: str | None = None, position: int = 0, settle_by: int = 0,
+        reason: str | None = None, position: int = 0, settle_by: int = 0, release: str = "", request_ref: str = "",
     ) -> None:  # fmt: skip
         """`paid` is what providers A, B, mid and trusted are paid; `mid` is '' for a job without a mid rung."""
         if decided_by is not None and decided_by not in DECIDERS:
@@ -337,13 +362,15 @@ class MarketStore:
             con.execute(
                 "INSERT INTO market_jobs (job_key, receipt_id, position, created_at, origin, custody, key_id, caller, task_class,"
                 " provider_a, provider_b, mid, trusted, status, outcome, decided_by, agreed, paid_a, paid_b, paid_mid,"
-                " paid_trusted, fee, charged, budget, expiry, not_before, settle_by, settlement, channel_id, reason)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " paid_trusted, fee, charged, budget, expiry, not_before, settle_by, settlement, channel_id, reason,"
+                " release_tag, request_ref)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     job_key, receipt_id, position, self.now(), origin, custody, key_id, caller, task_class, provider_a,
                     provider_b, mid, trusted, status, outcome, decided_by, int(agreed), *paid, fee, sum(paid) + fee,
                     budget, expiry,
                     not_before, settle_by, None if settlement is None else json.dumps(settlement), channel_id, reason,
+                    release, request_ref,
                 ),
             )  # fmt: skip
 
@@ -357,6 +384,38 @@ class MarketStore:
                 " confirmed, origin, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (job_key, provider, service, intent, amount, currency, reference, int(confirmed), origin, self.now()),
             )
+
+    def split_deciders(self, task_class: str) -> tuple[int, int]:
+        """Of the jobs in a class whose pair split, how many the mid rung decided and how many the last."""
+        with self._db.begin(False) as con:
+            rows = con.execute(
+                "SELECT decided_by, COUNT(*) FROM market_jobs WHERE task_class = ? AND decided_by IN ('mid', 'trusted')"
+                " GROUP BY decided_by",
+                (task_class,),
+            ).fetchall()
+        counts = {str(row[0]): int(row[1]) for row in rows}
+        return counts.get("mid", 0), counts.get("trusted", 0)
+
+    def add_prepares(self, rows: Sequence[Mapping[str, Any]]) -> None:
+        """One row per provider asked to `prepare` for a request: what it said, what it reports the call cost
+        and whether it ended up in the request's job. A paid call whose provider is in no job shows up only
+        here, so blanks and replacements can be counted in upstream spend."""
+        if not rows:
+            return
+        now = self.now()
+        with self._db.begin(True) as con:
+            for row in rows:
+                con.execute(
+                    "INSERT INTO market_prepares (request_ref, created_at, release_tag, origin, task_class, provider, ready,"
+                    " paid_now, cost_nano, service, intent, amount, reference, job_key, in_job)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        row["request_ref"], now, row["release"], row["origin"], row["task_class"], row["provider"],
+                        None if row["ready"] is None else int(row["ready"]),
+                        None if row["paid_now"] is None else int(row["paid_now"]), row["cost_nano"],
+                        row["service"], row["intent"], row["amount"], row["reference"], row["job_key"], int(row["in_job"]),
+                    ),
+                )  # fmt: skip
 
     def due(self, limit: int = 200) -> list[QueuedJob]:
         """Queued settlements whose time has come. Jobs that carry a mid or trusted answer come first, the

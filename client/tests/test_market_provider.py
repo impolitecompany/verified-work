@@ -397,7 +397,8 @@ def test_prepare_says_only_whether_there_is_an_answer_and_is_limited() -> None:
     with pytest.raises(ProviderError):
         one.prepare(caller, PROMPT, "poetry")
     assert len(calls) == 4
-    # Over HTTP: one bit, and only for the holder of the access token.
+    # Over HTTP: whether there is an answer and what the call cost, never the answer, and only for the
+    # holder of the access token.
     http = TestClient(create_provider_app(one))
     client = ProviderClient("http://provider", http, token=one.access_token)
     assert client.prepare(caller, PROMPT, "arith") is True
@@ -406,7 +407,10 @@ def test_prepare_says_only_whether_there_is_an_answer_and_is_limited() -> None:
         "/v1/prepare", json={"caller": "0x" + caller.hex(), "prompt": PROMPT, "task_class": "arith"},
         headers={"Authorization": f"Bearer {one.access_token}"},
     )  # fmt: skip
-    assert reply.json() == {"ready": True}
+    assert reply.json() == {"ready": True, "paid_now": False, "cost_nano": 1_000, "upstream": {}}  # bought earlier
+    assert "4" not in json.dumps({k: v for k, v in reply.json().items() if k != "cost_nano"})
+    report = client.prepare_report(caller, "a fifth prompt", "arith")
+    assert (report.ready, report.paid_now, report.cost_nano) == (False, True, 1_000)
 
 
 def test_http_server_speaks_the_protocol() -> None:

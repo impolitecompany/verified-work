@@ -500,6 +500,40 @@ def test_a_provider_without_an_answer_is_replaced_and_the_customer_sees_none_of_
     assert world.providers["b"].access.calls <= 1  # asked once whether it has an answer, then passed over
 
 
+def test_every_prepare_is_recorded_with_its_request_even_for_a_provider_left_out(
+    world: Market, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Routing studies need the calls nobody used: a provider asked to prepare and then passed over has no
+    job, so its row in market_prepares is the only record that it was asked and what it said."""
+    world.relayer.market = replace(world.relayer.market, release="rel-test")
+    _, headers = new_key(world)
+    silent = world.providers["b"].hex
+    with caplog.at_level("INFO"):
+        body = api(world).post("/v1/answers", json={"prompt": HOLE, "task_class": "arith"}, headers=headers).json()
+    assert body["status"] == "agreed"
+    (job_key,) = [job["job_key"] for job in body["settlement"]["jobs"]]
+    with world.relayer.db._db.begin(False) as con:
+        (ref, tag) = con.execute("SELECT request_ref, release_tag FROM market_jobs WHERE job_key = ?", (job_key,)).fetchone()
+        rows = con.execute(
+            "SELECT provider, ready, in_job, job_key, release_tag, task_class FROM market_prepares WHERE request_ref = ?", (ref,)
+        ).fetchall()
+    assert ref.startswith("req_") and tag == "rel-test"
+    by_provider = {row[0]: row[1:] for row in rows}
+    in_pair = {line["provider"] for line in body["providers"] if line["role"] == "low_cost"}
+    assert by_provider[silent][:3] == (0, 0, job_key)  # said no, named in no job, filed under the request's job
+    for provider in in_pair:
+        assert by_provider[provider][:3] == (1, 1, job_key)
+    assert {row[3:] for row in by_provider.values()} == {("rel-test", "arith")}
+    events = [json.loads(r.getMessage()) for r in caplog.records if r.getMessage().startswith("{")]
+    timing = next(e for e in events if e["event"] == "job_timing")
+    assert timing["request_ref"] == ref and timing["task_class"] == "arith" and job_key in timing["jobs"]
+    scores = [e for e in events if e["event"] == "pair_scores" and e["request_ref"] == ref]
+    assert scores, "every proposal logs the pairs it could have taken"
+    candidates = json.loads(scores[-1]["candidates"])
+    assert sorted(json.loads(scores[-1]["chosen"])) == sorted(in_pair)
+    assert candidates and all(c["full"] >= c["current"] for c in candidates)  # a split can also reach the last rung
+
+
 def test_a_funded_caller_signs_once_because_the_pair_is_asked_before_the_authorization_is_written(world: Market) -> None:
     caller = CallerAccount(key("caller who signs once"), world.backend.domain)
     world.fund(caller.address, 200_000)

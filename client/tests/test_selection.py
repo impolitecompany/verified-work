@@ -20,6 +20,7 @@ from vw_client.selection import (
     PairRecord,
     expected_agreement,
     expected_charge,
+    score_pairs,
     select_pair_by_agreement,
 )
 
@@ -368,3 +369,25 @@ def test_run_job_can_select_from_given_reputation_without_recording(world: World
         )
         picked[frozenset({r.provider_a, r.provider_b})] += 1
     assert len(picked) == 3
+
+
+def test_score_pairs_prices_a_split_through_the_whole_ladder_and_chooses_nothing() -> None:
+    a, b, c = rec(A, 10, 9, price=10), rec(B, 10, 9, price=20), rec(C, 10, 5, price=30)
+    history = PairHistory()
+    for agreed in (True, True, False, True):
+        history.observe(CLASS, A, B, agreed)
+    rows = score_pairs(
+        [a, b, c], history, CLASS, 0, mid_cost=100, top_cost=1_000, mid_settles=Fraction(3, 4),
+        families={A: "x", B: "y", C: "x"}, max_total_cost=45,
+    )
+    # A and C share a family; B and C cost 50 together, over the cap: only A with B is a candidate.
+    assert [(r["a"], r["b"]) for r in rows] == [("0x" + A.hex(), "0x" + B.hex())]
+    (row,) = rows
+    agreement = expected_agreement(history.get(CLASS, A, B), a, b, 8)
+    assert row["jobs"] == 4 and row["agreed"] == 3 and row["agreement"] == round(float(agreement), 4)
+    assert row["current"] == round(float(expected_charge(agreement, 10, 20, 100)))
+    split = 100 + Fraction(1, 4) * 1_000 + 20
+    assert row["full"] == round(float(agreement * 30 + (1 - agreement) * split)) and row["full"] > row["current"]
+    # Without a mid rung both prices send a split straight to the last rung.
+    (bare,) = score_pairs([a, b], history, CLASS, 0, mid_cost=None, top_cost=1_000, mid_settles=Fraction(0))
+    assert bare["full"] == bare["current"]

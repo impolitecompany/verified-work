@@ -537,6 +537,11 @@ class ProviderNode:
         usable. Nothing about the answer leaves the provider. The work is unbacked (no authorization, no
         funds checked), so it is limited per caller and in total; a prompt already answered costs nothing
         and is not counted."""
+        return self.prepare_report(caller, prompt, task_class)[0]
+
+    def prepare_report(self, caller: Address, prompt: str, task_class: str) -> tuple[bool, _Call, bool]:
+        """`prepare`, with the call behind the answer and whether this request paid for it (False when an
+        earlier request on the same prompt already had), so a relayer can account for calls it never used."""
         self._known_class(task_class)
         if "low_cost" not in self.roles:
             raise ProviderError("role_not_offered", "this provider does not act as low_cost")
@@ -553,9 +558,10 @@ class ProviderNode:
                 if mine >= limits.prepares_per_caller_per_hour or len(self._prepared) >= limits.prepares_per_hour:
                     raise ProviderError("prepare_limit", "too many answers asked for before a job was signed", 429)
                 self._prepared.append((now, caller))
+        paid_now = call is None
         if call is None:
             call = self._call_made(key, prompt, task_class)
-        return call.text is not None and bool(canonical(call.text))
+        return call.text is not None and bool(canonical(call.text)), call, paid_now
 
     def _call_for(self, auth: JobAuthorization, prompt: str, task_class: str) -> _Call:
         """The upstream call for this caller and prompt: made once, reused by a later job on the same
@@ -901,7 +907,9 @@ def create_provider_app(node: ProviderNode, max_body_bytes: int = 256 * 1024) ->
             raise ProviderError("bad_request", "caller, prompt and task_class are required") from None
         if not isinstance(prompt, str) or not isinstance(task_class, str):
             raise ProviderError("bad_request", "prompt and task_class must be strings")
-        return {"ready": node.prepare(caller, prompt, task_class)}
+        ready, call, paid_now = node.prepare_report(caller, prompt, task_class)
+        # What the answer cost, so the relayer can count a paid call whose provider ends up in no job.
+        return {"ready": ready, "paid_now": paid_now, "cost_nano": call.cost_nano, "upstream": dict(call.upstream)}
 
     def commit(body: dict[str, Any]) -> dict[str, Any]:
         return node.commit(*_auth_request(body), blank_ok=body.get("blank_ok") is True).to_json()

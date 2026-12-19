@@ -159,6 +159,7 @@ def market_settings(config: MarketConfig) -> MarketSettings:
         operator_callers=frozenset(from_hex(caller, 20) for caller in config.operator_callers),
         flush_inline=config.flush_inline,
         post_margin=config.post_margin,
+        release=config.release,
     )
 
 
@@ -577,10 +578,12 @@ def add_market_routes(
             asked = JobRequest.of(caller, body.prompt, task_class, int(body.request.issued_at))
             relayer.prove_request(asked, from_hex(body.request.signature))
             proven = True
-        proposal = relayer.propose(
-            caller, body.prompt, task_class, body.budget, nonce,
-            prepare=proven and relayer.may_prepare(caller, task_class),
-        )  # fmt: skip
+        origin = "operator" if caller in relayer.market.operator_callers else "third_party"
+        with relayer.traced("non_custodial", origin, task_class):
+            proposal = relayer.propose(
+                caller, body.prompt, task_class, body.budget, nonce,
+                prepare=proven and relayer.may_prepare(caller, task_class),
+            )  # fmt: skip
         return proposal.to_json() | {
             "domain": domain.typed_data_domain(),
             "typed_data": authorization_typed_data(domain, proposal.authorization),

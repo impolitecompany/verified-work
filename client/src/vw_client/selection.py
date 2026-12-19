@@ -158,3 +158,44 @@ def select_pair_by_agreement(
         return expected_charge(agreement, cost[a.address], cost[b.address], trusted_cost)
 
     return min(pairs, key=charge)
+
+
+def score_pairs(
+    records: Sequence[ProviderRecord],
+    history: PairHistory,
+    task_class: bytes,
+    fee_bps: int,
+    *,
+    mid_cost: int | None,
+    top_cost: int,
+    mid_settles: Fraction,
+    policy: PairingPolicy = PairingPolicy(),
+    families: Mapping[Address, str] | None = None,
+    max_total_cost: int | None = None,
+) -> list[dict[str, object]]:
+    """Every candidate pair with what the selector knows of it and two prices of a job, for routing studies.
+    It chooses nothing. `current` is the score `select_pair_by_agreement` ranks by (a split costs the one
+    rung it is given). `full` prices a split through the ladder: the mid rung, then the last rung with
+    probability 1 - `mid_settles` (the share of past splits in the class the mid rung settled); without a
+    mid rung, the last rung. Both are expected caller charges, not the operator's upstream spend."""
+    cost = {r.address: all_in(r.price, fee_bps) for r in records}
+    rows: list[dict[str, object]] = []
+    for a, b in combinations(sorted(records, key=lambda r: r.address), 2):
+        if families is not None and not different_families(families, a.address, b.address):
+            continue
+        if max_total_cost is not None and cost[a.address] + cost[b.address] > max_total_cost:
+            continue
+        pair = history.get(task_class, a.address, b.address)
+        agreement = expected_agreement(pair, a, b, policy.prior_weight)
+        split_rungs = top_cost if mid_cost is None else mid_cost + (1 - mid_settles) * top_cost
+        rows.append(
+            {
+                "a": "0x" + a.address.hex(), "b": "0x" + b.address.hex(), "jobs": pair.jobs, "agreed": pair.agreed,
+                "pass_a": float(pass_rate(a)), "pass_b": float(pass_rate(b)), "agreement": round(float(agreement), 4),
+                "cost_a": cost[a.address], "cost_b": cost[b.address],
+                "current": round(float(expected_charge(agreement, cost[a.address], cost[b.address], mid_cost or top_cost))),
+                "full": round(float(agreement * (cost[a.address] + cost[b.address])
+                                    + (1 - agreement) * (split_rungs + max(cost[a.address], cost[b.address])))),
+            }
+        )  # fmt: skip
+    return rows
