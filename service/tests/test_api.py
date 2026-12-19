@@ -25,7 +25,7 @@ from conftest import (
 
 from vw_service import admin
 from vw_service.config import ConfigError, Settings
-from vw_service.store import KEY_PREFIX
+from vw_service.store import KEY_PREFIX, MONTH
 
 
 def by_name(body: dict) -> dict[str, dict]:  # type: ignore[type-arg]
@@ -125,14 +125,14 @@ def test_answers_needs_a_valid_key(service: Service) -> None:
 
 
 def test_trial_needs_no_key_and_is_limited_per_ip(make_service: MakeService) -> None:
-    service = make_service(trial_runs_per_ip_per_day=5)
+    service = make_service(trial_runs_per_ip_per_month=5)
     service.providers.script("q", "x", "x")
     for run in range(5):
         response = service.client.post("/v1/try", json={"prompt": "q"})
         assert response.status_code == 200, response.text
         body = response.json()
         assert body["status"] == "agreed" and body["billed"] is False
-        assert body["trial"]["runs_left_today"] == 4 - run
+        assert body["trial"]["runs_left_this_month"] == body["trial"]["runs_left_today"] == 4 - run
     sixth = service.client.post("/v1/try", json={"prompt": "q"})
     assert sixth.status_code == 429
     assert sixth.json()["error"]["code"] == "trial_limit_reached" and "Retry-After" in sixth.headers
@@ -141,7 +141,7 @@ def test_trial_needs_no_key_and_is_limited_per_ip(make_service: MakeService) -> 
 
 def test_trial_stops_at_the_global_daily_spend_cap(make_service: MakeService) -> None:
     # One agreed run costs 200000 nano-dollars of model spend; the cap is passed after the second.
-    service = make_service(trial_daily_spend_cap_nano=300_000, trial_runs_per_ip_per_day=100)
+    service = make_service(trial_daily_spend_cap_nano=300_000, trial_runs_per_ip_per_month=100)
     service.providers.script("q", "x", "x")
     assert service.client.post("/v1/try", json={"prompt": "q"}).status_code == 200
     assert service.client.post("/v1/try", json={"prompt": "q"}).status_code == 200
@@ -168,7 +168,7 @@ def test_prompt_length_and_body_size_limits(make_service: MakeService) -> None:
 
 
 def test_forwarded_for_is_trusted_only_behind_a_proxy(make_service: MakeService, tmp_path: Path) -> None:
-    direct = make_service(trial_runs_per_ip_per_day=1)
+    direct = make_service(trial_runs_per_ip_per_month=1)
     direct.providers.script("q", "x", "x")
     assert (
         direct.client.post("/v1/try", json={"prompt": "q"}, headers={"X-Forwarded-For": "1.1.1.1"}).status_code == 200
@@ -176,7 +176,7 @@ def test_forwarded_for_is_trusted_only_behind_a_proxy(make_service: MakeService,
     spoofed = direct.client.post("/v1/try", json={"prompt": "q"}, headers={"X-Forwarded-For": "2.2.2.2"})
     assert spoofed.status_code == 429  # the header is ignored: same peer
 
-    proxied = make_service(trial_runs_per_ip_per_day=1, behind_proxy=True, db_path=str(tmp_path / "proxied.sqlite3"))
+    proxied = make_service(trial_runs_per_ip_per_month=1, behind_proxy=True, db_path=str(tmp_path / "proxied.sqlite3"))
     proxied.providers.script("q", "x", "x")
     first = proxied.client.post("/v1/try", json={"prompt": "q"}, headers={"X-Forwarded-For": "9.9.9.9, 1.1.1.1"})
     other = proxied.client.post("/v1/try", json={"prompt": "q"}, headers={"X-Forwarded-For": "9.9.9.9, 2.2.2.2"})
@@ -311,7 +311,7 @@ def test_evaluation_on_scripted_providers(service: Service) -> None:
 
 
 def test_unkeyed_evaluation_uses_one_trial_run_per_item(make_service: MakeService) -> None:
-    service = make_service(trial_runs_per_ip_per_day=5, trial_eval_max_items=3)
+    service = make_service(trial_runs_per_ip_per_month=5, trial_eval_max_items=3)
     for prompt in ("p0", "p1", "p2", "p3"):
         service.providers.script(prompt, "a", "a", trusted="a")
     items = [{"prompt": p, "expected": "a"} for p in ("p0", "p1", "p2", "p3")]
@@ -323,7 +323,7 @@ def test_unkeyed_evaluation_uses_one_trial_run_per_item(make_service: MakeServic
     assert created.status_code == 202
     result = service.client.get(created.json()["status_url"]).json()
     assert [row["status"] for row in result["rows"]] == ["agreed"] * 3
-    assert service.store.window_count("trial", next(iter(_trial_subjects(service))), 86_400) == 3  # three runs, not one
+    assert service.store.window_count("trial", next(iter(_trial_subjects(service))), MONTH) == 3  # three runs, not one
     calls_before = len(service.providers.calls)
     # Two runs are left: an upload of three is refused up front and runs nothing.
     refused = service.client.post("/v1/evaluations", json=items[:3])
@@ -347,7 +347,7 @@ def _trial_subjects(service: Service) -> set[str]:
 
 
 def test_default_unkeyed_upload_limit_matches_the_daily_allowance(service: Service) -> None:
-    assert service.settings.trial_eval_max_items == service.settings.trial_runs_per_ip_per_day == 5
+    assert service.settings.trial_eval_max_items == service.settings.trial_runs_per_ip_per_month == 5
     items = [{"prompt": f"p{i}", "expected": "a"} for i in range(6)]
     response = service.client.post("/v1/evaluations", json=items)
     assert response.status_code == 422 and response.json()["error"]["limit"] == 5

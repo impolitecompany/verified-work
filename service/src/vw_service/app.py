@@ -42,7 +42,7 @@ from .providers import LiveProviders, Providers, ProvidersUnavailable, RecordedP
 from .sessions import COOKIE as SESSION_COOKIE
 from .sessions import Sessions, add_session_routes, origin_of
 from .shadow import ShadowQueue, ShadowStore, add_shadow_routes
-from .store import DAY, KeyRow, Store, subject_for_ip
+from .store import DAY, MONTH, KeyRow, Store, subject_for_ip, trial_left, window_bounds
 from .token_vault import TokenCipher
 
 logger = logging.getLogger("vw_service")
@@ -392,21 +392,22 @@ def create_app(
             )
 
     def take_trial_runs(subject: str, runs: int = 1) -> int:
-        """Counts `runs` trial runs for this address, all or none, or raises 429. Returns the runs left today."""
-        limit = settings.trial_runs_per_ip_per_day
-        if not store.window_hit("trial", subject, DAY, limit, runs):
-            left = max(0, limit - store.window_count("trial", subject, DAY))
+        """Counts `runs` trial runs for this address, all or none, or raises 429. Returns the runs left
+        this calendar month (UTC)."""
+        limit = settings.trial_runs_per_ip_per_month
+        if not store.window_hit("trial", subject, MONTH, limit, runs):
+            left = max(0, limit - store.window_count("trial", subject, MONTH))
             raise ApiError(
                 429,
                 "trial_limit_reached",
-                f"this address has {left} of its {limit} trial runs left today and this request needs {runs}; "
+                f"this address has {left} of its {limit} trial runs left this month and this request needs {runs}; "
                 "get an API key and credit to keep going",
-                retry_after=_seconds_left(DAY),
+                retry_after=window_bounds(store.now(), MONTH)[1] - store.now(),
                 limit=limit,
                 runs_left=left,
                 runs_needed=runs,
             )
-        return limit - store.window_count("trial", subject, DAY)
+        return limit - store.window_count("trial", subject, MONTH)
 
     def answer_body(report: JobReport) -> dict[str, Any]:
         baseline = report.trusted_baseline_nano
@@ -582,7 +583,7 @@ def create_app(
                 "max_prompt_chars": settings.max_prompt_chars,
                 "eval_max_items": settings.eval_max_items,
                 "trial_eval_max_items": settings.trial_eval_max_items,
-                "trial_runs_per_ip_per_day": settings.trial_runs_per_ip_per_day,
+                "trial_runs_per_ip_per_month": settings.trial_runs_per_ip_per_month,
                 "trial_daily_spend_cap_usd": nano_to_usd(settings.trial_daily_spend_cap_nano),
             },
             "benchmark": benchmark_info(),
@@ -657,7 +658,7 @@ def create_app(
                 finally:
                     pipeline.book_trial_spend(calls)
             log_job(request_id, report, None)
-            return Outcome(200, answer_body(report) | {"trial": {"runs_left_today": runs_left}})
+            return Outcome(200, answer_body(report) | {"trial": trial_left(runs_left)})
 
         return answer_jobs.submit(route="try", key_id=None, work=work, request_id=request_id)
 

@@ -55,7 +55,7 @@ def fast(**overrides: object) -> dict[str, object]:
 
 def test_trial_traffic_never_changes_the_shared_statistics(make_service: MakeService) -> None:
     providers = three_providers()
-    service = make_service(providers, **fast(trial_runs_per_ip_per_day=10_000, trial_daily_spend_cap_nano=10**15))
+    service = make_service(providers, **fast(trial_runs_per_ip_per_month=10_000, trial_daily_spend_cap_nano=10**15))
     _, _, auth = service.new_key(100_000_000)
     for index in range(12):  # some honest keyed history to protect
         assert service.client.post("/v1/answers", json={"prompt": f"q{index}"}, headers=auth).status_code == 200

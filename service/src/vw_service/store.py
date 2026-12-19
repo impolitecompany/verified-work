@@ -22,6 +22,25 @@ from .db import Connection, Database, add_missing_columns, open_database
 
 KEY_PREFIX = "vwk_"
 DAY = 86_400
+MONTH = -1  # as a window length: the calendar month, UTC, so a monthly allowance resets on the 1st
+
+
+def window_bounds(now: int, window_seconds: int) -> tuple[int, int]:
+    """(start, end) of the window holding `now`: fixed windows of `window_seconds`, or the UTC
+    calendar month for `MONTH`."""
+    if window_seconds != MONTH:
+        start = now // window_seconds * window_seconds
+        return start, start + window_seconds
+    day = datetime.fromtimestamp(now, UTC)
+    first = datetime(day.year, day.month, 1, tzinfo=UTC)
+    following = datetime(day.year + day.month // 12, day.month % 12 + 1, 1, tzinfo=UTC)
+    return int(first.timestamp()), int(following.timestamp())
+
+
+def trial_left(runs_left: int) -> dict[str, int]:
+    """The `trial` part of a trial run's response. `runs_left_today` is the old name of the same number,
+    kept so clients written when the allowance was daily keep working."""
+    return {"runs_left_this_month": runs_left, "runs_left_today": runs_left}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS keys (
@@ -578,7 +597,7 @@ class Store:
     # ---- fixed-window counters ---------------------------------------------------------
 
     def window_count(self, scope: str, subject: str, window_seconds: int) -> int:
-        start = self.now() // window_seconds * window_seconds
+        start, _ = window_bounds(self.now(), window_seconds)
         with self._db.begin(False) as con:
             row = con.execute(
                 "SELECT count FROM windows WHERE scope = ? AND subject = ? AND window_start = ?",
@@ -587,11 +606,15 @@ class Store:
         return 0 if row is None else int(row[0])
 
     def window_hit(self, scope: str, subject: str, window_seconds: int, limit: int, amount: int = 1) -> bool:
-        """Counts `amount` events in the current fixed window unless that would exceed `limit`. True if counted."""
+        """Counts `amount` events in the current window unless that would exceed `limit`. True if counted.
+        `window_seconds` is a fixed length or `MONTH`."""
         now = self.now()
-        start = now // window_seconds * window_seconds
+        start, end = window_bounds(now, window_seconds)
         with self._db.begin(True) as con:
-            con.execute("DELETE FROM windows WHERE window_start < ?", (now - 2 * DAY,))
+            # Old windows of this scope only, kept for at least one window length: a monthly count must
+            # not be cleared by the per-minute traffic of another scope.
+            cutoff = min(start - (end - start), now - 2 * DAY)
+            con.execute("DELETE FROM windows WHERE scope = ? AND window_start < ?", (scope, cutoff))
             row = con.execute(
                 "SELECT count FROM windows WHERE scope = ? AND subject = ? AND window_start = ?",
                 (scope, subject, start),

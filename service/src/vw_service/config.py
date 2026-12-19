@@ -426,7 +426,7 @@ class Settings:
     database_url: str = field(default="", repr=False)
     pricing: Pricing = field(default_factory=Pricing)
     # Trial (no key) limits.
-    trial_runs_per_ip_per_day: int = 5
+    trial_runs_per_ip_per_month: int = 5  # no-key demo runs per address per UTC calendar month
     trial_daily_spend_cap_nano: int = NANO  # 1.00 USD of real model cost per UTC day
     # Request limits.
     max_prompt_chars: int = 4000
@@ -499,7 +499,7 @@ class Settings:
         if self.database_url and not self.database_url.startswith((*POSTGRES_SCHEMES, SQLITE_SCHEME)):
             raise ConfigError("the database URL must start with postgres://, postgresql:// or sqlite:///")
         non_negative = (
-            "trial_runs_per_ip_per_day", "trial_daily_spend_cap_nano", "pair_min_jobs", "baseline_margin_bps",
+            "trial_runs_per_ip_per_month", "trial_daily_spend_cap_nano", "pair_min_jobs", "baseline_margin_bps",
             "train_jobs_per_key_per_class_per_day", "train_jobs_per_key_per_class_per_window",
             "train_few_keys_jobs_per_key",
         )  # fmt: skip
@@ -544,7 +544,7 @@ class Settings:
             db_path=env.get("VW_DB_PATH", cls.db_path),
             database_url=database_url_from(env),
             pricing=pricing,
-            trial_runs_per_ip_per_day=_int(env, "VW_TRIAL_RUNS_PER_IP_PER_DAY", cls.trial_runs_per_ip_per_day),
+            trial_runs_per_ip_per_month=_int(env, "VW_TRIAL_RUNS_PER_IP_PER_MONTH", cls.trial_runs_per_ip_per_month),
             trial_daily_spend_cap_nano=usd_to_nano(env.get("VW_TRIAL_DAILY_SPEND_CAP_USD", "1.00")),
             max_prompt_chars=_int(env, "VW_MAX_PROMPT_CHARS", cls.max_prompt_chars),
             max_body_bytes=_int(env, "VW_MAX_BODY_BYTES", cls.max_body_bytes),

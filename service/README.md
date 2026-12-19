@@ -140,16 +140,17 @@ curl -s "http://127.0.0.1:8000/v1/examples?limit=2"
 
 One job, no key, for the onboarding page. Body: `{"prompt": "...", "task_class": null,
 "max_price": null}`. Same response as `/v1/answers`, plus `"billed": false` and
-`"trial": {"runs_left_today": N}`. `charged` is what a key would have been charged; nobody is.
+`"trial": {"runs_left_this_month": N, "runs_left_today": N}` (`runs_left_today` is the old name of the
+same number). `charged` is what a key would have been charged; nobody is.
 
-Limits: 5 runs per address per UTC day (429 `trial_limit_reached`), a shared daily budget of real model
+Limits: 5 runs per address per UTC calendar month (429 `trial_limit_reached`), a shared daily budget of real model
 cost across all unkeyed use (429 `trial_budget_exhausted`, "the shared trial budget for today is used
 up"), and the prompt length cap (422 `prompt_too_long`). A prompt the service cannot answer does not
 use up a run.
 
 ```
 curl -s -X POST http://127.0.0.1:8000/v1/try -H 'Content-Type: application/json' -d @prompt.json
-{"answer":"6997","status":"resolved","providers":[{"name":"google-gemma-3-27b-it","role":"low_cost","answered":true,"matched_final":false},{"name":"openai-gpt-6-luna","role":"low_cost","answered":true,"matched_final":false},{"name":"claude-sonnet-5-5","role":"trusted","answered":true,"matched_final":true}],"charged":101000,"fee":2000,"receipt_id":"rcpt_...","model_cost_usd":0.004371,"baseline":{"trusted_model_cost_usd":0.003784},"billed":false,"trial":{"runs_left_today":4}}
+{"answer":"6997","status":"resolved","providers":[{"name":"google-gemma-3-27b-it","role":"low_cost","answered":true,"matched_final":false},{"name":"openai-gpt-6-luna","role":"low_cost","answered":true,"matched_final":false},{"name":"claude-sonnet-5-5","role":"trusted","answered":true,"matched_final":true}],"charged":101000,"fee":2000,"receipt_id":"rcpt_...","model_cost_usd":0.004371,"baseline":{"trusted_model_cost_usd":0.003784},"billed":false,"trial":{"runs_left_this_month":4,"runs_left_today":4}}
 ```
 
 (`prompt.json` holds `{"prompt": "<text of a recorded example>"}`; the prompts contain newlines, so a
@@ -471,7 +472,7 @@ writes to the environment.
 | `VW_PRICE_LOW_COST_MICRO` | `10000` | PLACEHOLDER price per accepted low-cost answer, micro-dollars |
 | `VW_PRICE_TRUSTED_MICRO` | `100000` | PLACEHOLDER price when the trusted provider settles a job |
 | `VW_FEE_BPS` | `200` | PLACEHOLDER total fee in basis points, split evenly between caller and provider (0..2000) |
-| `VW_TRIAL_RUNS_PER_IP_PER_DAY` | `5` | unkeyed runs per address per UTC day |
+| `VW_TRIAL_RUNS_PER_IP_PER_MONTH` | `5` | unkeyed runs per address per UTC calendar month |
 | `VW_TRIAL_DAILY_SPEND_CAP_USD` | `1.00` | real model cost all unkeyed use may reach per UTC day |
 | `VW_MAX_PROMPT_CHARS` | `4000` | prompt length cap |
 | `VW_MAX_BODY_BYTES` | `524288` | request body cap |

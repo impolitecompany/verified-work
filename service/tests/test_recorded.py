@@ -69,7 +69,7 @@ def test_unknown_prompt_in_recorded_mode_is_422(make_service: MakeService, tmp_p
     ok = service.client.post("/v1/try", json={"prompt": "What is 3 + 4?"})
     assert (
         ok.status_code == 200
-        and ok.json()["trial"]["runs_left_today"] == service.settings.trial_runs_per_ip_per_day - 1
+        and ok.json()["trial"]["runs_left_today"] == service.settings.trial_runs_per_ip_per_month - 1
     )
 
 

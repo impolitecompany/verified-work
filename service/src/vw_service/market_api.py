@@ -47,7 +47,7 @@ from .market_store import MarketStore
 from .mpp_gateway import MppGateway, Paid, failed_after_payment, refund_notice
 from .relayer import MarketResult, MarketSettings, Relayer
 from .sender import Sender, SendRefused
-from .store import DAY, KeyRow, Store
+from .store import DAY, KeyRow, Store, trial_left
 from .token_vault import TokenCipher, TokenKeyError
 
 logger = logging.getLogger("vw_service")
@@ -505,7 +505,7 @@ def add_market_routes(
             },
             "limits": {
                 "max_prompt_chars": settings.max_prompt_chars,
-                "trial_runs_per_ip_per_day": settings.trial_runs_per_ip_per_day,
+                "trial_runs_per_ip_per_month": settings.trial_runs_per_ip_per_month,
             },
             "stats": stats_body(),
         }
@@ -694,7 +694,7 @@ def add_market_routes(
                 with trial_lock:
                     trials_running[0] -= budget * 1_000
             log_job(rid, result, None, "trial")
-            return Outcome(200, answer_body(result, "custodial", False) | {"trial": {"runs_left_today": runs_left}})
+            return Outcome(200, answer_body(result, "custodial", False) | {"trial": trial_left(runs_left)})
 
         return jobs.submit(route="try", key_id=None, work=work, request_id=rid)
 
