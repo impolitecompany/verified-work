@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 import secrets
 import threading
 import time
@@ -41,7 +42,6 @@ from typing import Any, Protocol
 from .bids import StandingBid
 from .canonical import answer_hash, canonical, keccak256, task_class_id
 from .model import Address
-from .provider import extract_answer
 from .provider_protocol import (
     PROTOCOL,
     CommitReply,
@@ -76,10 +76,31 @@ ANSWER_SYSTEM_PROMPT = (
 )
 
 
+_MARKER = re.compile(r"answer\s*:", re.IGNORECASE)
+
+
 def read_answer(text: str, marked: bool) -> str:
-    """The answer in a model's output: the line after the last ANSWER: marker when the model was told
-    to write one ("" when it did not, so a cut-off chain of thought is not taken for an answer)."""
-    return extract_answer(text, require_marker=True) if marked else text
+    """The answer in a model's output: the rest of the line after the last ANSWER: marker when the
+    model was told to write one ("" when it did not, so a cut-off chain of thought is not taken for an
+    answer). Models format the marker loosely, so case is ignored ("Final Answer:"), markdown around
+    it is left for `canonical` to strip ("**ANSWER:** 42"), and an answer on the next non-empty line
+    after a bare marker counts."""
+    if not marked:
+        return text
+    found = list(_MARKER.finditer(text))
+    if not found:
+        return ""
+    lines = text[found[-1].end() :].splitlines()
+    first = lines[0] if lines else ""
+    if canonical(first):
+        return first.strip()
+    return next((line.strip() for line in lines[1:] if canonical(line)), "")
+
+
+def output_tail(text: object, finish_reason: object = None) -> str:
+    """A short, single-line view of a model output that gave no answer, for the provider's log."""
+    tail = " ".join(str(text).split())[-200:] if isinstance(text, str) else type(text).__name__
+    return f"finish_reason={finish_reason}, output ends: {tail!r}"
 
 
 @dataclass(frozen=True)
@@ -163,7 +184,8 @@ class OpenAICompatibleAccess:
         tokens_in, tokens_out = int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))
         cost = -(-(tokens_in * self._prices[0] + tokens_out * self._prices[1]) // 1_000_000)
         if not isinstance(text, str) or not read_answer(text, bool(self._system)):
-            raise ModelFailure("upstream returned no answer", cost)
+            finish = (data.get("choices") or [{}])[0].get("finish_reason")
+            raise ModelFailure(f"upstream returned no answer: {output_tail(text, finish)}", cost)
         return ModelReply(read_answer(text, bool(self._system)), cost)
 
 
@@ -549,8 +571,10 @@ class ProviderNode:
             reply = self.access.answer(prompt, task_class)
             call = _Call(task_class, reply.cost_nano, reply.text, reply.upstream)
         except ModelFailure as failure:
+            print(f"model call failed ({task_class}): {failure}", flush=True)
             call = _Call(task_class, failure.cost_nano, None, failure.upstream)
-        except Exception:  # noqa: BLE001 - model access is pluggable code; any failure is a missing answer
+        except Exception as error:  # noqa: BLE001 - model access is pluggable code; any failure is a missing answer
+            print(f"model call failed ({task_class}): {type(error).__name__}: {error}", flush=True)
             call = _Call(task_class, 0, None)
         with self._lock:
             existing = self._calls.get(key)

@@ -747,7 +747,7 @@ def test_mpp_breaker_counts_a_paid_answer_without_text_as_a_refusal() -> None:
             if access.ledger.consecutive_refusals("openrouter") == 3:
                 break
             service.content = empty
-            with pytest.raises(ModelFailure, match="no text") as failure:
+            with pytest.raises(ModelFailure, match="no answer: finish_reason=") as failure:
                 access.answer("2+2", "arith")
             assert failure.value.cost_nano == 10_000
         assert access.ledger.consecutive_refusals("openrouter") == 3 and access.ledger.spent_today == 30
@@ -755,6 +755,43 @@ def test_mpp_breaker_counts_a_paid_answer_without_text_as_a_refusal() -> None:
         with pytest.raises(ModelFailure, match="in a row without delivering"):
             access.answer("2+2", "arith")
         assert service.credentials == paid
+    finally:
+        access.close()
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("work\nANSWER: 95095", "95095"),
+        ("**ANSWER:** 95095", "95095"),
+        ("ANSWER:\n95095", "95095"),
+        ("ANSWER:\n\n**95095**", "95095"),
+        ("Final Answer: 95095", "95095"),
+        ("answer: 3 is wrong\nso\nANSWER: 7", "7"),
+        ("no marker 42", ""),
+        ("ANSWER:   ", ""),
+        ("The answer is 5", ""),
+    ],
+)
+def test_read_answer_accepts_the_ways_models_write_the_marker(output: str, expected: str) -> None:
+    """Gemma and Qwen bold the marker or put the answer on the next line; a cut-off chain of thought
+    with no marker is still no answer."""
+    from vw_client.canonical import canonical
+    from vw_client.provider_server import read_answer
+
+    assert canonical(read_answer(output, True)).decode() == expected
+    assert read_answer(output, False) == output
+
+
+def test_a_paid_call_with_no_answer_says_how_the_output_ended() -> None:
+    """A paid call that yields no answer used to vanish: the provider log must say why."""
+    limits = SpendLimits(daily_cap=100_000, per_call_max=500, session_deposit_cap=1_000)
+    service = FakeService(amount=10)
+    service.content = "Let me think step by step about the long"
+    access = access_for(service, limits)
+    try:
+        with pytest.raises(ModelFailure, match="output ends: .*step by step about the long"):
+            access.answer("2+2", "arith")
     finally:
         access.close()
 

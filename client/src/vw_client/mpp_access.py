@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .provider_server import ANSWER_SYSTEM_PROMPT, ModelFailure, ModelReply, read_answer
+from .provider_server import ANSWER_SYSTEM_PROMPT, ModelFailure, ModelReply, output_tail, read_answer
 
 TEMPO_MAINNET = 4217
 TEMPO_TESTNET = 42431
@@ -224,6 +224,19 @@ class UpstreamService:
         if not isinstance(text, str):
             return None
         return read_answer(text, bool(self.system)) or None
+
+    def why_no_text(self, data: Any) -> str:
+        """Why `text_of` found no answer in this response, for the provider's log."""
+        if not isinstance(data, dict):
+            return "the body was not JSON"
+        try:
+            if self.shape == "anthropic":
+                text = "".join(part.get("text", "") for part in data["content"] if isinstance(part, dict))
+                return output_tail(text, data.get("stop_reason"))
+            choice = data["choices"][0]
+            return output_tail(choice["message"].get("content"), choice.get("finish_reason"))
+        except (KeyError, IndexError, TypeError, AttributeError):
+            return f"no message in the body, keys {sorted(data)[:8]}"
 
 
 @dataclass(frozen=True)
@@ -423,12 +436,15 @@ class MppAccess:
                 self.ledger.refused(name)
                 raise ModelFailure(f"upstream answered {response.status_code} after payment", cost_nano, payment.as_upstream())
             try:
-                text = self.service.text_of(response.json())
+                data = response.json()
             except ValueError:
-                text = None
+                data = None
+            text = self.service.text_of(data)
             if text is None:
                 self.ledger.refused(name)  # paid, and nothing usable came back: the same as any other refusal
-                raise ModelFailure("upstream returned no text", cost_nano, payment.as_upstream())
+                raise ModelFailure(
+                    f"upstream returned no answer: {self.service.why_no_text(data)}", cost_nano, payment.as_upstream()
+                )
             self.ledger.delivered(name)  # only now: an answer was extracted
             return ModelReply(text, cost_nano, payment.as_upstream())
 
