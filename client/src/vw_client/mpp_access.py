@@ -239,6 +239,17 @@ class UpstreamService:
             return f"no message in the body, keys {sorted(data)[:8]}"
 
 
+def usage_of(data: Any) -> str:
+    """Token counts of a chat or messages response, for the provider's log ("" parts when absent)."""
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return "no usage"
+    out = usage.get("completion_tokens", usage.get("output_tokens"))
+    details = usage.get("completion_tokens_details")
+    thinking = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    return f"tokens in {usage.get('prompt_tokens', usage.get('input_tokens'))}, out {out}, reasoning {thinking}"
+
+
 @dataclass(frozen=True)
 class Payment:
     """One upstream payment, as far as the client can know it."""
@@ -405,7 +416,6 @@ class MppAccess:
             try:
                 future = asyncio.run_coroutine_threadsafe(self._fetch(self.service.body(prompt)), self._loop)
                 response = future.result(self._timeout + 60)
-                print(f"model call ({task_class}): {round((time.monotonic() - began) * 1000)} ms, status {response.status_code}", flush=True)
             except Exception as error:  # noqa: BLE001 - whatever went wrong, the question is what was paid
                 selected = self._selected
                 if selected is None:
@@ -441,6 +451,11 @@ class MppAccess:
                 data = response.json()
             except ValueError:
                 data = None
+            print(
+                f"model call ({task_class}): {round((time.monotonic() - began) * 1000)} ms, "
+                f"status {response.status_code}, {usage_of(data)}",
+                flush=True,
+            )
             text = self.service.text_of(data)
             if text is None:
                 self.ledger.refused(name)  # paid, and nothing usable came back: the same as any other refusal
