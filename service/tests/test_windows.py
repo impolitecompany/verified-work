@@ -5,6 +5,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
+from vw_service.config import ConfigError, Settings
 from vw_service.store import DAY, MONTH, Store, window_bounds
 
 
@@ -43,3 +46,10 @@ def test_fixed_windows_still_drop_their_old_rows(tmp_path: Path) -> None:
     with store._db.begin(False) as con:
         rows = con.execute("SELECT subject FROM windows WHERE scope = 'signup'").fetchall()
     assert [row[0] for row in rows] == ["ip2"]
+
+
+def test_the_old_daily_trial_variable_refuses_to_start() -> None:
+    """An operator's old daily limit must not be dropped silently now that the allowance is monthly."""
+    with pytest.raises(ConfigError, match="VW_TRIAL_RUNS_PER_IP_PER_DAY is gone"):
+        Settings.from_env({"VW_TRIAL_RUNS_PER_IP_PER_DAY": "0"})
+    assert Settings.from_env({"VW_TRIAL_RUNS_PER_IP_PER_MONTH": "3"}).trial_runs_per_ip_per_month == 3

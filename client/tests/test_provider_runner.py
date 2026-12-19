@@ -251,6 +251,18 @@ def test_the_example_lineup_generates_a_valid_runner_config() -> None:
     assert "VW_PAYER_KEY (the upstream MPP payer key)" in variables(result)
 
 
+def test_request_extra_comes_from_the_service_default_and_the_entry() -> None:
+    lineup = json.loads(EXAMPLE.read_text())
+    lineup["common"]["request_extra"] = {"openrouter": {"provider": {"sort": "throughput"}, "temperature": 0}}
+    lineup["providers"][1]["request_extra"] = {"temperature": 0.2}
+    result = generate(lineup, Directory.load(), lambda _: None)
+    first, second = (entry["config"]["access"] for entry in result["providers"][:2])
+    assert second["service"] == "openrouter"
+    assert second["request_extra"] == {"provider": {"sort": "throughput"}, "temperature": 0.2}
+    assert first["service"] == "openrouter" or "request_extra" not in first
+    load_runner(result)
+
+
 def test_the_lineup_generator_refuses_what_the_directory_or_the_quotes_rule_out() -> None:
     lineup = json.loads(EXAMPLE.read_text())
     directory = Directory.load()

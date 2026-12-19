@@ -47,7 +47,7 @@ from .provider_runner import load_runner
 
 PASSED_THROUGH = ("allow_mainnet", "chain_id", "settlement", "token", "fee_bps", "task_classes", "rpc_url_env",
                   "relayer", "bid", "limits_per_caller", "watch_interval_seconds", "watch_margin_seconds")  # fmt: skip
-UPSTREAM_ONLY = ("payer_key_env", "upstream_chain_id", "currencies", "limits", "root_account")
+UPSTREAM_ONLY = ("payer_key_env", "upstream_chain_id", "currencies", "limits", "root_account", "request_extra")
 
 
 def resolve_service(directory: Directory, given: str) -> Service:
@@ -117,6 +117,11 @@ def provider_config(common: Mapping[str, Any], entry: Mapping[str, Any], directo
         config["access"]["quote_at_start"] = True
     if common.get("root_account"):
         config["access"]["root_account"] = common["root_account"]
+    # Extra request fields: a per-service default in `common.request_extra` ({"openrouter": {...}}), and
+    # the entry's own, which wins field by field.
+    extra = dict((common.get("request_extra") or {}).get(service.id) or {}) | dict(entry.get("request_extra") or {})
+    if extra:
+        config["access"]["request_extra"] = extra
     return config
 
 

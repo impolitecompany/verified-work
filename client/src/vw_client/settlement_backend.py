@@ -788,6 +788,23 @@ class ChainSettlement:
         self.sender = sender  # the `from` used in simulations; any address, it signs nothing
         self.domain = Domain(chain_id, address)
         self._simulated: dict[bytes, JobSettled] = {}
+        # Governance settings (fees, the trusted window, the provider allowlists) change only by an owner
+        # transaction. A reader that sets this keeps each value for that many seconds instead of reading it
+        # again for every job; zero, the default, reads every time.
+        self.governance_cache_seconds = 0.0
+        self._governance: dict[tuple[str, bytes], tuple[float, int]] = {}
+
+    def _governed(self, signature: str, *args: int | bytes) -> int:
+        if self.governance_cache_seconds <= 0:
+            return self._view(signature, *args)
+        key = (signature, b"".join(word(a) for a in args))
+        now = time.monotonic()
+        held = self._governance.get(key)
+        if held is not None and now - held[0] < self.governance_cache_seconds:
+            return held[1]
+        value = self._view(signature, *args)
+        self._governance[key] = (now, value)
+        return value
 
     def _call(self, data: bytes) -> bytes:
         result = self._rpc("eth_call", [{"from": to_hex(self.sender), "to": to_hex(self.address), "data": to_hex(data)}, "latest"])
@@ -821,10 +838,10 @@ class ChainSettlement:
         return int(block["timestamp"], 16)
 
     def fee_bps(self) -> int:
-        return self._view("feeBps()")
+        return self._governed("feeBps()")
 
     def flat_fee(self) -> int:
-        return self._view("flatFee()")
+        return self._governed("flatFee()")
 
     def max_credit_per_account(self) -> int:
         return self._view("maxCreditPerAccount()")
@@ -836,7 +853,7 @@ class ChainSettlement:
         return self._view("totalCredit(address)", token)
 
     def trusted_window(self) -> int:
-        return self._view("trustedWindow()")
+        return self._governed("trustedWindow()")
 
     def credit_of(self, token: Address, account: Address) -> int:
         return self._view("creditOf(address,address)", token, account)
@@ -848,10 +865,10 @@ class ChainSettlement:
         return bool(self._view("isNonceUsed(address,uint256)", caller, nonce))
 
     def is_trusted_provider(self, provider: Address) -> bool:
-        return bool(self._view("isTrustedProvider(address)", provider))
+        return bool(self._governed("isTrustedProvider(address)", provider))
 
     def is_mid_provider(self, provider: Address) -> bool:
-        return bool(self._view("isMidProvider(address)", provider))
+        return bool(self._governed("isMidProvider(address)", provider))
 
     def settled_event(self, job_key: bytes) -> JobSettled | None:
         """Only what this object simulated. Reading real `JobSettled` logs is the caller SDK's job."""

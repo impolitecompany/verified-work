@@ -71,7 +71,7 @@ _LOG = logging.getLogger("vw_client.provider")
 
 # What a model is told so that its answer can be read out of its output (SPEC v0.1 answer format).
 ANSWER_SYSTEM_PROMPT = (
-    "Solve the task. You may show brief working, then finish with a final line in exactly this form:\n"
+    "Solve the task. Keep any working to a few short lines, then finish with a final line in exactly this form:\n"
     "ANSWER: <your answer>"
 )
 

@@ -93,6 +93,7 @@ def build_market(
         rpc = rpc or http_rpc(config.rpc_url)
         simulate_from = relayer_signer or custodial
         backend = ChainSettlement(rpc, address, simulate_from.address if simulate_from else bytes(20), config.allowed_chains)
+        backend.governance_cache_seconds = 60.0  # owner-set values; the contract checks them again at settlement
         if config.chain_id and backend.chain_id != config.chain_id:
             raise ConfigError(f"refusing to start: the node is on chain {backend.chain_id}, VW_MARKET_CHAIN_ID says {config.chain_id}")
     else:

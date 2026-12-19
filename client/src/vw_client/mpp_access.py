@@ -195,6 +195,9 @@ class UpstreamService:
     currencies: tuple[str, ...] = (OUSD, USDC_E)
     chain_id: int = TEMPO_MAINNET
     system: str | None = ANSWER_SYSTEM_PROMPT  # None: the prompt goes as it is and the whole output is the answer
+    # More fields for the request body, such as OpenRouter's {"provider": {"sort": "throughput"}}. They
+    # can never replace the model, the messages or the token limit.
+    extra: tuple[tuple[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         if self.intent not in INTENTS:
@@ -203,9 +206,11 @@ class UpstreamService:
             raise ValueError("shape must be 'openai' or 'anthropic'")
         if not self.url.startswith("https://") and not self.url.startswith("http://127.0.0.1"):
             raise ValueError("an upstream service must be https")
+        if {name for name, _ in self.extra} & {"model", "messages", "max_tokens", "system", "stream"}:
+            raise ValueError("extra request fields cannot set model, messages, max_tokens, system or stream")
 
     def body(self, prompt: str) -> dict[str, Any]:
-        body: dict[str, Any] = {"model": self.model, "max_tokens": self.max_tokens}
+        body: dict[str, Any] = dict(self.extra) | {"model": self.model, "max_tokens": self.max_tokens}
         messages = [{"role": "user", "content": prompt}]
         if self.system and self.shape == "anthropic":
             body["system"] = self.system

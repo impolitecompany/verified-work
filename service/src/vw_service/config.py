@@ -534,6 +534,11 @@ class Settings:
                 "VW_MPP_MARGIN_BPS is gone: an MPP answer is charged what its job cost at the providers' bids, with no "
                 "margin (see the service README, 'Paying with a stock MPP client'). Remove the variable"
             )
+        if env.get("VW_TRIAL_RUNS_PER_IP_PER_DAY", "").strip():
+            raise ConfigError(
+                "VW_TRIAL_RUNS_PER_IP_PER_DAY is gone: trial runs are counted per calendar month. Set "
+                "VW_TRIAL_RUNS_PER_IP_PER_MONTH instead and remove the old variable"
+            )
         pricing = Pricing(
             low_cost_price=_int(env, "VW_PRICE_LOW_COST_MICRO", Pricing.low_cost_price),
             trusted_price=_int(env, "VW_PRICE_TRUSTED_MICRO", Pricing.trusted_price),

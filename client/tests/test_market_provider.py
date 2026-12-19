@@ -796,6 +796,15 @@ def test_a_paid_call_with_no_answer_says_how_the_output_ended() -> None:
         access.close()
 
 
+def test_extra_request_fields_go_in_the_body_but_never_replace_the_core_fields() -> None:
+    service = upstream(extra=(("provider", {"sort": "throughput"}),))
+    body = service.body("2+2")
+    assert body["provider"] == {"sort": "throughput"} and body["model"] == "openai/gpt-oss-120b"
+    for name in ("model", "messages", "max_tokens"):
+        with pytest.raises(ValueError, match="extra request fields"):
+            upstream(extra=((name, "x"),))
+
+
 def test_mpp_breaker_lets_exactly_one_trial_through_after_the_cooldown() -> None:
     clock = Clock(86_400 * 10)
     limits = SpendLimits(daily_cap=100_000, per_call_max=500, session_deposit_cap=1_000)

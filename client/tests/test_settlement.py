@@ -316,6 +316,22 @@ def test_deposit_caps_refuse_money_coming_in_and_nothing_else() -> None:
     assert chain.flat_fee() == 0
 
 
+def test_governance_reads_are_held_only_when_the_reader_asks_for_it() -> None:
+    backend = market()
+    node = Node(31337, backend)
+    chain = ChainSettlement(node, backend.address)
+    calls = lambda: node.methods.count("eth_call")
+    before = calls()
+    chain.fee_bps(), chain.fee_bps()
+    assert calls() == before + 2  # off by default: every read goes to the node
+    chain.governance_cache_seconds = 60
+    chain.fee_bps(), chain.fee_bps(), chain.flat_fee(), chain.flat_fee()
+    assert calls() == before + 4  # one read each, then held
+    chain._governance = {key: (at - 61, value) for key, (at, value) in chain._governance.items()}
+    chain.fee_bps()
+    assert calls() == before + 5  # read again once the hold is over
+
+
 def test_a_posted_answer_is_read_back_whole_from_its_event() -> None:
     backend = market()
     auth = with_mid()
