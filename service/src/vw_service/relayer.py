@@ -21,8 +21,10 @@ import logging
 import random
 import secrets
 import threading
-from collections.abc import Callable, Collection, Mapping, Sequence
+import time
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
 from urllib.parse import urlsplit
@@ -76,6 +78,7 @@ from vw_client.settlement_backend import (
 from .config import Settings
 from .db import Connection
 from .errors import ApiError
+from .logs import log
 from .market_store import POSTED_BUILT, POSTED_DONE, MarketStore, ProviderRow, QueuedJob
 from .safe_http import EndpointRefused, LocalEndpoints, Resolver, guarded_client, vet
 from .selection_state import shared_state
@@ -90,6 +93,21 @@ OLD_FORMAT = "OLD_FORMAT"  # a stored settlement written for an earlier contract
 
 
 _LOG = logging.getLogger("vw_service.relayer")
+
+# Where a request's time goes, per step, for the `job_timing` log line: set by the thread that runs the
+# request, so steps run for other requests at the same time are not mixed in.
+_timing = threading.local()
+
+
+@contextmanager
+def _timed(step: str) -> Iterator[None]:
+    began = time.monotonic()
+    try:
+        yield
+    finally:
+        steps = getattr(_timing, "steps", None)
+        if steps is not None:
+            steps[step] = steps.get(step, 0) + round((time.monotonic() - began) * 1000)
 
 
 @dataclass(frozen=True)
@@ -350,7 +368,8 @@ class Relayer:
 
     def quotes(self, task_class: str) -> dict[str, tuple[ProviderRow, Quote]]:
         rows = [row for row in self.db.providers("approved") if task_class in row.task_classes]
-        found = list(self._pool.map(lambda row: self._quote(row, task_class), rows))
+        with _timed("quotes"):
+            found = list(self._pool.map(lambda row: self._quote(row, task_class), rows))
         return {row.address: (row, quote) for row, quote in zip(rows, found, strict=True) if quote is not None}
 
     def _rungs(self, quotes: Mapping[str, tuple[ProviderRow, Quote]]) -> tuple[Quote | None, Quote]:
@@ -387,6 +406,10 @@ class Relayer:
         """The next job nonce for a caller: consecutive numbers (see `MarketStore.next_nonce` for why),
         starting, for a caller this database has not served, at a number made from the current time, so
         that a new database never walks over the nonces an older one used."""
+        with _timed("nonce"):
+            return self._next_nonce(caller)
+
+    def _next_nonce(self, caller: Address) -> int:
         for _ in range(64):
             nonce = self.db.next_nonce(to_hex(caller), self.now() << 16)
             if not self.backend.is_nonce_used(caller, nonce):
@@ -465,7 +488,8 @@ class Relayer:
                 break
             unknown = [record.address for record in pair if record.address not in asked]
             asked.update(unknown)
-            answers = dict(zip(unknown, self._pool.map(is_ready, unknown), strict=True))
+            with _timed("prepare"):
+                answers = dict(zip(unknown, self._pool.map(is_ready, unknown), strict=True))
             ready.update(address for address, answer in answers.items() if answer is True)
             empty = [address for address, answer in answers.items() if answer is False]
             if not empty:
@@ -690,7 +714,8 @@ class Relayer:
             )
             return reply if ok else None
 
-        commit_a, commit_b = self._pool.map(commit, ("a", "b"))
+        with _timed("commit"):
+            commit_a, commit_b = self._pool.map(commit, ("a", "b"))
         for side, reply in (("a", commit_a), ("b", commit_b)):
             if reply is not None and reply.upstream:
                 attempt.upstream[to_hex(sides[side])] = dict(reply.upstream)
@@ -722,7 +747,8 @@ class Relayer:
             )
             return reply if ok else None
 
-        reveal_a, reveal_b = self._pool.map(reveal, ("a", "b"))
+        with _timed("reveal"):
+            reveal_a, reveal_b = self._pool.map(reveal, ("a", "b"))
         reveals = {"a": reveal_a, "b": reveal_b}
         fields: dict[str, Any] = {"caller_sig": signature}
         for side in ("a", "b"):
@@ -775,7 +801,8 @@ class Relayer:
         # posted on-chain before then: the job must be settled, or its answers posted, by that time.
         window_end = min(auth.reveal_deadline + self.backend.trusted_window(), auth.expiry)
         revealed = {r.answer_hash for r in (reveal_a, reveal_b) if r is not None}
-        middle = ask("mid") if auth.has_mid else None
+        with _timed("mid"):
+            middle = ask("mid") if auth.has_mid else None
         if middle is not None:
             fields |= {"price_mid": middle.price, "mid_hash": middle.answer_hash, "mid_sig": middle.signature}
             attempt.settle_by = window_end
@@ -786,7 +813,8 @@ class Relayer:
             attempt.not_before = 0 if both else auth.reveal_deadline
             attempt.answer = attempt.answers[to_hex(auth.mid_provider)]
             return attempt
-        top = ask("trusted")
+        with _timed("trusted"):
+            top = ask("trusted")
         if top is None:
             # Unresolved, which the contract accepts only once the window is over, and then only with the
             # answers that are on record: a mid answer carried here is posted before that (see `watch`).
@@ -814,7 +842,8 @@ class Relayer:
         channel_id: str | None = None,
     ) -> MarketResult:
         """Runs a request: one signed authorization, one job, one settlement."""
-        rows = self.admit(prompt, task_class, auth, signature)
+        with _timed("admit"):
+            rows = self.admit(prompt, task_class, auth, signature)
         try:
             return self._run(rows, prompt, task_class, auth, signature, origin, custody, key_id, channel_id)
         finally:
@@ -901,6 +930,22 @@ class Relayer:
         """A request paid from an API key's credit. The service signs the job authorization with a
         caller key it holds: custodial. The key is debited `budget` before any provider works and gets
         back whatever the job does not charge, so two requests can never spend the same credit."""
+        _timing.steps = {}
+        began = time.monotonic()
+        try:
+            return self._answer_custodial(signer, prompt, task_class, budget, key_id=key_id, origin=origin, train=train, debit=debit)
+        finally:
+            self._log_timing("custodial", origin, began)
+
+    def _log_timing(self, custody: str, origin: str, began: float) -> None:
+        steps, _timing.steps = getattr(_timing, "steps", None) or {}, None
+        total = round((time.monotonic() - began) * 1000)
+        log(_LOG, "job_timing", custody=custody, origin=origin, total_ms=total, **{f"{k}_ms": v for k, v in steps.items()})
+
+    def _answer_custodial(
+        self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,
+        train: bool, debit: bool,
+    ) -> MarketResult:  # fmt: skip
         hold = f"hold:{secrets.token_urlsafe(9)}"
         if not debit:
             key_id_to_debit = None  # billed per job by the caller of this method (billing.py)

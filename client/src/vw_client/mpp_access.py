@@ -401,9 +401,11 @@ class MppAccess:
                 self.ledger.admit(name)  # an open breaker: not even the unpaid request is made
             except SpendRefused as error:
                 raise ModelFailure(f"upstream not paid: {error}") from None
+            began = time.monotonic()
             try:
                 future = asyncio.run_coroutine_threadsafe(self._fetch(self.service.body(prompt)), self._loop)
                 response = future.result(self._timeout + 60)
+                print(f"model call ({task_class}): {round((time.monotonic() - began) * 1000)} ms, status {response.status_code}", flush=True)
             except Exception as error:  # noqa: BLE001 - whatever went wrong, the question is what was paid
                 selected = self._selected
                 if selected is None:
