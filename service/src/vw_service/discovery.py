@@ -40,6 +40,7 @@ refunded. A refund is sent less its own network fee.
 A 202 means the job is still running: GET its poll_url until it is 200. GET /v1/payments/{payment_id} shows the \
 cost and the refund. GET /v1/info lists the task classes and limits, and is free."""
 CACHE_SECONDS = 60  # prices in the document follow the providers' quotes, so it is rebuilt at most this often
+INCOMPLETE_SECONDS = 5
 
 PaymentInfo = Callable[[], dict[str, Any] | None]
 
@@ -160,10 +161,11 @@ def install_discovery(
             now = time.monotonic()
             if cache["schema"] is None or now - cache["at"] >= CACHE_SECONDS:
                 built = build()
-                # Just after a start the providers have no quotes yet: a document without a price is not kept.
+                # Just after a start the providers have no quotes yet: a document without a price is kept briefly.
                 infos = [built["paths"].get(path, {}).get("post", {}).get("x-payment-info") for path in paid]
                 complete = all("price" in info for info in infos if info and info.get("dynamic"))
-                cache["schema"], cache["at"] = built, now if complete else now - CACHE_SECONDS
+                done = time.monotonic()  # after the build, so that a slow one does not expire at once
+                cache["schema"], cache["at"] = built, done if complete else done - CACHE_SECONDS + INCOMPLETE_SECONDS
             schema: dict[str, Any] = cache["schema"]
             return schema
 

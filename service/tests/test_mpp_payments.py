@@ -659,6 +659,34 @@ def test_the_discovery_document_has_what_mppscan_lists_an_endpoint_by(shop: Shop
     run(scenario())
 
 
+def test_a_document_without_a_price_is_kept_only_briefly(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import FastAPI
+
+    from vw_service import discovery
+
+    now, builds, price = [1000.0], [0], {}
+    monkeypatch.setattr(discovery.time, "monotonic", lambda: now[0])
+    app = FastAPI(title="t", version="1")
+
+    @app.post("/v1/answers")
+    def answers() -> None: ...
+
+    def info() -> dict[str, Any]:
+        builds[0] += 1
+        return {"offers": [], "dynamic": True, **price}
+
+    discovery.install_discovery(app, {"/v1/answers": info}, ["ai"])
+    for _ in range(3):  # no quotes yet: one build serves everyone for a few seconds
+        app.openapi()
+    assert builds[0] == 1
+    price["price"] = {"mode": "fixed"}
+    now[0] += 6
+    assert app.openapi()["paths"]["/v1/answers"]["post"]["x-payment-info"]["price"] and builds[0] == 2
+    now[0] += 6
+    app.openapi()
+    assert builds[0] == 2
+
+
 def test_an_empty_request_gets_the_402_before_validation_and_a_wrong_one_does_not(shop: Shop) -> None:
     async def scenario() -> None:
         async with shop.plain_client() as plain:
