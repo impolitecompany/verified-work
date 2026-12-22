@@ -294,6 +294,9 @@ class Relayer:
         # Set by the app when keyed jobs are billed per job: gives a rejected job's price back, in the transaction
         # that marks it rejected. Returns False for a receipt that was not billed that way.
         self.refund_hook: Callable[[Connection, str], bool] | None = None
+        # Only the running service refunds jobs stranded in unconfirmed batches (`_refund_stranded`): it is the
+        # one with the billing refund hook. An admin CLI relayer must not, or it would give back the wrong amount.
+        self.refunds_stranded = False
         # (caller, spec hash) -> when first noted, and the low-cost providers known to have no answer for it.
         self._no_answer: dict[tuple[Address, bytes], tuple[int, set[Address]]] = {}
         self._unsigned: dict[Address, list[int]] = {}  # caller -> times of prepared proposals not yet signed
@@ -1207,12 +1210,30 @@ class Relayer:
         final: rejected and refunded in one transaction. A used nonce means a settlement this service did not
         see through: that job is marked for the operator and NOT refunded. A chain read that fails decides
         nothing; the next pass asks again."""
+        if not self.refunds_stranded:
+            return 0
+        candidates = self.db.stranded(self.now() - STRANDED_MARGIN)
+        if not candidates:
+            return 0
+        try:
+            # The chain's own clock decides: a lagging node, or a skewed local clock, cannot make a job look final.
+            chain_now = self.backend.now()
+        except Exception:  # noqa: BLE001 - no chain time, no decision; the next pass asks again
+            _LOG.exception("could not read the chain's time; stranded jobs are not checked this pass")
+            return 0
         refundable = []
-        for job in self.db.stranded(self.now() - STRANDED_MARGIN):
+        for job in candidates:
+            if job.expiry + STRANDED_MARGIN >= chain_now:
+                continue
             try:
                 auth = Settlement.from_json(job.settlement).auth
+            except (KeyError, TypeError, ValueError):
+                _LOG.error("job %s: expired in an unconfirmed batch and its settlement is unreadable; left for the operator", job.job_key)
+                self.db.note(job.job_key, "STRANDED_UNREADABLE: settlement cannot be parsed; check by hand")
+                continue
+            try:
                 used = self.backend.is_nonce_used(auth.caller, auth.nonce)
-            except Exception:  # noqa: BLE001 - one unreadable job or failed read must not stop the others
+            except Exception:  # noqa: BLE001 - a failed read decides nothing; the next pass asks again
                 _LOG.exception("job %s: could not check whether its expired batch settled it", job.job_key)
                 continue
             if used:

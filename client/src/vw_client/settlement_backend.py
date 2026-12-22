@@ -862,7 +862,12 @@ class ChainSettlement:
         return self._view("lockedUntil(address,address)", token, account)
 
     def is_nonce_used(self, caller: Address, nonce: int) -> bool:
-        return bool(self._view("isNonceUsed(address,uint256)", caller, nonce))
+        # Strict: refunds depend on a "no". An empty or malformed answer (a node without the contract's state,
+        # a proxy that swallowed the call) must be an error, never read as zero.
+        result = self._call(selector("isNonceUsed(address,uint256)") + word(caller) + word(nonce))
+        if len(result) != 32 or int.from_bytes(result, "big") > 1:
+            raise SettlementError(f"isNonceUsed returned {len(result)} bytes, not one boolean word")
+        return result[31] == 1
 
     def is_trusted_provider(self, provider: Address) -> bool:
         return bool(self._governed("isTrustedProvider(address)", provider))

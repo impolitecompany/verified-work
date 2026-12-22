@@ -1038,6 +1038,8 @@ class Node:
             return hex(self.chain_id)
         if method == "eth_estimateGas":
             return hex(300_000)
+        if method == "eth_getBlockByNumber":
+            return {"timestamp": hex(backend.now())}
         assert method == "eth_call", method  # the relayer never asks a node to send anything
         data = bytes.fromhex(params[0]["data"][2:])
         head, body = data[:4], data[4:]
@@ -1178,6 +1180,16 @@ def test_a_job_stranded_in_a_batch_that_never_settled_is_refunded_once_it_can_no
     assert world.store.balance(key_id) == 1_000_000 - charged
     expiry = max(job.expiry for job in world.market_store.stranded(2**62))
     world.clock.advance(expiry - world.relayer.now() + STRANDED_MARGIN + 1)
+    # A relayer without the service's billing hook (the admin CLI's) never refunds: it would give back the
+    # wrong amount for a job billed per job.
+    world.relayer.refunds_stranded = False
+    assert world.relayer.flush()["rejected"] == 0 and world.store.balance(key_id) == 1_000_000 - charged
+    world.relayer.refunds_stranded = True
+    # A node that answers the nonce read with nothing decides nothing: no refund on an empty answer.
+    healthy = world.relayer.backend
+    world.relayer.backend = ChainSettlement(lambda m, p: "0x" if m == "eth_call" else Node(world)(m, p), world.backend.address)
+    assert world.relayer.flush()["rejected"] == 0 and world.store.balance(key_id) == 1_000_000 - charged
+    world.relayer.backend = healthy
     assert world.relayer.flush()["rejected"] == 1
     sent_body = bodies[0]
     assert world.store.balance(key_id) == 1_000_000 - sent_body["charged"]  # the lost job's price came back

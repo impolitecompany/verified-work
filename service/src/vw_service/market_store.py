@@ -580,11 +580,11 @@ class MarketStore:
     def stranded(self, expired_before: int, limit: int = 50) -> list[QueuedJob]:
         """Jobs put in a batch (`simulated`) that expired before `expired_before` and are still not known to be
         settled: their transaction never confirmed and they were not requeued again. Jobs already found
-        settled on chain by their nonce (`STRANDED_NONCE_USED`) are left to the operator and not listed."""
+        settled on chain by their nonce, or unreadable (reasons `STRANDED_...`), are left to the operator and not listed."""
         with self._db.begin(False) as con:
             rows = con.execute(
                 "SELECT job_key, receipt_id, key_id, caller, charged, budget, expiry, settlement, absorbed FROM market_jobs"
-                " WHERE status = 'simulated' AND expiry < ? AND (reason IS NULL OR reason NOT LIKE 'STRANDED_NONCE_USED%')"
+                " WHERE status = 'simulated' AND expiry < ? AND (reason IS NULL OR reason NOT LIKE 'STRANDED_%')"
                 " ORDER BY expiry, job_key LIMIT ?",
                 (expired_before, limit),
             ).fetchall()

@@ -263,6 +263,8 @@ def create_app(
             return "operator"
         return "trial" if hold.trial >= hold.price else "third_party"
 
+    if market is not None:
+        market.relayer.refunds_stranded = True
     if market is not None and settings.billing.per_job:
         market.relayer.refund_hook = billing.refund_rejected_in
 
