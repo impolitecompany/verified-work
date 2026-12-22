@@ -629,6 +629,68 @@ def test_the_discovery_document_passes_the_directory_validator_and_matches_the_c
     run(scenario())
 
 
+def test_the_discovery_document_has_what_mppscan_lists_an_endpoint_by(shop: Shop) -> None:
+    async def scenario() -> None:
+        async with shop.plain_client() as plain:
+            document = (await plain.get("/openapi.json")).json()
+            info = document["info"]
+            assert "POST /v1/answers" in info["x-guidance"] and "@" in info["contact"]["email"] and info["description"]
+            escrows = [shop.world.relayer.worst_case(name) for name in ("arith", "trace")]
+            answers = document["paths"]["/v1/answers"]["post"]
+            payment = answers["x-payment-info"]
+            assert payment["protocols"] == [{"mpp": {"method": "tempo", "intent": "charge", "currency": OUSD}}]
+            price = payment["price"]
+            assert price["currency"] == "USD"
+            if min(escrows) == max(escrows):
+                assert price["mode"] == "fixed" and float(price["amount"]) * 1e6 == pytest.approx(escrows[0])
+            else:
+                assert price["mode"] == "dynamic"
+                assert [float(price[k]) * 1e6 for k in ("min", "max")] == pytest.approx([min(escrows), max(escrows)])
+            benchmark = document["paths"]["/v1/benchmarks"]["post"]["x-payment-info"]["price"]
+            assert benchmark == {"mode": "fixed", "currency": "USD", "amount": "49.000000"}
+            # Every operation says how it is opened: paid, with an API key, or by anyone.
+            assert "security" not in answers and document["components"]["securitySchemes"]["apiKey"]["scheme"] == "bearer"
+            for path, operations in document["paths"].items():
+                for method, operation in operations.items():
+                    assert "x-payment-info" in operation or "security" in operation, (method, path)
+            assert document["paths"]["/v1/info"]["get"]["security"] == []
+            assert document["paths"]["/v1/account"]["get"]["security"] == [{"apiKey": []}]
+
+    run(scenario())
+
+
+def test_an_empty_request_gets_the_402_before_validation_and_a_wrong_one_does_not(shop: Shop) -> None:
+    async def scenario() -> None:
+        async with shop.plain_client() as plain:
+            for sent in ({}, {"json": {}}, {"content": b" "}):
+                response = await plain.post("/v1/answers", **sent)  # type: ignore[arg-type]
+                assert response.status_code == 402, response.text
+                assert response.headers["www-authenticate"].startswith("Payment ") and 'realm="service.test"' in response.headers["www-authenticate"]
+                assert int(response.json()["offer"]["amount"]) == shop.world.relayer.worst_case("arith")
+            for body in ({"prompt": ""}, {"promt": AGREE}, []):
+                assert (await plain.post("/v1/answers", json=body)).status_code == 422
+            # A caller with an API key pays with it: what is wrong with the request is what it needs to hear.
+            assert (await plain.post("/v1/answers", json={}, headers={"Authorization": "Bearer x"})).status_code in (401, 422)
+            assert (await plain.post("/v1/try", json={})).status_code == 422
+        assert shop.jobs() == 0 and shop.gateway.ledger.listing() == []
+
+    run(scenario())
+
+
+def test_a_payment_for_an_empty_request_is_owed_back_in_full(shop: Shop) -> None:
+    """Payment clients pay any 402 by themselves, so the probe's 402 can bring in money for nothing."""
+    async def scenario() -> None:
+        async with shop.stock_client() as client:
+            response = await client.post("/v1/answers", json={})
+        assert response.status_code == 422 and response.json()["error"]["code"] == "empty_request"
+        payment = response.json()["error"]["payment"]
+        assert payment["status"] == "refund_owed" and payment["refund"]["to"] == shop.payer
+        assert payment["refund"]["amount"] == payment["amount"] == str(shop.node.balance(OUSD, RECIPIENT))
+        assert shop.jobs() == 0
+
+    run(scenario())
+
+
 def test_mpp_is_off_until_configured_and_refuses_to_start_half_configured(tmp_path: Path) -> None:
     env = {"VW_DB_PATH": str(tmp_path / "x.sqlite3")}
     settings = Settings.from_env(env)

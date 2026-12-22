@@ -4,21 +4,40 @@
 The document is advisory: the 402 challenge of a request is what states its price. `pympp` ships the
 validator the directory's rules are written against (`mpp.discovery.validate`); the tests run it on this
 document.
+
+MPPscan reads the same file with its own fields (mppscan.com/discovery/spec): `info.x-guidance`, a contact,
+`x-payment-info.price` in USD and `.protocols`, and an auth mode on every operation: `security: []` when it is
+open, the API key when it needs one.
 """
 
 from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 
 from fastapi import FastAPI
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 
 HOMEPAGE = "https://impolite.io/docs/"
 LLMS = "https://github.com/impolitecompany/verified-work/blob/main/service/README.md"
+CONTACT = "agentk@impolitecompany.io"
+SUMMARY = "Verified answers from low-cost models, paid per answer with MPP on Tempo."
+GUIDANCE = """Impolite sells verified answers. POST /v1/answers with {"prompt": "..."}. Two low-cost models from \
+different vendors answer; if they disagree, a stronger model decides. End the prompt with the exact form the answer \
+must take (one label, one number, one code), because answers are compared as text. Best for short, checkable work: \
+classification, extraction, matching, routing. Not for open-ended writing.
+
+To pay, send the request with no Authorization header. The 402 carries an MPP challenge (tempo, charge); pay it and \
+send the same request again. The amount is an escrow, the most the job can cost. You keep the answer, the service \
+keeps what the job cost, and the rest is refunded to the paying address. If no answer is delivered, the payment is \
+refunded. A refund is sent less its own network fee.
+
+A 202 means the job is still running: GET its poll_url until it is 200. GET /v1/payments/{payment_id} shows the \
+cost and the refund. GET /v1/info lists the task classes and limits, and is free."""
 CACHE_SECONDS = 60  # prices in the document follow the providers' quotes, so it is rebuilt at most this often
 
 PaymentInfo = Callable[[], dict[str, Any] | None]
@@ -85,9 +104,23 @@ RESPONSES: dict[str, tuple[str, dict[str, Any]]] = {
 }
 
 
-def install_discovery(app: FastAPI, paid: dict[str, PaymentInfo], categories: list[str]) -> None:
+def usd_price(low: int, high: int, decimals: int) -> dict[str, str]:
+    """MPPscan's `price`, from amounts in base units of a USD token: what a 402 asks for."""
+    least, most = (f"{units / 10**decimals:.{decimals}f}" for units in (low, high))
+    if low == high:
+        return {"mode": "fixed", "currency": "USD", "amount": least}
+    return {"mode": "dynamic", "currency": "USD", "min": least, "max": most}
+
+
+def _calls(dependant: Any) -> set[Any]:
+    return {dependant.call}.union(*(_calls(inner) for inner in dependant.dependencies))
+
+
+def install_discovery(
+    app: FastAPI, paid: dict[str, PaymentInfo], categories: list[str], keyed: Collection[Callable[..., Any]] = ()
+) -> None:
     """`paid` maps the path of a paid POST operation to a function returning its `x-payment-info`, or None
-    while that operation is not for sale."""
+    while that operation is not for sale. A route that depends on a function in `keyed` needs an API key."""
     lock = threading.Lock()
     cache: dict[str, Any] = {"at": 0.0, "schema": None}
 
@@ -97,12 +130,20 @@ def install_discovery(app: FastAPI, paid: dict[str, PaymentInfo], categories: li
             "categories": categories,
             "docs": {"homepage": HOMEPAGE, "apiReference": "/openapi.json", "llms": LLMS},
         }
+        schema["info"] |= {"description": SUMMARY, "x-guidance": GUIDANCE, "contact": {"email": CONTACT}}
+        schema.setdefault("components", {})["securitySchemes"] = {"apiKey": {"type": "http", "scheme": "bearer"}}
+        for route in app.routes:
+            if isinstance(route, APIRoute) and route.include_in_schema:
+                security: list[dict[str, list[str]]] = [{"apiKey": []}] if _calls(route.dependant) & set(keyed) else []
+                for method in route.methods or ():
+                    schema["paths"][route.path_format][method.lower()]["security"] = security
         for path, payment_info in paid.items():
             operation = schema.get("paths", {}).get(path, {}).get("post")
             info = payment_info() if operation is not None else None
             if operation is None or info is None:
                 continue
             operation["x-payment-info"] = info
+            del operation["security"]  # paid, or an API key: the payment is the auth mode a directory lists
             responses = operation.setdefault("responses", {})
             responses["402"] = {
                 "description": "Payment Required. The WWW-Authenticate: Payment challenge states the price of "

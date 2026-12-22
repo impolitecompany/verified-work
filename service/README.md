@@ -760,7 +760,11 @@ the node default to the market's. Two endpoints take the payment: `POST /v1/answ
 
 Discovery: `GET /openapi.json` is OpenAPI 3.1 with `x-service-info` and, on both paid operations,
 `x-payment-info` (intent, method, currency, amount in base units or `dynamic`) and a `402` response. The test
-suite checks it with pympp's own validator (`mpp.discovery.validate`).
+suite checks it with pympp's own validator (`mpp.discovery.validate`). It also has the fields MPPscan lists an
+endpoint by (`info.x-guidance`, a contact, `price` in USD and `protocols`, an auth mode on every operation).
+An empty `POST /v1/answers` (no body, or `{}`) is answered with the 402 and not a 422, because directories probe
+that way. If a client pays that challenge, nothing is run and the payment is refunded. Any other invalid
+request is still refused before a price is asked.
 
 Tested with pympp's stock client against the running app and a scripted Tempo node
 (`tests/test_mpp_payments.py`, and the pricing and refunds in `tests/test_mpp_refunds.py`, where the refund is a

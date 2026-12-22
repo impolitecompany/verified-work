@@ -241,6 +241,7 @@ def add_market_routes(
     benchmark_info: Callable[[], dict[str, Any]] | None = None,
     gateway: MppGateway | None = None,
     paid_operations: dict[str, PaymentInfo] | None = None,
+    paid_probes: dict[str, Callable[[Request], Response]] | None = None,
     billed: Callable[..., Any] | None = None,
     metered: Callable[..., dict[str, Any]] | None = None,
     answer_jobs: AnswerJobs | None = None,
@@ -725,9 +726,11 @@ def add_market_routes(
             }  # fmt: skip
         default = settings.task_classes[0]
         try:
-            amount: int | None = answer_price(default)
+            prices = [answer_price(task_class) for task_class in settings.task_classes]
+            amount: int | None = prices[0]
+            listing = gateway.listing(min(prices), max(prices))
         except Exception:  # noqa: BLE001 - the description of the offer must not fail with the providers or the chain
-            amount = None
+            amount, listing = None, {}
         return {
             "offers": [
                 gateway.offer(
@@ -740,11 +743,28 @@ def add_market_routes(
                 )
             ],
             "network": f"eip155:{gateway.settings.chain_id}", "recipient": gateway.settings.recipient,
-            "unitType": "request", "dynamic": True,
+            "unitType": "request", "dynamic": True, **listing,
         }  # fmt: skip
+
+    def empty_answer_request(request: Request) -> Response:
+        """The 402 of `POST /v1/answers` for a request with no body: a directory probes a paid endpoint that way
+        and lists it only if the challenge comes before validation. A payment client pays any 402 by itself, so
+        a payment for an empty request can arrive: nothing is run and all of it is owed back."""
+        assert gateway is not None
+        default = settings.task_classes[0]
+        outcome = gateway.charge(
+            request, product="answer", price=lambda: answer_price(default),
+            description="Send a prompt to buy an answer. A payment for this empty request is refunded", terms=pricing_terms(),
+        )  # fmt: skip
+        if not isinstance(outcome, Paid):
+            return outcome
+        row = gateway.owe_refund(outcome, "the request had no prompt")
+        return failed_after_payment(outcome, row, "empty_request", "The request had no prompt, so nothing was run.", 422)
 
     if paid_operations is not None:
         paid_operations["/v1/answers"] = answer_payment_info
+    if paid_probes is not None and gateway is not None and runtime.custodial is not None:
+        paid_probes["/v1/answers"] = empty_answer_request
     app.state.market = runtime
 
 

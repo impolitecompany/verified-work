@@ -619,6 +619,7 @@ def add_benchmark_routes(
                 )
             ],
             "network": f"eip155:{gateway.settings.chain_id}", "recipient": gateway.settings.recipient, "unitType": "benchmark",
+            **gateway.listing(settings.price_micro, settings.price_micro),
         }  # fmt: skip
 
     if paid_operations is not None:

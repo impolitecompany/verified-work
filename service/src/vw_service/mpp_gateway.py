@@ -52,6 +52,7 @@ from fastapi.responses import JSONResponse, Response
 from .answer_jobs import STALE_SECONDS as JOB_STALE_SECONDS
 from .config import ConfigError, MppSettings
 from .db import Database, add_missing_columns
+from .discovery import usd_price
 from .errors import ApiError
 from .logs import log
 
@@ -642,6 +643,11 @@ class MppGateway:
             "method": "tempo", "intent": "charge", "currency": self.settings.currency,
             "amount": None if amount is None else str(amount), "description": description,
         }  # fmt: skip
+
+    def listing(self, low: int, high: int) -> dict[str, Any]:
+        """MPPscan's fields of `x-payment-info`: the USD price a challenge asks for, and how it is paid."""
+        mpp = {"method": "tempo", "intent": "charge", "currency": self.settings.currency}
+        return {"price": usd_price(low, high, self.settings.decimals), "protocols": [{"mpp": mpp}]}
 
     # ---- one purchase ---------------------------------------------------------------------------
 

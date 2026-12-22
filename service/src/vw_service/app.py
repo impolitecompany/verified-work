@@ -17,6 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from vw_client.canonical import canonical
@@ -271,12 +272,22 @@ def create_app(
 
     # ---- errors ------------------------------------------------------------------------
 
+    # Paid POST operations that answer an empty request with their 402 (see market_api.empty_answer_request).
+    paid_probes: dict[str, Callable[[Request], Response]] = {}
+
     @app.exception_handler(ApiError)
     async def _api_error(request: Request, error: ApiError) -> JSONResponse:
         return JSONResponse(error.body(), status_code=error.status, headers=error.headers())
 
     @app.exception_handler(RequestValidationError)
-    async def _invalid(request: Request, error: RequestValidationError) -> JSONResponse:
+    async def _invalid(request: Request, error: RequestValidationError) -> Response:
+        probe = paid_probes.get(request.url.path) if request.method == "POST" else None
+        unkeyed = request.headers.get("authorization", "Payment ").lower().startswith("payment ")
+        if probe is not None and unkeyed and (await request.body()).strip() in (b"", b"{}"):
+            try:
+                return await run_in_threadpool(probe, request)
+            except ApiError as refused:
+                return await _api_error(request, refused)
         # Field locations and messages only: the rejected input is never echoed or logged.
         fields = [{"field": ".".join(str(p) for p in e["loc"]), "problem": str(e["msg"])} for e in error.errors()]
         return JSONResponse(error_body("invalid_request", "the request is not valid", fields=fields), status_code=422)
@@ -546,7 +557,7 @@ def create_app(
         add_market_routes(
             app, settings=settings, store=store, runtime=market, limit_ip=limit_ip, optional_key=optional_key,
             check_prompt=check_prompt, take_trial_runs=take_trial_runs, request_id=_request_id,
-            benchmark_info=benchmark_info, gateway=gateway, paid_operations=paid_operations,
+            benchmark_info=benchmark_info, gateway=gateway, paid_operations=paid_operations, paid_probes=paid_probes,
             billed=start_billed if settings.billing.per_job else None, metered=metered, answer_jobs=answer_jobs,
         )  # fmt: skip
 
@@ -818,7 +829,8 @@ def create_app(
             },
         }
 
-    install_discovery(app, paid_operations, ["ai", "compute"] if in_market else ["ai"])
+    keyed = (require_key, require_account, require_benchmark_reader, optional_account)
+    install_discovery(app, paid_operations, ["ai", "compute"] if in_market else ["ai"], keyed)
     return app
 
 
