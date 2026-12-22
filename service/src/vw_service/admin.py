@@ -5,7 +5,9 @@
     python -m vw_service.admin list-accounts                # id, keys, balance (trial and paid), last grant
     python -m vw_service.admin billing-report [--days 30]   # price against execution cost, over-price jobs, settlement
     python -m vw_service.admin dashboard --account-id N [--days 30]   # the customer's dashboard, with our cost
-    python -m vw_service.admin list-keys
+    python -m vw_service.admin list-keys                    # id, state, balance, terms, label
+    python -m vw_service.admin set-terms --key-id N [--price-usd X | --standard-price] [--operator | --customer]
+                                         [--source TEXT]    # or --account-id N: the wallet's price, owner, origin
     python -m vw_service.admin revoke-key --key-id N
     python -m vw_service.admin list-benchmarks              # id, key, status, examples done, paid or unpaid
     python -m vw_service.admin mark-benchmark-paid --id bench_.. [--unpaid]   # for a buyer who paid by invoice or card
@@ -43,7 +45,7 @@ import sys
 from .config import BenchmarkSettings, ConfigError, Settings, database_url_from, micro_to_usd_str, usd_to_micro
 from .db import DatabaseError
 from .payments import ManualPayments
-from .store import Store
+from .store import KeyRow, Store
 
 
 def main(argv: list[str]) -> int:
@@ -59,6 +61,17 @@ def main(argv: list[str]) -> int:
     credit.add_argument("--usd", required=True, help="decimal USD, at most 6 decimal places")
     credit.add_argument("--note", default="")
     commands.add_parser("list-keys")
+    terms = commands.add_parser("set-terms", help="a wallet's own price, whether it is the operator's, where it came from")
+    terms_target = terms.add_mutually_exclusive_group(required=True)
+    terms_target.add_argument("--key-id", type=int)
+    terms_target.add_argument("--account-id", type=int)
+    terms_price = terms.add_mutually_exclusive_group()
+    terms_price.add_argument("--price-usd", help="the price of every job and shadow job, decimal USD")
+    terms_price.add_argument("--standard-price", action="store_true", help="return to the standard prices")
+    terms_owner = terms.add_mutually_exclusive_group()
+    terms_owner.add_argument("--operator", action="store_true", help="the operator's own wallet: never customer traffic")
+    terms_owner.add_argument("--customer", action="store_true", help="a customer's wallet (the default)")
+    terms.add_argument("--source", help="where the account came from, at most 80 characters; '' clears it")
     commands.add_parser("list-accounts")
     report = commands.add_parser("billing-report", help="price against execution cost per kind and class, and over-price jobs")
     report.add_argument("--days", type=int, default=30)
@@ -128,7 +141,23 @@ def main(argv: list[str]) -> int:
     elif args.command == "list-keys":
         for key, revoked in store.list_keys():
             state = "revoked" if revoked else "active"
-            print(f"{key.id}\t{state}\t{micro_to_usd_str(key.balance_micro)}\t{key.label}")
+            print(f"{key.id}\t{state}\t{micro_to_usd_str(key.balance_micro)}\t{terms_text(key)}\t{key.label}")
+    elif args.command == "set-terms":
+        wallet_key: int | None = args.key_id if args.account_id is None else wallet_of(store, args.account_id)
+        if wallet_key is None or store.get_key(wallet_key) is None:
+            missing = f"account {args.account_id}" if args.account_id is not None else f"key {args.key_id}"
+            print(f"error: no {missing}", file=sys.stderr)
+            return 2
+        try:
+            price_micro: int | None | bool = None if args.standard_price else (usd_to_micro(args.price_usd) if args.price_usd else False)
+            changed = store.set_terms(
+                wallet_key, price_micro=price_micro, operator=True if args.operator else (False if args.customer else None),
+                source=args.source,
+            )  # fmt: skip
+        except (ConfigError, ValueError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+        print(f"wallet {changed.wallet_id}: {terms_text(changed)}")
     elif args.command == "list-accounts":
         with store.database.begin(False) as con:
             rows = con.execute("SELECT id, wallet_key_id, last_grant_micro, created_at FROM accounts ORDER BY id").fetchall()
@@ -137,7 +166,8 @@ def main(argv: list[str]) -> int:
             active = sum(1 for _, revoked in keys if not revoked)
             current = store.get_key(int(wallet)) if wallet is not None else None
             balance = f"{micro_to_usd_str(current.balance_micro)}\ttrial={micro_to_usd_str(current.trial_micro)}" if current else "-"
-            print(f"{account_id}\tkeys={active}/{len(keys)}\t{balance}\tlast_grant={micro_to_usd_str(int(last_grant))}\tcreated_at={created}")
+            wallet_terms = terms_text(current) if current else "-"
+            print(f"{account_id}\tkeys={active}/{len(keys)}\t{balance}\t{wallet_terms}\tlast_grant={micro_to_usd_str(int(last_grant))}\tcreated_at={created}")
     elif args.command == "billing-report":
         from .billing import Billing
         from .config import SignupSettings
@@ -204,6 +234,11 @@ def main(argv: list[str]) -> int:
     else:
         return market_command(args, store)
     return 0
+
+
+def terms_text(key: KeyRow) -> str:
+    price = "standard" if key.price_micro is None else micro_to_usd_str(key.price_micro)
+    return f"price={price}\t{'operator' if key.operator else 'customer'}\tsource={key.source or '-'}"
 
 
 def wallet_of(store: Store, account_id: int) -> int | None:

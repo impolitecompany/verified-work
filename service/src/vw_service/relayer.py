@@ -93,6 +93,8 @@ STATUS = {
     Outcome.UNRESOLVED: "no_answer",
 }  # fmt: skip
 OLD_FORMAT = "OLD_FORMAT"  # a stored settlement written for an earlier contract version: it cannot be submitted
+# How long after a job's expiry a job stranded in an unconfirmed batch is checked on chain and refunded.
+STRANDED_MARGIN = 600
 
 
 _LOG = logging.getLogger("vw_service.relayer")
@@ -1193,7 +1195,35 @@ class Relayer:
         with self._flush_lock:
             result = self._flush(limit)
             result["posted"] = self.watch()
+            stranded = self._refund_stranded()
+            if stranded:
+                result["rejected"] = result.get("rejected", 0) + stranded
         return result
+
+    def _refund_stranded(self) -> int:
+        """Refunds jobs whose batch never settled them and which can no longer settle. The contract takes no
+        settlement from a job's expiry on, so a job whose expiry passed (by `STRANDED_MARGIN`, to be clear
+        of clock skew and a transaction mined in its last seconds) with its nonce still unused on chain is
+        final: rejected and refunded in one transaction. A used nonce means a settlement this service did not
+        see through: that job is marked for the operator and NOT refunded. A chain read that fails decides
+        nothing; the next pass asks again."""
+        refundable = []
+        for job in self.db.stranded(self.now() - STRANDED_MARGIN):
+            try:
+                auth = Settlement.from_json(job.settlement).auth
+                used = self.backend.is_nonce_used(auth.caller, auth.nonce)
+            except Exception:  # noqa: BLE001 - one unreadable job or failed read must not stop the others
+                _LOG.exception("job %s: could not check whether its expired batch settled it", job.job_key)
+                continue
+            if used:
+                _LOG.error("job %s: expired in a batch never confirmed, but its nonce is used on chain; NOT refunded", job.job_key)
+                self.db.note(job.job_key, "STRANDED_NONCE_USED: settled by a transaction this service did not confirm")
+            else:
+                refundable.append(job)
+        refunded = self._reject(refundable, "EXPIRED_UNSETTLED: its batch never settled it", only_from=("simulated",))
+        for job_key in refunded:
+            log(_LOG, "stranded_job_refunded", job_key=job_key)
+        return len(refunded)
 
     def _carried(self, s: Settlement) -> list[tuple[str, bytes, Callable[[], Any]]]:
         """The mid and trusted answers a settlement carries: for each, its name, the value the contract
@@ -1441,7 +1471,7 @@ class Relayer:
                 vouchers.append((ChannelDescriptor(*fields), int(voucher["cumulative_amount"]), from_hex(voucher["signature"])))
         return vouchers
 
-    def _reject(self, jobs: Sequence[QueuedJob], reason: str) -> list[str]:
+    def _reject(self, jobs: Sequence[QueuedJob], reason: str, only_from: Sequence[str] = ("queued",)) -> list[str]:
         """Marks queued jobs rejected and gives a custodial job its charge back, both in one database
         transaction (`MarketStore.reject`): there is no moment at which a job is rejected and not refunded."""
         if not jobs:
@@ -1454,7 +1484,7 @@ class Relayer:
             if job.key_id is not None and debited > 0:
                 self.store.credit_in(con, job.key_id, debited, f"refund:{job.receipt_id}")
 
-        return self.db.reject(jobs, reason, only_from=("queued",), refund=refund)
+        return self.db.reject(jobs, reason, only_from=only_from, refund=refund)
 
     def _tell_providers(self, job_keys: Sequence[str]) -> None:
         rows = {row.address: row for row in self.db.providers()}

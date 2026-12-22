@@ -101,13 +101,16 @@ class Billing:
     def per_job(self) -> bool:
         return self.settings.per_job
 
-    def price(self, task_class: str, kind: str) -> int:
+    def price(self, task_class: str, kind: str, key: KeyRow | None = None) -> int:
+        """A wallet with its own price pays it for every job and shadow job; any other pays the standard price."""
+        if key is not None and key.price_micro is not None:
+            return key.price_micro
         return self.settings.price(task_class, kind)
 
     # ---- the hold ------------------------------------------------------------------------
 
     def hold(self, key: KeyRow, task_class: str, kind: str) -> Hold:
-        price = self.price(task_class, kind)
+        price = self.price(task_class, kind, key)
         reference = f"hold:{kind}:{secrets.token_urlsafe(9)}"
         daily_cap, total_cap = self.signup.daily_trial_spend_micro, self.signup.total_trial_spend_micro
         if not self.store.debit(key.id, price, reference, trial_daily_cap_micro=daily_cap, trial_total_cap_micro=total_cap):

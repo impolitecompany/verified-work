@@ -24,7 +24,7 @@ from vw_client.settlement_backend import ChainSettlement, RpcError, SettlementRe
 from vw_service import market_api
 from vw_service.app import create_app
 from vw_service.market_api import MarketRuntime, confirm_batch
-from vw_service.relayer import endpoint_allowed
+from vw_service.relayer import STRANDED_MARGIN, endpoint_allowed
 
 
 def system_or(public: Any) -> Any:
@@ -1155,6 +1155,38 @@ def test_with_the_chain_backend_batches_are_simulated_and_left_for_an_operator(w
     proofs = api(world).get(f"/v1/receipts/{body['receipt_id']}", headers=headers).json()["proofs"]
     assert proofs["jobs"][0]["settlement_tx"] == "0x" + "cd" * 32
     assert world.market_store.stats()["all"]["settlement_transactions"] == 1
+
+
+def test_a_job_stranded_in_a_batch_that_never_settled_is_refunded_once_it_can_no_longer_settle(world: Market) -> None:
+    """The pilot blocker: a batch that is never sent (or never confirmed) must not keep a customer's money.
+    After the job's expiry the contract refuses any settlement, so an unused nonce then means it never will
+    settle; a used one means a transaction this service did not see through, which is left to the operator."""
+    key_id, headers = new_key(world)
+    world.relayer.backend = ChainSettlement(Node(world), world.backend.address)
+    bodies = [
+        api(world).post("/v1/answers", json={"prompt": AGREE, "task_class": "arith"}, headers=headers).json() for _ in range(2)
+    ]
+    assert [b["settlement"]["status"] for b in bodies] == ["simulated", "simulated"]
+    charged = sum(b["charged"] for b in bodies)
+    assert world.store.balance(key_id) == 1_000_000 - charged
+    sent, lost = (b["settlement"]["jobs"][0]["job_key"] for b in bodies)
+    stored = world.market_store.job_settlement(sent)
+    assert stored is not None
+    world.backend.submit([Settlement.from_json(stored)])  # settled on chain, but never confirmed here
+    # Before expiry (plus the margin) nothing is decided.
+    world.relayer.flush()
+    assert world.store.balance(key_id) == 1_000_000 - charged
+    expiry = max(job.expiry for job in world.market_store.stranded(2**62))
+    world.clock.advance(expiry - world.relayer.now() + STRANDED_MARGIN + 1)
+    assert world.relayer.flush()["rejected"] == 1
+    sent_body = bodies[0]
+    assert world.store.balance(key_id) == 1_000_000 - sent_body["charged"]  # the lost job's price came back
+    jobs = {j["job_key"]: j for b in bodies for j in world.market_store.proofs(b["receipt_id"])["jobs"]}
+    assert jobs[lost]["settlement_status"] == "rejected" and jobs[lost]["reason"].startswith("EXPIRED_UNSETTLED")
+    assert jobs[sent]["settlement_status"] == "simulated" and jobs[sent]["reason"].startswith("STRANDED_NONCE_USED")
+    # Once each: further passes neither refund again nor re-read the job left for the operator.
+    world.relayer.flush()
+    assert world.store.balance(key_id) == 1_000_000 - sent_body["charged"] and world.market_store.stranded(2**62) == []
 
 
 def test_a_settlement_the_contract_rejects_refunds_the_key(world: Market) -> None:

@@ -152,3 +152,55 @@ def test_a_rejected_settlement_gives_the_price_back_once_as_trial_credit(tmp_pat
     assert billing.report(0)["totals"]["jobs"] == 0  # a refunded job is out of the margins
     with world.store.database.begin(True) as con:
         assert billing.refund_rejected_in(con, "rcpt_not_billed") is False
+
+
+def test_a_pilot_price_and_cap_hold_for_every_key_of_the_account_and_leave_others_alone(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A scoped pilot: the account pays its own price for every job, two keys (two batches) draw on one
+    balance, the balance is a hard cap, nothing tops it up, and everybody else still pays the standard price."""
+    world = build(
+        tmp_path, signup=dev_signup(trial_credit_micro=1, keys_per_account=2), billing=BillingSettings(mode="per_job", job_price_micro=PRICE)
+    )
+    scripted(world)
+    db = ["--db", world.settings.database]
+    pilot, other = world.sign_up("buyer@example.com"), world.sign_up("someone@example.com")
+    account = str(pilot["account_id"])
+    second = world.client.post("/v1/keys", json={"label": "batch two"}, headers=pilot["auth"]).json()
+    batch_two = {"Authorization": f"Bearer {second['api_key']}"}
+    assert admin.main([*db, "set-terms", "--account-id", account, "--price-usd", "0.001", "--source", "L001 outreach"]) == 0
+    assert "price=0.001000\tcustomer\tsource=L001 outreach" in capsys.readouterr().out
+    assert admin.main([*db, "add-credit", "--account-id", account, "--usd", "0.0049"]) == 0
+    # A job with no answer is not charged, at the pilot price either: its hold comes back whole.
+    assert world.client.post("/v1/answers", json={"prompt": NOBODY}, headers=pilot["auth"]).json()["charged"] == 0
+    # 4901 micro-dollars (4900 paid, 1 trial) cover four jobs at 1000, whichever key runs them; not a fifth.
+    for auth in (pilot["auth"], batch_two, pilot["auth"], batch_two):
+        body = world.client.post("/v1/answers", json={"prompt": AGREE}, headers=auth).json()
+        assert (body["charged"], body["price"]) == (1_000, 1_000), body
+    refused = world.client.post("/v1/answers", json={"prompt": AGREE}, headers=batch_two)
+    assert refused.status_code == 402 and refused.json()["error"]["price"] == 1_000
+    me = world.client.get("/v1/account", headers=batch_two).json()
+    assert me["pricing"]["account_price"] == 1_000 and me["credit"]["paid"] + me["credit"]["trial"] < 1_000
+    # Everyone else pays the standard price.
+    assert admin.main([*db, "add-credit", "--account-id", str(other["account_id"]), "--usd", "1"]) == 0
+    assert world.client.post("/v1/answers", json={"prompt": AGREE}, headers=other["auth"]).json()["charged"] == PRICE
+    assert world.client.get("/v1/account", headers=other["auth"]).json()["pricing"]["account_price"] is None
+    # Back to standard; and the terms refuse nonsense.
+    assert admin.main([*db, "set-terms", "--account-id", account, "--standard-price"]) == 0
+    assert "price=standard" in capsys.readouterr().out
+    assert admin.main([*db, "set-terms", "--account-id", account, "--price-usd", "0"]) == 2
+    assert admin.main([*db, "set-terms", "--account-id", "999", "--operator"]) == 2
+
+
+def test_an_operator_wallet_is_never_counted_as_customer_traffic(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    world = build(tmp_path, billing=BillingSettings(mode="per_job", job_price_micro=PRICE))
+    db = ["--db", world.settings.database]
+    key_id, _ = world.operator_key(paid=10 * PRICE)
+    assert not world.store.get_key(key_id).operator  # type: ignore[union-attr]
+    assert admin.main([*db, "set-terms", "--key-id", str(key_id), "--operator", "--source", "engineering test"]) == 0
+    row = world.store.get_key(key_id)
+    assert row is not None and row.operator and row.source == "engineering test" and row.price_micro is None
+    assert admin.main([*db, "list-keys"]) == 0
+    assert f"{key_id}\tactive\t" in capsys.readouterr().out
+    assert admin.main([*db, "set-terms", "--key-id", str(key_id), "--customer"]) == 0
+    assert not world.store.get_key(key_id).operator  # type: ignore[union-attr]

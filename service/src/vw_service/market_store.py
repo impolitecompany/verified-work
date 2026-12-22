@@ -577,6 +577,27 @@ class MarketStore:
             ).fetchall()
         return [str(r[0]) for r in rows]
 
+    def stranded(self, expired_before: int, limit: int = 50) -> list[QueuedJob]:
+        """Jobs put in a batch (`simulated`) that expired before `expired_before` and are still not known to be
+        settled: their transaction never confirmed and they were not requeued again. Jobs already found
+        settled on chain by their nonce (`STRANDED_NONCE_USED`) are left to the operator and not listed."""
+        with self._db.begin(False) as con:
+            rows = con.execute(
+                "SELECT job_key, receipt_id, key_id, caller, charged, budget, expiry, settlement, absorbed FROM market_jobs"
+                " WHERE status = 'simulated' AND expiry < ? AND (reason IS NULL OR reason NOT LIKE 'STRANDED_NONCE_USED%')"
+                " ORDER BY expiry, job_key LIMIT ?",
+                (expired_before, limit),
+            ).fetchall()
+        return [
+            QueuedJob(str(r[0]), str(r[1]), None if r[2] is None else int(r[2]), str(r[3]), int(r[4]), int(r[5]), int(r[6]), json.loads(r[7]), int(r[8]))
+            for r in rows
+        ]  # fmt: skip
+
+    def note(self, job_key: str, reason: str) -> None:
+        """Sets a job's reason, leaving its status alone."""
+        with self._db.begin(True) as con:
+            con.execute("UPDATE market_jobs SET reason = ? WHERE job_key = ?", (reason[:300], job_key))
+
     def requeue(self, job_keys: Sequence[str], reason: str) -> list[str]:
         """Puts simulated jobs back in the queue, ONCE each: a job requeued before stays where it is (for the
         operator). The next flush simulates it again, and settles or rejects (and refunds) it the usual way."""

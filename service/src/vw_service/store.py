@@ -148,6 +148,12 @@ MIGRATIONS = (
     # The account's exact address (domain lower-cased), hashed: what sign-in and verification look accounts up
     # by. `email_key` (the address normalised) is only for the one-trial-per-address check.
     ("accounts", "address_key", "TEXT"),
+    # Terms of a wallet, read through every key that spends from it. `price_micro`: the price of each job and
+    # shadow job in every class (NULL: the standard prices). `operator`: the operator's own money (demo,
+    # measurement), never counted as customer traffic. `source`: where the account came from, for attribution.
+    ("keys", "price_micro", "BIGINT"),
+    ("keys", "operator", "INTEGER NOT NULL DEFAULT 0"),
+    ("keys", "source", "TEXT NOT NULL DEFAULT ''"),
 )
 TRIAL_SPEND_BUCKET = "trial_credit"  # trial credit spent per UTC day, all accounts together (nano-dollars)
 # The same bucket under this `day`: trial credit spent over the deployment's whole life, all accounts together,
@@ -176,6 +182,9 @@ class KeyRow:
     account_id: int | None = None
     trial_micro: int = 0
     wallet_id: int = 0
+    price_micro: int | None = None  # the wallet's own price for every job, None: the standard prices
+    operator: bool = False  # the operator's own wallet: its jobs are never customer traffic
+    source: str = ""  # where the account came from
 
     @property
     def paid_micro(self) -> int:
@@ -248,7 +257,8 @@ class Store:
         return int(row[0]), raw_key
 
     _KEY_COLUMNS = (
-        "SELECT k.id, k.label, k.created_at, w.balance_micro, k.account_id, w.trial_micro, w.id, k.key_hash, k.revoked_at"
+        "SELECT k.id, k.label, k.created_at, w.balance_micro, k.account_id, w.trial_micro, w.id, k.key_hash, k.revoked_at,"
+        " w.price_micro, w.operator, w.source"
         " FROM keys k LEFT JOIN accounts a ON a.id = k.account_id"
         " JOIN keys w ON w.id = COALESCE(a.wallet_key_id, k.id)"
     )
@@ -257,7 +267,7 @@ class Store:
     def _key_row(row: Any) -> KeyRow:
         return KeyRow(
             int(row[0]), str(row[1]), int(row[2]), int(row[3]), None if row[4] is None else int(row[4]), int(row[5]),
-            int(row[6]),
+            int(row[6]), None if row[9] is None else int(row[9]), bool(row[10]), str(row[11] or ""),
         )  # fmt: skip
 
     def find_key(self, raw_key: str) -> KeyRow | None:
@@ -280,6 +290,27 @@ class Store:
         with self._db.begin(False) as con:
             rows = con.execute(self._KEY_COLUMNS + where + " ORDER BY k.id", params).fetchall()
         return [(self._key_row(r), r[8] is not None) for r in rows]
+
+    def set_terms(
+        self, key_id: int, *, price_micro: int | None | bool = False, operator: bool | None = None, source: str | None = None
+    ) -> KeyRow:
+        """Sets the terms of the wallet `key_id` spends from (the account's, for a key of an account). Only the
+        arguments given change; `price_micro=None` returns the wallet to the standard prices."""
+        if price_micro is not False and price_micro is not None and (type(price_micro) is not int or price_micro <= 0):
+            raise ValueError("price_micro must be a positive integer (a ledger debit is never zero)")
+        if source is not None and (len(source) > 80 or any(ord(c) < 32 for c in source)):
+            raise ValueError("source must be at most 80 printable characters")
+        with self._db.begin(True) as con:
+            wallet = self.wallet_in(con, key_id)
+            if price_micro is not False:
+                con.execute("UPDATE keys SET price_micro = ? WHERE id = ?", (price_micro, wallet))
+            if operator is not None:
+                con.execute("UPDATE keys SET operator = ? WHERE id = ?", (int(operator), wallet))
+            if source is not None:
+                con.execute("UPDATE keys SET source = ? WHERE id = ?", (source.strip(), wallet))
+        row = self.get_key(key_id)
+        assert row is not None
+        return row
 
     def revoke_key(self, key_id: int) -> bool:
         with self._db.begin(True) as con:

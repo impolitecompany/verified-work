@@ -259,7 +259,7 @@ def create_app(
     def origin_for(key: KeyRow, hold: Hold) -> str:
         """Market origin of a billed job: the operator's own keys, jobs paid wholly from trial credit (the
         operator's money), or third-party traffic."""
-        if settings.market is not None and key.id in settings.market.operator_key_ids:
+        if key.operator or (settings.market is not None and key.id in settings.market.operator_key_ids):
             return "operator"
         return "trial" if hold.trial >= hold.price else "third_party"
 
@@ -810,6 +810,8 @@ def create_app(
                 "job_price": settings.billing.job_price_micro,
                 "class_prices": dict(settings.billing.class_prices),
                 "shadow_price": settings.billing.price(settings.task_classes[0], "shadow"),
+                # This account's own price for every job and shadow job, in place of the prices above.
+                "account_price": current.price_micro,
             },
         }
 

@@ -660,7 +660,7 @@ def add_market_routes(
                 return Outcome(200, shape(answer_body(run.raw, "custodial", True), run, hold), run=run)
 
             return jobs.submit(route="answers", key_id=key.id, work=billed_work, hold=hold, request_id=rid)
-        origin = "operator" if key.id in config.operator_key_ids else "third_party"
+        origin = "operator" if key.operator or key.id in config.operator_key_ids else "third_party"
 
         def work() -> Outcome:
             budget = body.max_price or relayer.worst_case(task_class)
