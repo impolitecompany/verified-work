@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .provider_server import ANSWER_SYSTEM_PROMPT, ModelFailure, ModelReply, output_tail, reply_answer
+from .provider_server import ANSWER_SYSTEM_PROMPT, ModelFailure, ModelReply, bare_answer, output_tail, read_answer
 
 TEMPO_MAINNET = 4217
 TEMPO_TESTNET = 42431
@@ -198,6 +198,7 @@ class UpstreamService:
     # More fields for the request body, such as OpenRouter's {"provider": {"sort": "throughput"}}. They
     # can never replace the model, the messages or the token limit.
     extra: tuple[tuple[str, Any], ...] = ()
+    bare_answer: bool = False  # this model may leave the ANSWER: marker out (see `bare_answer`)
 
     def __post_init__(self) -> None:
         if self.intent not in INTENTS:
@@ -230,7 +231,8 @@ class UpstreamService:
             return None
         if not isinstance(text, str):
             return None
-        return reply_answer(text, bool(self.system), finish) or None
+        answer = read_answer(text, bool(self.system))
+        return answer or (bare_answer(text, finish) if self.bare_answer else "") or None
 
     def why_no_text(self, data: Any) -> str:
         """Why `text_of` found no answer in this response, for the provider's log."""

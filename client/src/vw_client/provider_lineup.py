@@ -122,6 +122,8 @@ def provider_config(common: Mapping[str, Any], entry: Mapping[str, Any], directo
     extra = dict((common.get("request_extra") or {}).get(service.id) or {}) | dict(entry.get("request_extra") or {})
     if extra:
         config["access"]["request_extra"] = extra
+    if "bare_answer" in entry:  # this model may leave the ANSWER: marker out
+        config["access"]["bare_answer"] = entry["bare_answer"]
     return config
 
 

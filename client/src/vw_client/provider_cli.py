@@ -207,11 +207,14 @@ def build_access(
     extra = access.get("request_extra") or {}
     if not isinstance(extra, dict):
         raise ConfigError("access.request_extra must be an object of extra request fields")
+    bare = access.get("bare_answer", False)
+    if not isinstance(bare, bool):
+        raise ConfigError("access.bare_answer must be true or false")
     try:
         service = UpstreamService(
             service=listed.id, url=listed.url + endpoint.path, model=model, intent=intent, max_tokens=max_tokens,
             shape=shape, chain_id=int(access.get("chain_id", 4217)), currencies=tuple(c.lower() for c in currencies),
-            extra=tuple(sorted(extra.items())),
+            extra=tuple(sorted(extra.items())), bare_answer=bare,
         )  # fmt: skip
     except ValueError as error:
         raise ConfigError(str(error)) from None

@@ -793,30 +793,43 @@ def test_read_answer_accepts_the_ways_models_write_the_marker(output: str, expec
     [
         ("41010 2", "stop", "41010 2"),  # what gpt-oss sends when it leaves the marker out
         (" REVIEW\n", "end_turn", "REVIEW"),
+        ("New York", "stop", "New York"),
+        ("-1,234.50", "stop", "-1,234.50"),
         ("41010 2", "length", ""),  # cut off
         ("41010 2", None, ""),
         ("First I look at the list.\n41010 2", "stop", ""),  # more than the answer
-        ("x" * 201, "stop", ""),
+        ("I'm sorry, but I can't help with that.", "stop", ""),  # refusals and notices are not values
+        ("I can't help", "stop", ""),
+        ("Unable to comply.", "stop", ""),
+        ("The request could not be completed", "stop", ""),
+        ("x" * 49, "stop", ""),
         ("ANSWER:", "stop", ""),  # a marker with nothing after it is not an answer
-        ("work\nANSWER: 7", "length", "7"),
     ],
 )
-def test_a_finished_one_line_reply_without_the_marker_is_the_answer(output: str, finish: str | None, expected: str) -> None:
-    from vw_client.provider_server import reply_answer
+def test_a_bare_answer_is_a_finished_short_value(output: str, finish: str | None, expected: str) -> None:
+    from vw_client.provider_server import bare_answer
 
-    assert reply_answer(output, True, finish) == expected
+    assert bare_answer(output, finish) == expected
 
 
-def test_bare_answers_do_not_open_the_breaker() -> None:
-    """Three right answers in a row without the marker once cut a model off for an hour."""
+def test_bare_answers_count_only_for_a_model_that_opted_in() -> None:
+    """Three right answers in a row without the marker once cut gpt-oss off for an hour. Any other model still
+    needs the marker, and still trips the breaker without it."""
+    limits = SpendLimits(daily_cap=100_000, per_call_max=500, session_deposit_cap=1_000)
     service = FakeService(amount=10)
     service.content, service.finish = "41010 2", "stop"
-    access = access_for(service, SpendLimits(daily_cap=100_000, per_call_max=500, session_deposit_cap=1_000))
+    access = access_for(service, limits, bare_answer=True)
+    strict = access_for(service, limits)
     try:
         assert [access.answer("line", "default").text for _ in range(4)] == ["41010 2"] * 4
         assert access.ledger.consecutive_refusals("openrouter") == 0
+        for _ in range(3):
+            with pytest.raises(ModelFailure, match="returned no answer"):
+                strict.answer("line", "default")
+        assert strict.ledger.consecutive_refusals("openrouter") == 3
     finally:
         access.close()
+        strict.close()
 
 
 def test_a_paid_call_with_no_answer_says_how_the_output_ended() -> None:

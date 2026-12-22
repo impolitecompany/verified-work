@@ -97,18 +97,21 @@ def read_answer(text: str, marked: bool) -> str:
     return next((line.strip() for line in lines[1:] if canonical(line)), "")
 
 
-MAX_BARE_ANSWER = 200  # characters
+# A bare answer is a value ("41010 2", "New York"), never a sentence.
+MAX_BARE_CHARS, MAX_BARE_WORDS = 48, 4
+_BARE = re.compile(r"[\w$%#&+\-.,:/()|=* ]+")
 
 
-def reply_answer(text: str, marked: bool, finish_reason: object = None) -> str:
-    """`read_answer`, plus a finished reply that is only the answer: gpt-oss reasons in its own channel and
-    then often writes `41010 2` with no marker. It counts when the model stopped by itself and wrote one
-    short line; anything longer, or cut off, without a marker is still no answer."""
-    answer = read_answer(text, marked)
-    if answer or not marked or finish_reason not in ("stop", "end_turn") or _MARKER.search(text):
-        return answer
+def bare_answer(text: str, finish_reason: object) -> str:
+    """A finished reply that is only the answer, from a model known to leave the marker out (gpt-oss reasons
+    in its own channel, then often writes just `41010 2`). Only for such a model (`UpstreamService.bare_answer`):
+    a refusal is short too, and two models that both answered bare could agree on one. The model must have
+    stopped by itself; a cut-off reply, a sentence, several lines or an empty marker is no answer."""
     line = text.strip()
-    return line if len(line) <= MAX_BARE_ANSWER and len(line.splitlines()) == 1 and canonical(line) else ""
+    if finish_reason not in ("stop", "end_turn") or _MARKER.search(text) or not canonical(line):
+        return ""
+    value = len(line) <= MAX_BARE_CHARS and len(line.split()) <= MAX_BARE_WORDS and _BARE.fullmatch(line)
+    return line if value and not line.endswith(".") else ""
 
 
 def output_tail(text: object, finish_reason: object = None) -> str:
@@ -197,11 +200,10 @@ class OpenAICompatibleAccess:
             raise ModelFailure(f"upstream call failed: {type(error).__name__}") from None
         tokens_in, tokens_out = int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))
         cost = -(-(tokens_in * self._prices[0] + tokens_out * self._prices[1]) // 1_000_000)
-        finish = data["choices"][0].get("finish_reason")
-        answer = reply_answer(text, bool(self._system), finish) if isinstance(text, str) else ""
-        if not answer:
+        if not isinstance(text, str) or not read_answer(text, bool(self._system)):
+            finish = (data.get("choices") or [{}])[0].get("finish_reason")
             raise ModelFailure(f"upstream returned no answer: {output_tail(text, finish)}", cost)
-        return ModelReply(answer, cost)
+        return ModelReply(read_answer(text, bool(self._system)), cost)
 
 
 class ProviderError(Exception):
