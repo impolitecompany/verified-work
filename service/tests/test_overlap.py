@@ -41,6 +41,8 @@ def test_a_second_benchmark_waits_for_the_other_copys_run(tmp_path: Path) -> Non
     first, second = old.create(1, 5, 9), new.create(1, 5, 9)
     assert first and second and old.may_start(first)
     assert not new.may_start(second)
+    old.delete(first)  # deleted, but spending until it notices
+    assert not new.may_start(second)
     old.stopped(first, 0)
     assert new.may_start(second)
     third = old.create(1, 5, 9)

@@ -95,6 +95,8 @@ MIGRATIONS = (
     ("benchmarks", "stopped_at", "BIGINT"),
     # The process running it (instances.py).
     ("benchmarks", "owner", "TEXT"),
+    # When it began to use the payment channels: from here to `stopped_at` it may be spending.
+    ("benchmarks", "started_at", "BIGINT"),
 )
 
 
@@ -184,18 +186,22 @@ class BenchmarkStore:
 
     def may_start(self, benchmark_id: str) -> bool:
         """Marks the run as running, unless a run of another live process is under way: both would pay from the
-        same payment channels, whose state is a file only one process may write. Raises `BenchmarkCancelled`
+        same payment channels, whose state is a file only one process may write. The status does not decide: a
+        run deleted or failed meanwhile spends until it is `stopped`. Raises `BenchmarkCancelled`
         when it was deleted while it waited."""
         with self._db.begin(True) as con:
             if self._instances is not None:
                 other = con.execute(
-                    "SELECT COUNT(*) FROM benchmarks WHERE stopped_at IS NULL AND status = 'running' AND owner <> ?"
+                    "SELECT COUNT(*) FROM benchmarks WHERE started_at IS NOT NULL AND stopped_at IS NULL AND owner <> ?"
                     f" AND NOT {ORPHANED}",
                     (self._instances.id, self._instances.cutoff()),
                 ).fetchone()
                 if int(other[0]) > 0:
                     return False
-            started = con.execute("UPDATE benchmarks SET status = 'running' WHERE id = ? AND status = 'queued'", (benchmark_id,)).rowcount
+            started = con.execute(
+                "UPDATE benchmarks SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'",
+                (self._now(), benchmark_id),
+            ).rowcount
         if started != 1:
             raise BenchmarkCancelled(benchmark_id)
         return True
