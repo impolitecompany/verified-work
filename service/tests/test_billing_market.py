@@ -139,3 +139,18 @@ def test_an_escalated_market_job_past_the_deadline_is_polled_and_billed_once(tmp
         # Anybody else's key cannot read it.
         _, other = market.store.create_key("someone else")
         assert client.get(url, headers={"Authorization": f"Bearer {other}"}).status_code == 404
+
+
+def test_a_rejected_job_gives_back_nothing_its_key_was_never_debited(world: Market) -> None:
+    """A job that a sweep ended before it finished: its hold went back then, and no price was recorded. When the
+    contract later refuses its settlement, the relayer must not credit a charge that nobody paid."""
+    key_id, _ = world.store.create_key("customer")
+    world.store.credit(key_id, 1_000_000, "test", funding="paid")
+    world.relayer.market = replace(world.relayer.market, flush_inline=False)
+    budget = world.relayer.worst_case("arith")
+    result = world.relayer.answer_custodial(world.caller, AGREE, "arith", budget, key_id=key_id, origin="third_party", debit=False)
+    assert result.charged > 0 and costs(world) == []
+    world.backend.set_fee_bps(300)  # the contract will refuse the job
+    assert world.relayer.flush()["rejected"] == 1
+    assert world.store.balance(key_id) == 1_000_000
+    assert not [ref for _, _, ref in world.store.ledger_entries(key_id) if ref.startswith("refund:")]

@@ -908,18 +908,20 @@ class Relayer:
         custody: str,
         key_id: int | None = None,
         channel_id: str | None = None,
+        key_debited: bool = True,
     ) -> MarketResult:
         """Runs a request: one signed authorization, one job, one settlement."""
         with _timed("admit"):
             rows = self.admit(prompt, task_class, auth, signature)
         try:
-            return self._run(rows, prompt, task_class, auth, signature, origin, custody, key_id, channel_id)
+            return self._run(rows, prompt, task_class, auth, signature, origin, custody, key_id, channel_id, key_debited)
         finally:
             self._release(auth)
 
     def _run(
         self, rows: Mapping[str, ProviderRow], prompt: str, task_class: str, auth: JobAuthorization,
         signature: bytes, origin: str, custody: str, key_id: int | None, channel_id: str | None,
+        key_debited: bool,
     ) -> MarketResult:  # fmt: skip
         receipt_id = "rcpt_" + secrets.token_urlsafe(16)
         trace = _trace()
@@ -941,7 +943,7 @@ class Relayer:
             fee=event.fee if event else 0, not_before=attempt.not_before,
             settlement=attempt.settlement.to_json() if attempt.settlement else None, channel_id=channel_id,
             reason=attempt.reason or None, settle_by=attempt.settle_by, release=self.market.release,
-            request_ref=trace.ref if trace is not None else "",
+            request_ref=trace.ref if trace is not None else "", key_debited=key_debited,
         )  # fmt: skip
         for provider, details in attempt.upstream.items():
             try:
@@ -1078,7 +1080,9 @@ class Relayer:
                 proposal = self.propose(signer.address, prompt, task_class, budget, exclude=failed)
                 auth = proposal.authorization
                 signature = signer.sign_digest(self.domain.digest(auth.job_key()))
-                result = self.run(prompt, task_class, auth, signature, origin=origin, custody="custodial", key_id=key_id)
+                result = self.run(
+                    prompt, task_class, auth, signature, origin=origin, custody="custodial", key_id=key_id, key_debited=debit
+                )
                 attempts.append(result.receipt_id)
                 if result.settlement_status != "abandoned":
                     break
@@ -1503,6 +1507,8 @@ class Relayer:
         def refund(con: Connection, job: QueuedJob) -> None:
             if self.refund_hook is not None and self.refund_hook(con, job.receipt_id):
                 return  # billed per job: the price comes back (billing.py)
+            if not self.db.key_debited_in(con, job.job_key):
+                return  # its hold was given back when the job ended without being recorded: nothing was paid
             debited = job.charged - job.absorbed  # what the key paid for this job
             if job.key_id is not None and debited > 0:
                 self.store.credit_in(con, job.key_id, debited, f"refund:{job.receipt_id}")
