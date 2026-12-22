@@ -33,4 +33,4 @@ EXPOSE 8000
 # The platform says which port to listen on through PORT; 8000 without it.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -c "import os, urllib.request as u; u.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '8000') + '/healthz', timeout=4)"
-CMD ["sh", "-c", "exec uvicorn vw_service.app:app --host 0.0.0.0 --port \"${PORT:-8000}\""]
+CMD ["sh", "-c", "exec python -m vw_service.serve"]

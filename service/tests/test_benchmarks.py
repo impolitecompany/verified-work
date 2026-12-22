@@ -356,7 +356,14 @@ def test_a_restart_fails_the_runs_it_interrupted(bench: Bench) -> None:
     key_id, _ = bench.key()
     benchmark_id = bench.db.create(key_id, 5, 1)
     bench.db.progress(benchmark_id, 2)
+    # A deployment starts the new copy while the old one still runs: the run is left alone.
     restarted = create_app(bench.settings, providers=None, store=bench.store, benchmark=None)
+    assert restarted.state.benchmarks.get(benchmark_id).status == "running"
+    assert restarted.state.benchmarks.fail_interrupted() == 0
+    # Once the old copy has stopped renewing its heartbeat, the run is interrupted.
+    with bench.store.database.begin(True) as con:
+        con.execute("DELETE FROM service_instances WHERE id <> ?", (restarted.state.instances.id,))
+    assert restarted.state.benchmarks.fail_interrupted() == 1
     row = restarted.state.benchmarks.get(benchmark_id)
     assert row.status == "failed" and row.error == "interrupted by a restart"
     assert restarted.state.benchmarks.create(key_id, 5, 1) is not None  # a failed run does not count as unpaid

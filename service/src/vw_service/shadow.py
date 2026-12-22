@@ -37,6 +37,7 @@ from .checked import Runner
 from .config import ShadowSettings, usd_to_nano
 from .db import add_missing_columns, has_table
 from .errors import ApiError
+from .instances import ORPHANED, Instances
 from .logs import log
 from .store import DAY, KeyRow, Store
 from .token_vault import TokenCipher
@@ -73,6 +74,7 @@ CREATE INDEX IF NOT EXISTS shadow_jobs_key ON shadow_jobs(key_id, created_at)
 MIGRATIONS = (
     # The billing hold of the job, so a restart that interrupts it can give the hold back.
     ("shadow_jobs", "hold_reference", "TEXT"),
+    ("shadow_jobs", "owner", "TEXT"),  # the process it is queued in (instances.py)
 )
 EXTERNAL_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
 
@@ -145,8 +147,10 @@ def _flag(value: Any) -> bool | None:
 
 
 class ShadowStore:
-    def __init__(self, store: Store, cipher: TokenCipher | None, retention_days: int, fresh: bool = True) -> None:
-        """`fresh` is for the process that runs shadow jobs; the admin CLI passes False."""
+    def __init__(self, store: Store, cipher: TokenCipher | None, retention_days: int, fresh: bool = True, instances: Instances | None = None) -> None:
+        """`fresh` is for the process that runs shadow jobs; the admin CLI passes False. With `instances`, only
+        jobs whose process is gone are taken as interrupted; without, all open ones."""
+        self._instances = instances
         self._store, self._db, self._cipher, self._retention = store, store.database, cipher, retention_days
         with self._db.begin(True) as con:
             for statement in SCHEMA.split(";"):
@@ -154,17 +158,20 @@ class ShadowStore:
                     con.execute(statement)
         add_missing_columns(self._db, MIGRATIONS)
         if fresh:
-            self._fail_interrupted()
+            self.fail_interrupted()
         self.purge()
 
-    def _fail_interrupted(self) -> None:
-        """A job does not survive a restart: its task was only in memory until it ran. Each interrupted job is
+    def fail_interrupted(self) -> None:
+        """A job does not survive its process: its task was only in memory until it ran. Each interrupted job is
         marked failed and its hold given back (the trial part as trial credit), unless the job had already
         been billed as completed when the process stopped."""
         billed_table = has_table(self._db, "job_costs")
+        orphaned, cutoff = ("", ()) if self._instances is None else (f" AND {ORPHANED}", (self._instances.cutoff(),))
         with self._db.begin(True) as con:
             rows = con.execute(
                 "SELECT id, key_id, price_micro, hold_reference FROM shadow_jobs WHERE status IN ('queued', 'running')"
+                + orphaned,
+                cutoff,
             ).fetchall()
             for shadow_id, key_id, price, reference in rows:
                 billed = billed_table and reference is not None and con.execute(
@@ -205,10 +212,11 @@ class ShadowStore:
         with self._db.begin(True) as con:
             con.execute(
                 "INSERT INTO shadow_jobs (id, key_id, external_id, status, task_class, created_at, expires_at,"
-                " their_cost_nano, price_micro, sealed, hold_reference) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
+                " their_cost_nano, price_micro, sealed, hold_reference, owner) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     shadow_id, key_id, external_id, task_class, now, now + self._retention * DAY, their_cost_nano,
                     price, self._seal(shadow_id, content), hold_reference,
+                    None if self._instances is None else self._instances.id,
                 ),
             )  # fmt: skip
         return shadow_id

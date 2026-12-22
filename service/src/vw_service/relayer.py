@@ -286,6 +286,10 @@ class Relayer:
         self._clock = clock or backend.now
         self._lock = threading.Lock()  # selection and admission
         self._flush_lock = threading.Lock()  # one flush at a time in this process
+        # Set by the app: one flush at a time across processes, while a deployment runs two copies. Two would do
+        # no harm to the money (every step is taken once, from the job's status) but would build a batch twice.
+        self.flush_lease: Callable[[], bool] | None = None
+        self.flush_release: Callable[[], None] | None = None
         # Admitted requests whose jobs are not in the database yet: their budgets count against the
         # caller's credit, and their job keys cannot be admitted a second time. Guarded by `_lock`.
         self._admitted_budget: dict[Address, int] = {}
@@ -1196,11 +1200,17 @@ class Relayer:
         wait as `simulated` until the operator records the transaction hash (`confirm`).
         """
         with self._flush_lock:
-            result = self._flush(limit)
-            result["posted"] = self.watch()
-            stranded = self._refund_stranded()
-            if stranded:
-                result["rejected"] = result.get("rejected", 0) + stranded
+            if self.flush_lease is not None and not self.flush_lease():
+                return {"submitted": 0, "settled": 0, "rejected": 0, "batch": None, "posted": [], "busy": True}
+            try:
+                result = self._flush(limit)
+                result["posted"] = self.watch()
+                stranded = self._refund_stranded()
+                if stranded:
+                    result["rejected"] = result.get("rejected", 0) + stranded
+            finally:
+                if self.flush_release is not None:
+                    self.flush_release()
         return result
 
     def _refund_stranded(self) -> int:
