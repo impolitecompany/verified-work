@@ -44,7 +44,7 @@ from .discovery import PaymentInfo
 from .errors import ApiError
 from .logs import log
 from .market_store import MarketStore
-from .mpp_gateway import MppGateway, Paid, failed_after_payment, refund_notice
+from .mpp_gateway import EMPTY_REQUEST, MppGateway, Paid, failed_after_payment, refund_notice
 from .relayer import MarketResult, MarketSettings, Relayer
 from .sender import Sender, SendRefused
 from .store import DAY, KeyRow, Store, trial_left
@@ -331,7 +331,7 @@ def add_market_routes(
         """How the amount of an answer's 402 relates to what is finally charged, for the problem body."""
         assert gateway is not None
         return {
-            "model": "market price, no margin",
+            "model": "the winning provider bids, the protocol fees and any settlement gas",
             "amount": "an escrow: the most this answer can cost at the providers' current bids (every rung of the "
             "ladder, the contract's percentage and flat fee, and any settlement gas the flat fee does not cover)",
             "charged": "what the job actually cost: the bids of the providers the contract paid, the contract's fees "
@@ -526,7 +526,7 @@ def add_market_routes(
             "answer_price": prices,
             "answer_price_rule": "the amount a 402 names is an escrow: the most the job can cost at the providers' "
             "current bids (every rung, the percentage fee, the flat fee, and settlement gas the flat fee does not "
-            "cover), with no margin. The payment keeps what the job actually cost; the rest is refunded",
+            "cover). The service operates the current providers and may earn a margin on their bids. The payment keeps what the job actually cost; the rest is refunded",
             "pricing": pricing_terms(),
             "custody": "custodial for the duration of one job: the payment goes to the service, and the service's "
             "own caller account signs and funds the job at the settlement contract",
@@ -735,7 +735,7 @@ def add_market_routes(
             "offers": [
                 gateway.offer(
                     amount,
-                    f"One verified answer at market price, no margin. The amount is the escrow for task class "
+                    f"One verified answer, at the winning provider bids plus the protocol fees. The amount is the escrow for task class "
                     f"'{default}' when this document was written: the most a job can cost at the providers' current "
                     "bids (every rung, the contract's fees). The payment keeps what the job actually cost, which for "
                     "an agreed job is the two low-cost bids plus fees, and the rest is refunded to the payer. The "
@@ -758,7 +758,7 @@ def add_market_routes(
         )  # fmt: skip
         if not isinstance(outcome, Paid):
             return outcome
-        row = gateway.owe_refund(outcome, "the request had no prompt")
+        row = gateway.owe_refund(outcome, EMPTY_REQUEST)
         return failed_after_payment(outcome, row, "empty_request", "The request had no prompt, so nothing was run.", 422)
 
     if paid_operations is not None:

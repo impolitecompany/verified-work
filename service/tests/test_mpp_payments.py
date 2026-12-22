@@ -297,7 +297,7 @@ def test_the_unpaid_request_gets_a_standard_challenge_and_nothing_runs(shop: Sho
             assert int(offer["amount"]) == shop.world.relayer.worst_case("arith")
             # The problem body says the amount is an escrow and what is finally charged.
             pricing = offer["pricing"]
-            assert pricing["model"] == "market price, no margin" and "escrow" in pricing["amount"]
+            assert pricing["model"].startswith("the winning provider bids") and "escrow" in pricing["amount"]
             assert "agreed job pays the two low-cost providers only" in pricing["charged"] and pricing["rest"]
             # A request that could not run is refused before any price is asked.
             assert (await plain.post("/v1/answers", json={"prompt": AGREE, "task_class": "nope"})).status_code == 400
@@ -662,13 +662,15 @@ def test_the_discovery_document_has_what_mppscan_lists_an_endpoint_by(shop: Shop
 def test_an_empty_request_gets_the_402_before_validation_and_a_wrong_one_does_not(shop: Shop) -> None:
     async def scenario() -> None:
         async with shop.plain_client() as plain:
-            for sent in ({}, {"json": {}}, {"content": b" "}):
+            for sent in ({}, {"json": {}}):
                 response = await plain.post("/v1/answers", **sent)  # type: ignore[arg-type]
                 assert response.status_code == 402, response.text
                 assert response.headers["www-authenticate"].startswith("Payment ") and 'realm="service.test"' in response.headers["www-authenticate"]
                 assert int(response.json()["offer"]["amount"]) == shop.world.relayer.worst_case("arith")
             for body in ({"prompt": ""}, {"promt": AGREE}, []):
                 assert (await plain.post("/v1/answers", json=body)).status_code == 422
+            for raw in (b" ", b"\n{}", b"{"):  # not JSON, or not exactly empty: refused before the limit has run
+                assert (await plain.post("/v1/answers", content=raw)).status_code == 422
             # A caller with an API key pays with it: what is wrong with the request is what it needs to hear.
             assert (await plain.post("/v1/answers", json={}, headers={"Authorization": "Bearer x"})).status_code in (401, 422)
             assert (await plain.post("/v1/try", json={})).status_code == 422

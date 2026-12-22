@@ -50,13 +50,14 @@ from vw_client.signers import Signer
 from .config import TEMPO_MAINNET, ConfigError, MarketConfig, MppSettings
 from .db import Database
 from .logs import log
-from .mpp_gateway import PaymentLedger, PaymentRow
+from .mpp_gateway import EMPTY_REQUEST, PaymentLedger, PaymentRow
 from .sender import FEE_MANAGER, TEMPO_EXTRA_GAS, TRANSFER_TOPIC, fee_micro
 
 _LOG = logging.getLogger("vw_service.refunds")
 
 TRANSFER = keccak256(b"transfer(address,uint256)")[:4]
 LEASE_SECONDS = 120
+EMPTY_REQUEST_SHARE = 10  # refunds of payments for empty requests use at most this fraction of the daily cap
 MAX_PER_PASS = 20  # refunds sent one after another in a pass, each confirmed before the next is signed
 DROP_AFTER_SECONDS = 600  # a refund whose nonce was used is taken as dropped only this long after it was sent
 STATE = """CREATE TABLE IF NOT EXISTS mpp_refund_state (
@@ -160,7 +161,13 @@ class Refunder:
             self._look(row, summary)
         if self.ledger.refunds_sending():
             return summary | {"stopped": "a refund is in flight"}
+        day_start = int(self._now()) // 86400 * 86400
         for row in self.ledger.refunds_due(MAX_PER_PASS):
+            if row.refund_reason == EMPTY_REQUEST:
+                share = self.settings.refund_daily_cap // EMPTY_REQUEST_SHARE
+                if self.ledger.refunded_since(day_start, EMPTY_REQUEST) + row.refund_due > share:
+                    summary["stopped"] = "refunds of empty requests wait for the next UTC day"
+                    break  # they come last, so no other refund waits behind one
             try:
                 outcome = self._send(row)
             except RpcError as error:

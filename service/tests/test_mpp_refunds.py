@@ -24,7 +24,7 @@ from vw_client.settlement_backend import RpcError
 from vw_service.app import create_app
 from vw_service.config import BenchmarkSettings, BillingSettings, ConfigError, MppSettings
 from vw_service.market_api import MarketRuntime
-from vw_service.mpp_gateway import MAX_REFUND_ATTEMPTS, MppGateway, PaymentLedger
+from vw_service.mpp_gateway import EMPTY_REQUEST, MAX_REFUND_ATTEMPTS, MppGateway, PaymentLedger
 from vw_service.mpp_refunds import DROP_AFTER_SECONDS, Refunder
 from vw_service.sender import TEMPO_EXTRA_GAS, fee_micro
 
@@ -272,6 +272,27 @@ def test_the_daily_refund_cap_holds_refunds_back(tmp_path: Path) -> None:
         assert summary["stopped"] == "the daily refund cap is reached"
         row = shop.gateway.ledger.get(body["payment"]["payment_id"])
         assert row is not None and row.refund_state == "owed" and row.refund_attempts == 0
+
+
+def test_refunds_of_empty_requests_cannot_use_up_the_cap_of_real_purchases(tmp_path: Path) -> None:
+    """Anyone can pay for empty requests in a loop; that must not hold back a customer's refund."""
+    for shop in refund_shop(tmp_path, refund_daily_cap=300_000):  # empty requests: 30,000 of it
+
+        async def empty(shop: RefundShop = shop) -> dict[str, Any]:
+            async with shop.stock_client() as client:
+                return (await client.post("/v1/answers", json={})).json()["error"]["payment"]  # type: ignore[no-any-return]
+
+        nothing = [run(empty())["payment_id"] for _ in range(4)]
+        real = buy(shop, AGREE)["payment"]["payment_id"]
+        summaries = [shop.refunder.run_once() for _ in range(6)]
+        states = [payment(shop, payment_id)["refund"]["status"] for payment_id in nothing]
+        assert payment(shop, real)["refund"]["status"] == "sent" and real in summaries[0]["sent"]
+        assert states.count("sent") == 3 and states.count("owed") == 1
+        assert 0 < shop.gateway.ledger.refunded_since(0, EMPTY_REQUEST) <= 30_000
+        assert summaries[-1]["stopped"] == "refunds of empty requests wait for the next UTC day"
+        shop.world.clock.advance(86_400)
+        shop.refunder.run_once()
+        assert [payment(shop, payment_id)["refund"]["status"] for payment_id in nothing].count("owed") == 0
 
 
 def test_automatic_refunds_refuse_to_start_unless_the_custodial_key_owns_the_recipient(tmp_path: Path) -> None:

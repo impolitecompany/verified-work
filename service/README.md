@@ -685,7 +685,7 @@ binds the challenges this service issues). `VW_MPP_CURRENCY`, `VW_MPP_CHAIN_ID` 
 token on which chain, and which node the service reads the transfer from; in market mode the currency and
 the node default to the market's. Two endpoints take the payment: `POST /v1/answers` and `POST /v1/benchmarks`.
 
-- **Price of an answer: market price, no margin, nothing below cost.** A Tempo `charge` is one amount paid
+- **Price of an answer: the winning provider bids and the fees, nothing below cost.** A Tempo `charge` is one amount paid
   before the job runs, so the `402` names an **escrow**: the most a job in the task class can cost at the
   providers' current bids (the two dearest low-cost bids, the mid rung and the last rung, each with the caller's
   half of the contract's percentage fee, plus the flat fee), plus the settlement gas the flat fee does not
@@ -763,7 +763,8 @@ Discovery: `GET /openapi.json` is OpenAPI 3.1 with `x-service-info` and, on both
 suite checks it with pympp's own validator (`mpp.discovery.validate`). It also has the fields MPPscan lists an
 endpoint by (`info.x-guidance`, a contact, `price` in USD and `protocols`, an auth mode on every operation).
 An empty `POST /v1/answers` (no body, or `{}`) is answered with the 402 and not a 422, because directories probe
-that way. If a client pays that challenge, nothing is run and the payment is refunded. Any other invalid
+that way. If a client pays that challenge, nothing is run and the payment is refunded, after all other refunds
+and within a tenth of the daily refund cap. Any other invalid
 request is still refused before a price is asked.
 
 Tested with pympp's stock client against the running app and a scripted Tempo node

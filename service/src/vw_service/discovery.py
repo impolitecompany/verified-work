@@ -33,7 +33,8 @@ classification, extraction, matching, routing. Not for open-ended writing.
 
 To pay, send the request with no Authorization header. The 402 carries an MPP challenge (tempo, charge); pay it and \
 send the same request again. The amount is an escrow, the most the job can cost. You keep the answer, the service \
-keeps what the job cost, and the rest is refunded to the paying address. If no answer is delivered, the payment is \
+keeps what the job cost (the winning provider bids, the protocol fees and any settlement gas), and the rest is \
+refunded to the paying address. Impolite operates the current providers and may earn a margin on their bids. If no answer is delivered, the payment is \
 refunded. A refund is sent less its own network fee.
 
 A 202 means the job is still running: GET its poll_url until it is 200. GET /v1/payments/{payment_id} shows the \
@@ -158,7 +159,11 @@ def install_discovery(
         with lock:
             now = time.monotonic()
             if cache["schema"] is None or now - cache["at"] >= CACHE_SECONDS:
-                cache["schema"], cache["at"] = build(), now
+                built = build()
+                # Just after a start the providers have no quotes yet: a document without a price is not kept.
+                infos = [built["paths"].get(path, {}).get("post", {}).get("x-payment-info") for path in paid]
+                complete = all("price" in info for info in infos if info and info.get("dynamic"))
+                cache["schema"], cache["at"] = built, now if complete else now - CACHE_SECONDS
             schema: dict[str, Any] = cache["schema"]
             return schema
 

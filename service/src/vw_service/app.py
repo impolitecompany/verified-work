@@ -283,7 +283,8 @@ def create_app(
     async def _invalid(request: Request, error: RequestValidationError) -> Response:
         probe = paid_probes.get(request.url.path) if request.method == "POST" else None
         unkeyed = request.headers.get("authorization", "Payment ").lower().startswith("payment ")
-        if probe is not None and unkeyed and (await request.body()).strip() in (b"", b"{}"):
+        # Exactly these two bodies: any other one that is not JSON fails before the per-address limit has run.
+        if probe is not None and unkeyed and await request.body() in (b"", b"{}"):
             try:
                 return await run_in_threadpool(probe, request)
             except ApiError as refused:

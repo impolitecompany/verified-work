@@ -330,11 +330,12 @@ class PaymentLedger:
     # ---- the refund sender's steps (mpp_refunds.py) --------------------------------------------------
 
     def refunds_due(self, limit: int = 20) -> list[PaymentRow]:
+        """Oldest first, payments for empty requests after all others."""
         with self._db.begin(False) as con:
             rows = con.execute(
                 f"SELECT {_COLUMNS} FROM mpp_payments WHERE refund_state = 'owed' AND refund_attempts < ?"
-                " ORDER BY finished_at, payment_id LIMIT ?",
-                (MAX_REFUND_ATTEMPTS, limit),
+                " ORDER BY CASE WHEN refund_reason = ? THEN 1 ELSE 0 END, finished_at, payment_id LIMIT ?",
+                (MAX_REFUND_ATTEMPTS, EMPTY_REQUEST, limit),
             ).fetchall()
         return [self._wrap(_row(row)) for row in rows]
 
@@ -386,13 +387,13 @@ class PaymentLedger:
             )
             return int(done.rowcount) == 1
 
-    def refunded_since(self, since: int) -> int:
-        """Base units sent back, or being sent, since `since` (the daily cap)."""
+    def refunded_since(self, since: int, reason: str | None = None) -> int:
+        """Base units sent back, or being sent, since `since` (the daily cap); only those for `reason`, if given."""
         with self._db.begin(False) as con:
             row = con.execute(
                 "SELECT COALESCE(SUM(refund_amount), 0) FROM mpp_payments WHERE refund_state IN ('sending', 'sent')"
-                " AND refund_sent_at >= ?",
-                (since,),
+                " AND refund_sent_at >= ?" + ("" if reason is None else " AND refund_reason = ?"),
+                (since,) if reason is None else (since, reason),
             ).fetchone()
         return int(row[0])
 
@@ -559,6 +560,11 @@ class Paid:
         """Adds pympp's `Payment-Receipt` header (and `Cache-Control: private`) to the response."""
         out: Response = self._result.with_receipt(response)
         return out
+
+
+# Why a payment for a request with no body is owed back (market_api.empty_answer_request). Anyone can cause these
+# at will, so they may use only a small part of the daily refund cap (mpp_refunds.py).
+EMPTY_REQUEST = "the request had no prompt"
 
 
 def amount_from_credential(authorization: str | None) -> int | None:
