@@ -1210,21 +1210,10 @@ class Relayer:
         final: rejected and refunded in one transaction. A used nonce means a settlement this service did not
         see through: that job is marked for the operator and NOT refunded. A chain read that fails decides
         nothing; the next pass asks again."""
-        if not self.refunds_stranded:
-            return 0
-        candidates = self.db.stranded(self.now() - STRANDED_MARGIN)
-        if not candidates:
-            return 0
-        try:
-            # The chain's own clock decides: a lagging node, or a skewed local clock, cannot make a job look final.
-            chain_now = self.backend.now()
-        except Exception:  # noqa: BLE001 - no chain time, no decision; the next pass asks again
-            _LOG.exception("could not read the chain's time; stranded jobs are not checked this pass")
+        if not self.refunds_stranded or self.refund_hook is None:
             return 0
         refundable = []
-        for job in candidates:
-            if job.expiry + STRANDED_MARGIN >= chain_now:
-                continue
+        for job in self.db.stranded(self.now() - STRANDED_MARGIN):
             try:
                 auth = Settlement.from_json(job.settlement).auth
             except (KeyError, TypeError, ValueError):
@@ -1232,10 +1221,13 @@ class Relayer:
                 self.db.note(job.job_key, "STRANDED_UNREADABLE: settlement cannot be parsed; check by hand")
                 continue
             try:
-                used = self.backend.is_nonce_used(auth.caller, auth.nonce)
+                # One block decides both: its time is past the expiry, and at that block the nonce is unused.
+                used, block_time = self.backend.nonce_snapshot(auth.caller, auth.nonce)
             except Exception:  # noqa: BLE001 - a failed read decides nothing; the next pass asks again
                 _LOG.exception("job %s: could not check whether its expired batch settled it", job.job_key)
                 continue
+            if not used and job.expiry + STRANDED_MARGIN >= block_time:
+                continue  # the chain has not reached the point where this job is final
             if used:
                 _LOG.error("job %s: expired in a batch never confirmed, but its nonce is used on chain; NOT refunded", job.job_key)
                 self.db.note(job.job_key, "STRANDED_NONCE_USED: settled by a transaction this service did not confirm")

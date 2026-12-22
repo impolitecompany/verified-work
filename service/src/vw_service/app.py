@@ -264,9 +264,10 @@ def create_app(
         return "trial" if hold.trial >= hold.price else "third_party"
 
     if market is not None:
-        market.relayer.refunds_stranded = True
-    if market is not None and settings.billing.per_job:
+        # The hook gives a per-job-billed receipt its price back; for any other receipt it returns False and the
+        # relayer refunds what the job charged. Set first: stranded refunds run only with the hook in place.
         market.relayer.refund_hook = billing.refund_rejected_in
+        market.relayer.refunds_stranded = True
 
     # ---- errors ------------------------------------------------------------------------
 

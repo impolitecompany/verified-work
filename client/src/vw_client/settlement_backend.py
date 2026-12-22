@@ -160,6 +160,9 @@ class SettlementBackend(Protocol):
     def credit_of(self, token: Address, account: Address) -> int: ...
     def locked_until(self, token: Address, account: Address) -> int: ...
     def is_nonce_used(self, caller: Address, nonce: int) -> bool: ...
+    def nonce_snapshot(self, caller: Address, nonce: int) -> tuple[bool, int]:
+        """(whether the nonce is used, the timestamp of the block that answer was read at): one snapshot."""
+        ...
     def is_trusted_provider(self, provider: Address) -> bool: ...
     def is_mid_provider(self, provider: Address) -> bool: ...
     def submit(self, jobs: Sequence[Settlement], strict: bool = False) -> Submission: ...
@@ -326,6 +329,9 @@ class MemorySettlement:
 
     def is_nonce_used(self, caller: Address, nonce: int) -> bool:
         return (caller, nonce) in self._nonces
+
+    def nonce_snapshot(self, caller: Address, nonce: int) -> tuple[bool, int]:
+        return self.is_nonce_used(caller, nonce), self.now()
 
     def is_trusted_provider(self, provider: Address) -> bool:
         return provider in self._trusted
@@ -862,9 +868,22 @@ class ChainSettlement:
         return self._view("lockedUntil(address,address)", token, account)
 
     def is_nonce_used(self, caller: Address, nonce: int) -> bool:
+        return self._nonce_used_at(caller, nonce, "latest")
+
+    def nonce_snapshot(self, caller: Address, nonce: int) -> tuple[bool, int]:
+        """Reads one block, then the nonce AT that block (by number), so that the time and the answer come
+        from the same state even behind a load-balanced RPC whose nodes lag each other. A node that lacks
+        the block fails the call, which decides nothing."""
+        block = self._rpc("eth_getBlockByNumber", ["latest", False])
+        number, timestamp = block["number"], int(block["timestamp"], 16)
+        return self._nonce_used_at(caller, nonce, number), timestamp
+
+    def _nonce_used_at(self, caller: Address, nonce: int, block: str) -> bool:
         # Strict: refunds depend on a "no". An empty or malformed answer (a node without the contract's state,
         # a proxy that swallowed the call) must be an error, never read as zero.
-        result = self._call(selector("isNonceUsed(address,uint256)") + word(caller) + word(nonce))
+        data = selector("isNonceUsed(address,uint256)") + word(caller) + word(nonce)
+        call = {"from": to_hex(self.sender), "to": to_hex(self.address), "data": to_hex(data)}
+        result = from_hex(self._rpc("eth_call", [call, block]))
         if len(result) != 32 or int.from_bytes(result, "big") > 1:
             raise SettlementError(f"isNonceUsed returned {len(result)} bytes, not one boolean word")
         return result[31] == 1

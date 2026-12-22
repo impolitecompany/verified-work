@@ -1039,7 +1039,7 @@ class Node:
         if method == "eth_estimateGas":
             return hex(300_000)
         if method == "eth_getBlockByNumber":
-            return {"timestamp": hex(backend.now())}
+            return {"number": hex(1_000), "timestamp": hex(backend.now())}
         assert method == "eth_call", method  # the relayer never asks a node to send anything
         data = bytes.fromhex(params[0]["data"][2:])
         head, body = data[:4], data[4:]
