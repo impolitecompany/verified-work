@@ -28,6 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
+from itertools import combinations
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -990,6 +991,15 @@ class Relayer:
         middle, top = self._rungs(quotes)
         low = sorted((q.price for row, q in quotes.values() if "low_cost" in row.roles), reverse=True)[:2]
         return budget_for([*low, *([middle.price] if middle else []), top.price], fee_bps, flat_fee)
+
+    def best_case(self, task_class: str) -> int:
+        """The least an answered request in this class is charged at current quotes: the two cheapest low-cost
+        quotes that may form a pair, each with the caller's half of the fee."""
+        low = [(q.price, row.family) for row, q in self.quotes(task_class).values() if "low_cost" in row.roles]
+        pairs = [[a, b] for (a, fa), (b, fb) in combinations(low, 2) if fa != fb or not self.market.cross_family]
+        if not pairs:
+            raise ApiError(503, "no_pair", "no two low-cost providers can form a pair for this task class")
+        return budget_for(min(pairs, key=sum), self.backend.fee_bps(), self.backend.flat_fee())
 
     def answer_custodial(
         self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,

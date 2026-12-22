@@ -10,6 +10,7 @@ import asyncio
 import base64
 import dataclasses
 import json
+import re
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from vw_client.settlement import to_hex
 from vw_service import admin
 from vw_service.app import create_app
 from vw_service.config import BenchmarkSettings, ConfigError, MppSettings, Settings
+from vw_service.discovery import LISTING
 from vw_service.market_api import MarketRuntime
 from vw_service.mpp_gateway import MppGateway
 
@@ -256,7 +258,7 @@ def test_what_a_purchase_hands_out_is_not_a_credential_for_anything_else(shop: S
             routes = [(m, r.path) for r in shop.app.routes for m in getattr(r, "methods", ()) if m in ("GET", "POST", "DELETE")]
             assert len(routes) > 15
             for method, template in routes:
-                if template in ("/openapi.json", "/docs", "/redoc", "/docs/oauth2-redirect"):
+                if template in ("/openapi.json", "/openapi-full.json", "/docs", "/redoc", "/docs/oauth2-redirect"):
                     continue
                 path = template.replace("{benchmark_id}", second["id"]).replace("{", "").replace("}", "")
                 answers = []
@@ -624,7 +626,9 @@ def test_the_discovery_document_passes_the_directory_validator_and_matches_the_c
                 assert "402" in operation["responses"] and operation["requestBody"]
                 assert operation["responses"][status]["content"]["application/json"]["schema"]["properties"]
             assert set(document["paths"]["/v1/answers"]["post"]["x-payment-info"]) >= {"offers", "dynamic"}
-            assert "x-payment-info" not in document["paths"]["/v1/jobs"]["post"]
+            full = (await plain.get("/openapi-full.json")).json()
+            assert validate(full) == [] and "x-payment-info" not in full["paths"]["/v1/jobs"]["post"]
+            assert "/openapi-full.json" in (await plain.get("/docs")).text
 
     run(scenario())
 
@@ -635,17 +639,16 @@ def test_the_discovery_document_has_what_mppscan_lists_an_endpoint_by(shop: Shop
             document = (await plain.get("/openapi.json")).json()
             info = document["info"]
             assert "POST /v1/answers" in info["x-guidance"] and "@" in info["contact"]["email"] and info["description"]
-            escrows = [shop.world.relayer.worst_case(name) for name in ("arith", "trace")]
+            relayer = shop.world.relayer
+            escrow = max(relayer.worst_case(name) for name in ("arith", "trace"))
+            least = min(relayer.best_case(name) for name in ("arith", "trace"))
+            assert 0 < least < escrow
             answers = document["paths"]["/v1/answers"]["post"]
             payment = answers["x-payment-info"]
             assert payment["protocols"] == [{"mpp": {"method": "tempo", "intent": "charge", "currency": OUSD}}]
             price = payment["price"]
-            assert price["currency"] == "USD"
-            if min(escrows) == max(escrows):
-                assert price["mode"] == "fixed" and float(price["amount"]) * 1e6 == pytest.approx(escrows[0])
-            else:
-                assert price["mode"] == "dynamic"
-                assert [float(price[k]) * 1e6 for k in ("min", "max")] == pytest.approx([min(escrows), max(escrows)])
+            assert (price["currency"], price["mode"]) == ("USD", "dynamic")
+            assert [float(price[k]) * 1e6 for k in ("min", "max")] == pytest.approx([least, escrow])
             benchmark = document["paths"]["/v1/benchmarks"]["post"]["x-payment-info"]["price"]
             assert benchmark == {"mode": "fixed", "currency": "USD", "amount": "49.000000"}
             # Every operation says how it is opened: paid, with an API key, or by anyone.
@@ -654,7 +657,21 @@ def test_the_discovery_document_has_what_mppscan_lists_an_endpoint_by(shop: Shop
                 for method, operation in operations.items():
                     assert "x-payment-info" in operation or "security" in operation, (method, path)
             assert document["paths"]["/v1/info"]["get"]["security"] == []
-            assert document["paths"]["/v1/account"]["get"]["security"] == [{"apiKey": []}]
+            # Only what a buyer without an account needs, each with a summary of its own and a tag.
+            assert set(document["paths"]) == {
+                "/v1/answers", "/v1/answers/{answer_id}", "/v1/benchmarks", "/v1/benchmarks/{benchmark_id}", "/v1/info",
+                "/v1/payments/{payment_id}", "/v1/receipts/{receipt_id}", "/v1/stats",
+            }  # fmt: skip
+            assert set(document["paths"]["/v1/benchmarks"]) == {"post"}
+            for path, operations in document["paths"].items():
+                for method, operation in operations.items():
+                    assert (path, method) in LISTING and operation["tags"] and operation["summary"] == LISTING[path, method][0]
+            text = json.dumps(document)
+            for name in re.findall(r"#/components/schemas/([A-Za-z0-9_]+)", text):
+                assert name in document["components"]["schemas"]
+            full = (await plain.get("/openapi-full.json")).json()
+            assert full["paths"]["/v1/account"]["get"]["security"] == [{"apiKey": []}]
+            assert len(document["components"]["schemas"]) < len(full["components"]["schemas"])
 
     run(scenario())
 

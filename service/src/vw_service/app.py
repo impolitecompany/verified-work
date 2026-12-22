@@ -30,7 +30,7 @@ from .billing import Billing, Hold
 from .checked import CheckedRun, MarketRunner, PipelineRunner, Runner
 from .config import TASK_CLASS_PATTERN, ConfigError, Settings, micro_to_usd_str, nano_to_usd, public_pricing
 from .dashboard import add_dashboard_routes
-from .discovery import PaymentInfo, install_discovery
+from .discovery import FULL_DOCUMENT, PaymentInfo, install_discovery
 from .errors import ApiError, error_body
 from .evaluations import EvalItem, item_reservation, new_evaluation_id, run_evaluation
 from .logs import configure, log
@@ -212,7 +212,7 @@ def create_app(
         version=__version__,
     )  # fmt: skip
 
-    app = FastAPI(title="Impolite API", version=__version__)
+    app = FastAPI(title="Impolite API", version=__version__, openapi_url=FULL_DOCUMENT)
     app.state.settings = settings
     app.state.store = store
     app.state.pipeline = pipeline

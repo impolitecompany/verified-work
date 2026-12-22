@@ -728,7 +728,9 @@ def add_market_routes(
         try:
             prices = [answer_price(task_class) for task_class in settings.task_classes]
             amount: int | None = prices[0]
-            listing = gateway.listing(min(prices), max(prices))
+            # From what an agreed answer is charged to the escrow, which is what the 402 asks for up front.
+            least = min(relayer.best_case(task_class) for task_class in settings.task_classes)
+            listing = gateway.listing(least, max(prices))
         except Exception:  # noqa: BLE001 - the description of the offer must not fail with the providers or the chain
             amount, listing = None, {}
         return {
