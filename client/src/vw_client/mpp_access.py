@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .provider_server import ANSWER_SYSTEM_PROMPT, ModelFailure, ModelReply, output_tail, read_answer
+from .provider_server import ANSWER_SYSTEM_PROMPT, ModelFailure, ModelReply, output_tail, reply_answer
 
 TEMPO_MAINNET = 4217
 TEMPO_TESTNET = 42431
@@ -222,13 +222,15 @@ class UpstreamService:
         try:
             if self.shape == "anthropic":
                 text = "".join(part["text"] for part in data["content"] if part.get("type") == "text")
+                finish = data.get("stop_reason")
             else:
                 text = data["choices"][0]["message"]["content"]
+                finish = data["choices"][0].get("finish_reason")
         except (KeyError, IndexError, TypeError):
             return None
         if not isinstance(text, str):
             return None
-        return read_answer(text, bool(self.system)) or None
+        return reply_answer(text, bool(self.system), finish) or None
 
     def why_no_text(self, data: Any) -> str:
         """Why `text_of` found no answer in this response, for the provider's log."""

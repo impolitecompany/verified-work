@@ -568,6 +568,7 @@ class Runner:
     progress: Callable[[int, int], None] | None = None
     spent_nano: int = field(default=0, init=False)
     dropped_nano: int = field(default=0, init=False)
+    failed: Counter[str] = field(default_factory=Counter, init=False)  # model -> attempts that gave no answer
 
     def __post_init__(self) -> None:
         for name in self.arms.names():
@@ -598,8 +599,10 @@ class Runner:
                 reply = model.access.answer(prompt, self.task.task_class)
                 spent, text = int(reply.cost_nano), str(reply.text)
                 raw = text if text.strip() else None
+                self.failed[name] += raw is None
             except Exception as error:  # noqa: BLE001 - any failure of a model call is a missing answer
                 spent = int(getattr(error, "cost_nano", 0) or 0)
+                self.failed[name] += 1
             cost += spent
             self.spent_nano += spent
         cache[name] = Call(name, raw, self.task.canonical(raw), cost, attempts)
@@ -652,7 +655,7 @@ class Runner:
             self.task, cases, excluded=excluded, submitted=len(examples) + len(excluded) if submitted is None else submitted,
             eligible=len(examples), arms=self.arms, models=self.models, terms=self.terms, ceiling_nano=self.ceiling_nano,
             spent_nano=self.spent_nano, dropped_nano=self.dropped_nano, stopped=stopped,
-            current_cost_known=self.current_cost_nano is not None, min_eligible=self.min_eligible,
+            current_cost_known=self.current_cost_nano is not None, min_eligible=self.min_eligible, failed=self.failed,
         )  # fmt: skip
 
 
@@ -856,6 +859,7 @@ def build_report(
     eligible: int | None = None, arms: Arms | None = None, models: Mapping[str, Model] | None = None,
     terms: ContractTerms | None = None, ceiling_nano: int | None = None, spent_nano: int | None = None,
     dropped_nano: int = 0, stopped: str = "", current_cost_known: bool = False, min_eligible: int = MIN_ELIGIBLE,
+    failed: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """The complete report as one JSON-ready dictionary; the Markdown and HTML reports are views of it."""
     completed = len(cases)
@@ -893,6 +897,12 @@ def build_report(
         limits.append(
             f"In {scored['checked']['wrong_agreements']} example(s) both low-cost models agreed on a wrong answer. "
             "Agreement lowers the error rate; it does not prove an answer."
+        )
+    failed = {name: count for name, count in (failed or {}).items() if count}
+    for name, count in failed.items():
+        limits.append(
+            f"{count} call(s) to {name} gave no answer (an error, an unreadable reply, or a call our spending "
+            "limits refused). Every arm that uses it was weaker than usual on those examples."
         )
     if excluded:
         limits.append(f"{len(excluded)} example(s) were excluded and are not in any count; the reasons are listed.")
@@ -938,7 +948,7 @@ def build_report(
             name: {
                 "family": model.family, "live": model.live, "input_usd_per_mtok": usd(model.in_nano_per_mtok),
                 "output_usd_per_mtok": usd(model.out_nano_per_mtok), "per_call_usd": usd(model.per_call_nano),
-                "max_tokens": model.max_tokens,
+                "max_tokens": model.max_tokens, "failed_calls": failed.get(name, 0),
             }
             for name, model in models.items()
         },

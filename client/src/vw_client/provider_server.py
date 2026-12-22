@@ -97,6 +97,20 @@ def read_answer(text: str, marked: bool) -> str:
     return next((line.strip() for line in lines[1:] if canonical(line)), "")
 
 
+MAX_BARE_ANSWER = 200  # characters
+
+
+def reply_answer(text: str, marked: bool, finish_reason: object = None) -> str:
+    """`read_answer`, plus a finished reply that is only the answer: gpt-oss reasons in its own channel and
+    then often writes `41010 2` with no marker. It counts when the model stopped by itself and wrote one
+    short line; anything longer, or cut off, without a marker is still no answer."""
+    answer = read_answer(text, marked)
+    if answer or not marked or finish_reason not in ("stop", "end_turn") or _MARKER.search(text):
+        return answer
+    line = text.strip()
+    return line if len(line) <= MAX_BARE_ANSWER and len(line.splitlines()) == 1 and canonical(line) else ""
+
+
 def output_tail(text: object, finish_reason: object = None) -> str:
     """A short, single-line view of a model output that gave no answer, for the provider's log."""
     tail = " ".join(str(text).split())[-200:] if isinstance(text, str) else type(text).__name__
@@ -183,10 +197,11 @@ class OpenAICompatibleAccess:
             raise ModelFailure(f"upstream call failed: {type(error).__name__}") from None
         tokens_in, tokens_out = int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))
         cost = -(-(tokens_in * self._prices[0] + tokens_out * self._prices[1]) // 1_000_000)
-        if not isinstance(text, str) or not read_answer(text, bool(self._system)):
-            finish = (data.get("choices") or [{}])[0].get("finish_reason")
+        finish = data["choices"][0].get("finish_reason")
+        answer = reply_answer(text, bool(self._system), finish) if isinstance(text, str) else ""
+        if not answer:
             raise ModelFailure(f"upstream returned no answer: {output_tail(text, finish)}", cost)
-        return ModelReply(read_answer(text, bool(self._system)), cost)
+        return ModelReply(answer, cost)
 
 
 class ProviderError(Exception):

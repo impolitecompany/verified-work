@@ -577,3 +577,12 @@ def test_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> Non
     (tmp_path / "d" / "config.json").write_text("{}")
     assert bm.main([*args, "--config", str(tmp_path / "d" / "config.json"), "--out", str(tmp_path / "o")]) == 2
     assert "error:" in capsys.readouterr().err
+
+
+def test_the_report_says_when_a_model_gave_no_answer() -> None:
+    """A model that fell silent weakens every arm that uses it: the report must not look like a full run."""
+    report = runner(task()).run(examples())
+    assert report["models"]["b"]["failed_calls"] == 2 and report["models"]["a"]["failed_calls"] == 0
+    limits = report["decision"]["limits"]
+    assert any(line.startswith("2 call(s) to b gave no answer") for line in limits)
+    assert not any("call(s) to a " in line for line in limits)
