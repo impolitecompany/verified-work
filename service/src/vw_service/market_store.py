@@ -76,7 +76,8 @@ CREATE TABLE IF NOT EXISTS market_jobs (
     settled_at BIGINT,
     release_tag TEXT NOT NULL DEFAULT '',
     request_ref TEXT NOT NULL DEFAULT '',
-    key_debited BIGINT NOT NULL DEFAULT 1
+    key_debited BIGINT NOT NULL DEFAULT 1,
+    price_due BIGINT NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS market_jobs_status ON market_jobs(status, not_before);
 CREATE INDEX IF NOT EXISTS market_jobs_receipt ON market_jobs(receipt_id);
@@ -180,6 +181,9 @@ MIGRATIONS = (
     # 0 when the relayer did not debit the job's key, because the job is billed by a hold (billing.py): a
     # rejected job then gives back its price or nothing, never the relayer's charge.
     ("market_jobs", "key_debited", "BIGINT NOT NULL DEFAULT 1"),
+    # 1 when such a job was rejected, refundably, before its price was recorded (a flush inside the request):
+    # whoever records the price then gives it back in the same transaction (`Billing.record_in`).
+    ("market_jobs", "price_due", "BIGINT NOT NULL DEFAULT 0"),
 )
 
 
@@ -383,6 +387,14 @@ class MarketStore:
     def key_debited_in(con: Connection, job_key: str) -> bool:
         row = con.execute("SELECT key_debited FROM market_jobs WHERE job_key = ?", (job_key,)).fetchone()
         return row is not None and bool(row[0])
+
+    @staticmethod
+    def owe_price_in(con: Connection, job_key: str) -> None:
+        con.execute("UPDATE market_jobs SET price_due = 1 WHERE job_key = ?", (job_key,))
+
+    @staticmethod
+    def price_due_in(con: Connection, receipt_id: str) -> bool:
+        return con.execute("SELECT 1 FROM market_jobs WHERE receipt_id = ? AND price_due = 1", (receipt_id,)).fetchone() is not None
 
     def add_upstream(
         self, job_key: str, provider: str, origin: str, *, service: str, intent: str, amount: int, currency: str,

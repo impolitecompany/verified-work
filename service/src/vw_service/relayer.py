@@ -1508,7 +1508,10 @@ class Relayer:
             if self.refund_hook is not None and self.refund_hook(con, job.receipt_id):
                 return  # billed per job: the price comes back (billing.py)
             if not self.db.key_debited_in(con, job.job_key):
-                return  # its hold was given back when the job ended without being recorded: nothing was paid
+                # No price is recorded: the request is still running, and whoever records the price gives it back;
+                # or a sweep ended the job and gave its hold back, and nobody ever will.
+                self.db.owe_price_in(con, job.job_key)
+                return
             debited = job.charged - job.absorbed  # what the key paid for this job
             if job.key_id is not None and debited > 0:
                 self.store.credit_in(con, job.key_id, debited, f"refund:{job.receipt_id}")

@@ -300,6 +300,7 @@ def create_app(
         # The hook gives a per-job-billed receipt its price back; for any other receipt it returns False and the
         # relayer refunds what the job charged. Set first: stranded refunds run only with the hook in place.
         market.relayer.refund_hook = billing.refund_rejected_in
+        billing.already_rejected = market.relayer.db.price_due_in
         market.relayer.refunds_stranded = True
         market.relayer.flush_lease = lambda: instances.lease("settlement-flush", FLUSH_LEASE_SECONDS)
         market.relayer.flush_release = lambda: instances.release("settlement-flush")
