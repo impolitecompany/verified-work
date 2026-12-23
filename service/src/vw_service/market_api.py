@@ -694,7 +694,12 @@ def add_market_routes(
             try:
                 runs_left = take_trial_runs(subject)
                 result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin="trial")
-                store.spend_add(TRIAL_BUCKET, result.charged * 1_000)
+                # A trial asks more providers than it uses, and the operator pays for all of them.
+                store.spend_add(TRIAL_BUCKET, max(result.charged, result.asked_cost) * 1_000)
+            except ApiError as error:
+                if error.code == "trial_too_slow":  # the providers were asked all the same
+                    store.spend_add(TRIAL_BUCKET, budget * 1_000)
+                raise
             finally:
                 with trial_lock:
                     trials_running[0] -= budget * 1_000

@@ -1,0 +1,110 @@
+"""A free trial has somebody watching it: slow providers are not waited for, and it ends within its limit."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from market_harness import Market, ProviderSpec, running_market
+from vw_client.provider_server import ModelReply
+
+from vw_service.app import create_app
+from vw_service.market_api import TRIAL_BUCKET, MarketRuntime
+
+TASK = "17 + 25"
+ANSWERS = {"a": "42", "b": "42", "c": "42", "mid": "42", "top": "42"}
+
+
+@contextmanager
+def market(tmp_path: Path, answers: dict[str, str], slow: tuple[str, ...], **changes: Any) -> Iterator[Market]:
+    """Providers that answer at once, except the `slow` ones, which hold their answer until the test ends."""
+    specs = [
+        ProviderSpec(
+            name, f"family-{name}", {"mid": ("mid",), "top": ("trusted",)}.get(name, ("low_cost",)),
+            {TASK: (text, cost)}, cost,
+        )
+        for (name, text), cost in zip(answers.items(), (100_000, 110_000, 120_000, 400_000, 4_000_000), strict=True)
+    ]  # fmt: skip
+    with running_market(tmp_path, specs, task_classes=("arith",), **changes) as world:
+        gate = threading.Event()
+        for name in slow:
+            access = world.providers[name].access
+            answer = access.answer
+
+            def late(prompt: str, task_class: str, answer: Any = answer) -> ModelReply:
+                gate.wait(20)
+                return answer(prompt, task_class)  # type: ignore[no-any-return]
+
+            access.answer = late  # type: ignore[method-assign]
+        client = TestClient(create_app(world.settings, market=MarketRuntime(world.relayer, world.caller), store=world.store))
+        world.extra["client"] = client
+        try:
+            yield world
+        finally:
+            gate.set()
+
+
+def run(world: Market) -> tuple[dict[str, Any], int, float]:
+    began = time.monotonic()
+    response = world.extra["client"].post("/v1/try", json={"prompt": TASK, "task_class": "arith"})
+    return response.json(), response.status_code, time.monotonic() - began
+
+
+@pytest.mark.parametrize("slow", ["a", "b", "c"])
+def test_a_trial_goes_on_with_the_first_two_answers(tmp_path: Path, slow: str) -> None:
+    with market(tmp_path, ANSWERS, (slow, "mid", "top")) as world:
+        body, status, took = run(world)
+        assert status == 200 and (body["status"], body["answer"], body["decided_by"]) == ("agreed", "42", "low_cost")
+        assert world.providers[slow].hex not in {line["provider"] for line in body["providers"]}
+        assert took < 5
+        with world.market_store._db.begin(False) as con:
+            rows = dict(con.execute("SELECT provider, ready FROM market_prepares").fetchall())
+        assert rows[world.providers[slow].hex] is None  # asked, and had not said when the run ended
+
+
+def test_a_split_pair_is_decided_by_the_mid_provider_that_started_with_it(tmp_path: Path) -> None:
+    with market(tmp_path, {**ANSWERS, "b": "41"}, ("c", "top")) as world:
+        body, status, took = run(world)
+        assert status == 200 and (body["answer"], body["decided_by"]) == ("42", "mid") and took < 5
+        assert world.providers["mid"].access.calls == 1  # the early answer is the one used, not bought twice
+        assert world.providers["top"].access.calls == 0
+
+
+def test_a_late_mid_provider_is_passed_over_for_the_last_rung(tmp_path: Path) -> None:
+    with market(tmp_path, {**ANSWERS, "b": "41"}, ("c", "mid")) as world:
+        body, status, took = run(world)
+        assert status == 200 and (body["answer"], body["decided_by"]) == ("42", "trusted")
+        assert took < 6 and world.providers["top"].access.calls == 1
+
+
+def test_a_trial_nobody_answers_in_time_ends_and_still_counts_as_spend(tmp_path: Path) -> None:
+    with market(tmp_path, ANSWERS, ("a", "b", "c"), trial_seconds=3.0) as world:
+        body, status, took = run(world)
+        assert status == 504 and body["error"]["code"] == "trial_too_slow" and took < 3.5
+        assert world.store.spend_today(TRIAL_BUCKET) > 0
+
+
+def test_a_late_last_rung_ends_the_trial_without_an_answer(tmp_path: Path) -> None:
+    with market(tmp_path, {**ANSWERS, "b": "41"}, ("c", "mid", "top"), trial_seconds=4.0) as world:
+        body, status, took = run(world)
+        assert status == 200 and body["status"] == "no_answer" and took < 5
+
+
+def test_the_spend_of_a_trial_covers_the_providers_it_did_not_use(tmp_path: Path) -> None:
+    with market(tmp_path, ANSWERS, ()) as world:
+        assert run(world)[1] == 200
+        asked = sum(world.relayer.quotes("arith")[world.providers[n].hex][1].price for n in ("a", "b", "c", "mid"))
+        assert world.store.spend_today(TRIAL_BUCKET) >= asked * 1_000
+
+
+def test_without_a_limit_a_trial_asks_only_the_pair(tmp_path: Path) -> None:
+    with market(tmp_path, ANSWERS, (), trial_seconds=0) as world:
+        body, status, _ = run(world)
+        assert status == 200 and body["status"] == "agreed"
+        assert sum(world.providers[n].access.calls for n in ANSWERS) == 2

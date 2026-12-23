@@ -560,8 +560,6 @@ class ProviderNode:
         """`prepare`, with the call behind the answer and whether this request paid for it (False when an
         earlier request on the same prompt already had), so a relayer can account for calls it never used."""
         self._known_class(task_class)
-        if "low_cost" not in self.roles:
-            raise ProviderError("role_not_offered", "this provider does not act as low_cost")
         limits = self.limits
         if limits.prepares_per_caller_per_hour == 0 or limits.prepares_per_hour == 0:
             raise ProviderError("prepare_not_offered", "this provider answers only for a signed job", 409)
