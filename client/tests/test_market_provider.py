@@ -213,6 +213,28 @@ def test_commit_reveal_settles_and_teaches_the_bid() -> None:
     assert a.bid.snapshot("arith")["judged"] == 1  # a call is judged once
 
 
+def test_a_job_whose_settlement_cannot_be_read_is_never_judged_unpaid() -> None:
+    """Public nodes refuse some log queries. Taking that for "not paid" would raise the bid job after job."""
+    market = Market({"a": "4", "b": "4"})
+    auth, signature = market.authorization()
+    a, b = market.nodes["a"], market.nodes["b"]
+    commit_b = b.commit(auth, signature, PROMPT, "arith")
+    a.commit(auth, signature, PROMPT, "arith")
+    a.reveal(auth.job_key(), commit_b)
+
+    def unreadable(job_key: bytes) -> None:
+        raise OSError("query exceeds max block range 100000")
+
+    a._outcome_source = unreadable
+    before = a.bid.price("arith")
+    market.clock.now = auth.expiry + 1
+    a.refresh()
+    assert a.bid.snapshot("arith")["judged"] == 0 and a.bid.price("arith") == before
+    a._outcome_source = lambda job_key: None  # readable, and expired without a settlement: now it is unpaid
+    a.refresh()
+    assert a.bid.snapshot("arith")["judged"] == 1 and a.bid.price("arith") > before
+
+
 def test_provider_refuses_jobs_it_should_not_work_on() -> None:
     market = Market({"a": "4", "b": "4", "trusted": "4"})
     node = market.nodes["a"]
