@@ -24,7 +24,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
@@ -97,6 +97,11 @@ OLD_FORMAT = "OLD_FORMAT"  # a stored settlement written for an earlier contract
 STRANDED_MARGIN = 600
 
 
+# Of a trial's time limit (`trial_seconds`): kept back from the race for the signing and chain reads that
+# follow it, and the most a job waits for a mid provider that is still working before it goes on without it.
+SIGNING_SECONDS = 2.0
+MID_WAIT_SECONDS = 3.0
+
 _LOG = logging.getLogger("vw_service.relayer")
 
 @dataclass
@@ -114,6 +119,16 @@ class _Trace:
     prepares: list[tuple[Address, PrepareReport | None]] = field(default_factory=list)
     proposed: list[tuple[str, Address, Address]] = field(default_factory=list)  # job key, provider A, provider B
     receipts: list[str] = field(default_factory=list)
+    # Only for a request with a time limit (a trial): when it ends on the monotonic clock, the providers
+    # asked to prepare without waiting for them, what they quoted in all, and the mid and trusted ones used.
+    deadline: float | None = None
+    early: dict[Address, Future[PrepareReport | None]] = field(default_factory=dict)
+    early_cost: int = 0
+    judges: set[Address] = field(default_factory=set)
+
+    def left(self) -> float | None:
+        """Seconds until the time limit, never below zero; None without one."""
+        return None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
 
 
 _traces = threading.local()
@@ -155,6 +170,9 @@ class MarketSettings:
     middle: Address | None = None  # which mid-role provider is the middle rung; None: the cheapest
     operator_callers: frozenset[Address] = frozenset()  # caller addresses that are the operator's own
     provider_timeout: float = 120.0
+    # A free trial has a person watching it: it asks every low-cost provider at once, goes on with the first
+    # two that have an answer, and ends after this many seconds with an answer or an error. 0: as any other job.
+    trial_seconds: float = 10.0
     quote_cache_seconds: int = 30  # how long a provider's signed quote is reused before asking again
     flush_inline: bool = True  # submit due settlements right after each request; False: only when `flush` is called
     # A job with a mid or trusted answer that is still unsettled this long before its answer window ends
@@ -224,6 +242,7 @@ class MarketResult:
     lines: list[dict[str, Any]]
     decided_by: str = "nobody"  # low_cost | mid | trusted | nobody: the rung whose answer is the final one
     attempts: list[str] = field(default_factory=list)  # receipt ids of every attempt of the request, this one last
+    asked_cost: int = 0  # a trial: what all the providers it asked early quoted, used or not
 
 
 ENDPOINT_UNUSABLE = (
@@ -303,6 +322,8 @@ class Relayer:
         self._requests_seen: dict[bytes, int] = {}  # digest of a signed proposal request -> its issuedAt
         self._quote_seen: dict[tuple[str, str], int] = {}
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="relayer")
+        # Separate, so that a slow provider nobody waits for any more never holds up another job's commit.
+        self._early_pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="relayer-early")
         self.policy = PairingPolicy(
             explore_bps=settings.pair_explore_bps, min_jobs=settings.pair_min_jobs, prior_weight=settings.pair_prior_weight
         )
@@ -314,12 +335,31 @@ class Relayer:
 
     def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
+        self._early_pool.shutdown(wait=False, cancel_futures=True)
         self._http.close()
 
     def _client(self, endpoint: str, token: str = "") -> ProviderClient:
         """`token` is the provider's own access token from its signed registration; it goes only to that
         provider's endpoint, and only through the guarded client."""
-        return ProviderClient(endpoint, self._http, self.market.provider_timeout, token)
+        trace = _trace()
+        left = trace.left() if trace is not None else None
+        timeout = self.market.provider_timeout if left is None else min(self.market.provider_timeout, max(0.1, left))
+        return ProviderClient(endpoint, self._http, timeout, token)
+
+    def _ask_early(self, trace: _Trace, row: ProviderRow, quote: Quote, caller: Address, prompt: str, task_class: str) -> None:
+        """Has a provider start on its answer, once per request, without waiting for it."""
+        if quote.provider in trace.early:
+            return
+        client = self._client(row.endpoint, row.access_token)
+
+        def ask() -> PrepareReport | None:
+            try:
+                return client.prepare_report(caller, prompt, task_class)
+            except ProtocolError:
+                return None
+
+        trace.early[quote.provider] = self._early_pool.submit(ask)
+        trace.early_cost += quote.price
 
     # ---- registration ------------------------------------------------------------------
 
@@ -502,7 +542,12 @@ class Relayer:
         asked: set[Address] = set()
         ready: set[Address] = set()  # said yes: its answer is bought, so it stays in the pair if it can
         pair: tuple[ProviderRecord, ProviderRecord] | None = None
-        for _ in range(8):
+        racing = _trace()
+        if racing is not None and racing.deadline is not None and prepare and self.market.prepare:
+            with _timed("prepare"):
+                pair, ready = self._race(racing, candidates, quotes, middle, pick, topic, prompt, task_class)
+            asked = {quote.provider for _, quote in candidates.values()}
+        for _ in range(8 if pair is None else 0):
             without = self._without_answer(topic)
             tries: list[tuple[set[Address], set[Address]]] = [(without, ready), (without, set())] if ready else [(without, set())]
             tries += [(without - {address}, set()) for address in sorted(without)] + [(set(), set())]
@@ -555,6 +600,36 @@ class Relayer:
             trace.proposed.append((to_hex(authorization.job_key()), first.address, second.address))
             self._log_pair_scores(trace, candidates, class_id, task_class, budget - reserved, middle, top, (first, second))
         return Proposal(task_class, authorization, tuple(used))
+
+    def _race(
+        self, trace: _Trace, candidates: Mapping[str, tuple[ProviderRow, Quote]], quotes: Mapping[str, tuple[ProviderRow, Quote]],
+        middle: Quote | None, pick: Callable[[Collection[Address]], tuple[ProviderRecord, ProviderRecord]],
+        topic: tuple[Address, bytes], prompt: str, task_class: str,
+    ) -> tuple[tuple[ProviderRecord, ProviderRecord] | None, set[Address]]:  # fmt: skip
+        """Asks every low-cost candidate at once and takes the first pair that can be made of those with an
+        answer. The mid provider starts too, so that a split pair does not wait for it. Returns the pair, or
+        None when everybody has replied and no pair can be made, and the providers that have an answer."""
+        for row, quote in candidates.values():
+            self._ask_early(trace, row, quote, topic[0], prompt, task_class)
+        if middle is not None:
+            self._ask_early(trace, quotes[to_hex(middle.provider)][0], middle, topic[0], prompt, task_class)
+        everyone = {quote.provider for _, quote in candidates.values()}
+        while True:
+            waiting = {trace.early[address] for address in everyone if not trace.early[address].done()}
+            replies = {a: trace.early[a].result() for a in everyone if trace.early[a] not in waiting}
+            ready = {address for address, report in replies.items() if report is not None and report.ready}
+            self._note_no_answer(topic, [a for a, report in replies.items() if report is not None and not report.ready])
+            if len(ready) >= 2:
+                try:
+                    return pick(everyone - ready), ready
+                except NotEnoughProviders:
+                    pass  # of one family, or too dear together: wait for another
+            if not waiting:
+                return None, ready
+            left = (trace.left() or 0.0) - SIGNING_SECONDS
+            if left <= 0:
+                raise ApiError(504, "trial_too_slow", "the models took too long over this task; try again or try a shorter one")
+            wait(waiting, timeout=left, return_when=FIRST_COMPLETED)
 
     def _log_pair_scores(
         self, trace: _Trace, candidates: Mapping[str, tuple[ProviderRow, Quote]], class_id: bytes, task_class: str,
@@ -839,6 +914,8 @@ class Relayer:
             provider, limit = (
                 (auth.mid_provider, auth.max_price_mid) if role == "mid" else (auth.trusted_provider, auth.max_price_trusted)
             )
+            if limited is not None:
+                limited.judges.add(provider)
             row = rows[to_hex(provider)]
             client = self._client(row.endpoint, row.access_token)
             try:
@@ -864,9 +941,30 @@ class Relayer:
         # From revealDeadline + trustedWindow on, the contract takes a mid or trusted answer only if it was
         # posted on-chain before then: the job must be settled, or its answers posted, by that time.
         window_end = min(auth.reveal_deadline + self.backend.trusted_window(), auth.expiry)
+        trace = _trace()
+        limited = trace if trace is not None and trace.deadline is not None else None
+
+        def in_time(provider: Address, most: float) -> bool:
+            """With a time limit: whether to ask this provider now. One already working is waited for, up to
+            `most` seconds (asking again would buy a second answer), and passed over if it has none by then."""
+            if limited is None or provider not in limited.early:
+                return True
+            working = limited.early[provider]
+            wait([working], timeout=min(most, limited.left() or 0.0))
+            if not working.done():
+                return False
+            report = working.result()
+            return report is None or report.ready
+
+        if limited is not None and auth.has_mid and not (auth.mid_provider in limited.early and in_time(auth.mid_provider, 0)):
+            # The mid provider is late or has nothing: the last rung starts now rather than after it.
+            row = rows[to_hex(auth.trusted_provider)]
+            last = self._quote(row, task_class)
+            if last is not None:
+                self._ask_early(limited, row, last, auth.caller, prompt, task_class)
         revealed = {r.answer_hash for r in (reveal_a, reveal_b) if r is not None}
         with _timed("mid"):
-            middle = ask("mid") if auth.has_mid else None
+            middle = ask("mid") if auth.has_mid and in_time(auth.mid_provider, MID_WAIT_SECONDS) else None
         if middle is not None:
             fields |= {"price_mid": middle.price, "mid_hash": middle.answer_hash, "mid_sig": middle.signature}
             attempt.settle_by = window_end
@@ -878,7 +976,7 @@ class Relayer:
             attempt.answer = attempt.answers[to_hex(auth.mid_provider)]
             return attempt
         with _timed("trusted"):
-            top = ask("trusted")
+            top = ask("trusted") if in_time(auth.trusted_provider, float("inf")) else None
         if top is None:
             # Unresolved, which the contract accepts only once the window is over, and then only with the
             # answers that are on record: a mid answer carried here is posted before that (see `watch`).
@@ -998,7 +1096,9 @@ class Relayer:
         """A request paid from an API key's credit. The service signs the job authorization with a
         caller key it holds: custodial. The key is debited `budget` before any provider works and gets
         back whatever the job does not charge, so two requests can never spend the same credit."""
-        with self.traced("custodial", origin, task_class):
+        with self.traced("custodial", origin, task_class) as trace:
+            if origin == "trial" and self.market.trial_seconds > 0:
+                trace.deadline = time.monotonic() + self.market.trial_seconds
             return self._answer_custodial(signer, prompt, task_class, budget, key_id=key_id, origin=origin, train=train, debit=debit)
 
     @contextmanager
@@ -1028,7 +1128,10 @@ class Relayer:
             )  # fmt: skip
             final = trace.proposed[-1][0] if trace.proposed else ""
             rows = []
-            for provider, report in trace.prepares:
+            # Those asked early: a provider still working is recorded as one that has not said. A mid or trusted
+            # provider whose answer was used is in the job itself.
+            early = [(a, f.result() if f.done() else None) for a, f in trace.early.items() if a not in trace.judges]
+            for provider, report in [*trace.prepares, *early]:
                 named = next((key for key, a, b in trace.proposed if provider in (a, b)), None)
                 upstream = report.upstream if report is not None else {}
                 try:
@@ -1085,6 +1188,8 @@ class Relayer:
                 self.store.credit(key_id_to_debit, budget - charged, f"release:{hold}", source=hold)
         assert result is not None
         result.attempts = attempts
+        trace = _trace()
+        result.asked_cost = trace.early_cost if trace is not None else 0
         self._finish(result, prompt, key_id, train=train and origin == "third_party")
         return result
 
