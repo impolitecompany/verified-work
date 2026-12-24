@@ -718,12 +718,12 @@ def add_market_routes(
         custodial = runtime.custodial
         if custodial is None:
             raise ApiError(501, "custodial_path_off", "trial runs need the service-held caller account")
-        only = subset_of(body.providers)
-        relayer.check_subset(task_class, only)
+        if subset_of(body.providers) is not None:
+            raise ApiError(400, "limits_need_payment", "a free trial cannot choose its providers; use an API key or pay per request")
         rid = request_id(request)
 
         def work() -> Outcome:
-            budget = relayer.worst_case(task_class, only)
+            budget = relayer.worst_case(task_class)
             # Trials that are running count against today's budget with their whole budget, in the same
             # locked step that checks it: requests arriving together cannot all pass under the cap.
             with trial_lock:
@@ -732,7 +732,7 @@ def add_market_routes(
                 trials_running[0] += budget * 1_000
             try:
                 runs_left = take_trial_runs(subject)
-                result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin="trial", only=only)
+                result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin="trial")
                 # A trial asks more providers than it uses, and the operator pays for all of them.
                 store.spend_add(TRIAL_BUCKET, max(result.charged, result.asked_cost) * 1_000)
             except ApiError as error:

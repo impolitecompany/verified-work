@@ -505,9 +505,17 @@ def create_app(
         job_runner = runner_for()
         prepared, resolved = job_runner.prepare(prompt, task_class, key.id)
         hold = billing.hold(key, resolved, kind)
+        if only is not None and hold.trial > 0:  # credit we gave away must not be steered to a chosen provider
+            billing.release(hold)
+            raise ApiError(402, "limits_need_paid_credit", "trial credit cannot choose its providers; add paid credit or pay per request")
 
         def run() -> CheckedRun:
-            return job_runner.run(prepared, prompt, resolved, key.id, kind=kind, origin=origin_for(key, hold), only=only)
+            return job_runner.run(prepared, prompt, resolved, key.id, kind=kind, 
+                origin=origin_for(key, hold), only=only,
+                # The price is flat and the bids are not: whoever steers the job to a pair must not make us pay more
+                # for it than the job brings in.
+                pair_cap=hold.price if only is not None else None,
+            )
 
         return hold, run
 

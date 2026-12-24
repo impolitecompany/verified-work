@@ -43,7 +43,7 @@ class Runner(Protocol):
         """Checks that the prompt can be run, before anything is held or queued. (prepared, task class)."""
         ...
 
-    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str, only: Subset | None = None) -> CheckedRun: ...
+    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str, only: Subset | None = None, pair_cap: int | None = None) -> CheckedRun: ...
 
 
 class PipelineRunner:
@@ -56,7 +56,7 @@ class PipelineRunner:
         calls = self.pipeline.begin(prompt, key_id)
         return calls, self.pipeline.task_class_for(task_class, calls.task)
 
-    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str, only: Subset | None = None) -> CheckedRun:
+    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str, only: Subset | None = None, pair_cap: int | None = None) -> CheckedRun:
         report: JobReport = self.pipeline.run(
             prepared, task_class=task_class, max_price=None, key_id=key_id, train=kind == "answer", meter=True
         )
@@ -81,11 +81,13 @@ class MarketRunner:
             raise ApiError(400, "unknown_task_class", "that task class is not served", allowed=list(allowed))
         return None, task_class
 
-    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str, only: Subset | None = None) -> CheckedRun:
+    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str, only: Subset | None = None, pair_cap: int | None = None) -> CheckedRun:
         relayer = self.runtime.relayer
+        if pair_cap is not None:  # what the job brings in also pays for settling it
+            pair_cap = max(0, pair_cap - relayer.backend.flat_fee() - -(-self.gas_nano // 1_000))
         result = relayer.answer_custodial(
             self.runtime.custodial, prompt, task_class, relayer.worst_case(task_class, only), key_id=key_id, origin=origin,
-            train=kind == "answer", debit=False, only=only,
+            train=kind == "answer", debit=False, only=only, pair_cap=pair_cap,
         )  # fmt: skip
         spent_units = 0
         settlement_ref = None

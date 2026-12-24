@@ -338,6 +338,8 @@ class MarketStore:
             raise ValueError(f"privacy must be one of {PRIVACY}, or empty")
         if status == "approved" and issued_at is None:
             raise ValueError("approving needs issued_at, the one of the registration that was reviewed (list-providers shows it)")
+        if (size or privacy) and issued_at is None:  # buyers rely on them: bound to what was reviewed, like an approval
+            raise ValueError("a size or privacy label needs issued_at, the one of the registration that was reviewed")
         with self._db.begin(True) as con:
             row = con.execute("SELECT issued_at FROM market_providers WHERE address = ?", (address,)).fetchone()
             if row is None:

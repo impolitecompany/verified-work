@@ -100,7 +100,7 @@ def main(argv: list[str]) -> int:
     provider.add_argument("--privacy", default=None, help="no_retention or attested, once checked; empty for not checked")
     provider.add_argument(
         "--issued-at", type=int, default=None,
-        help="the issued_at list-providers showed for the registration you reviewed; required to approve",
+        help="the issued_at list-providers showed for the registration you reviewed; required to approve or label",
     )  # fmt: skip
     batches = commands.add_parser("list-batches")
     batches.add_argument("--all", action="store_true")

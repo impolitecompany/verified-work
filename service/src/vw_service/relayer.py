@@ -547,12 +547,14 @@ class Relayer:
     def propose(
         self, caller: Address, prompt: str, task_class: str, budget: int, nonce: int | None = None,
         exclude: Collection[Address] = (), prepare: bool = True, only: Subset | None = None,
+        pair_cap: int | None = None,
     ) -> Proposal:  # fmt: skip
         """Picks the pair and writes the authorization the caller is to sign. `nonce=None`: the relayer
         takes the caller's next consecutive nonce. With `prepare`, the pair is first asked whether it has
         an answer (the providers run their models now; nothing but yes or no comes back), and a provider
         without one is replaced, so that the authorization names providers that can commit. Nothing is
-        reserved or charged."""
+        reserved or charged. `pair_cap`: the most the pair may come to with its fee, whatever the budget has
+        room for, on a job somebody else than the buyer pays for."""
         if task_class not in self.settings.task_classes:
             raise ApiError(400, "unknown_task_class", "that task class is not served")
         self.check_subset(task_class, only)
@@ -569,6 +571,7 @@ class Relayer:
         # What the rungs above the pair can cost: the budget must leave room for both.
         above = [top.price, *([middle.price] if middle else [])]
         reserved = budget_for(above, fee_bps, flat_fee)  # the flat per-job fee is reserved here, once
+        room = budget - reserved if pair_cap is None else min(budget - reserved, pair_cap)
 
         def pick(without: Collection[Address], keep: Collection[Address] = ()) -> tuple[ProviderRecord, ProviderRecord]:
             low_cost = {address: entry for address, entry in candidates.items() if entry[1].provider not in without}
@@ -581,7 +584,7 @@ class Relayer:
                 ]
                 return select_pair_by_agreement(
                     records, history, class_id, budget, self._rng, fee_bps,
-                    trusted_cost=charge_for((middle or top).price, fee_bps), max_total_cost=budget - reserved,
+                    trusted_cost=charge_for((middle or top).price, fee_bps), max_total_cost=room,
                     policy=self.policy,
                     families={q.provider: row.family for row, q in low_cost.values()} if self.market.cross_family else None,
                     require=keep,
@@ -1183,6 +1186,7 @@ class Relayer:
     def answer_custodial(
         self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,
         train: bool = False, debit: bool = True, only: Subset | None = None,
+        pair_cap: int | None = None,
     ) -> MarketResult:  # fmt: skip
         """A request paid from an API key's credit. The service signs the job authorization with a
         caller key it holds: custodial. The key is debited `budget` before any provider works and gets
@@ -1191,7 +1195,8 @@ class Relayer:
             if origin == "trial" and self.market.trial_seconds > 0:
                 trace.deadline = time.monotonic() + self.market.trial_seconds
             return self._answer_custodial(
-                signer, prompt, task_class, budget, key_id=key_id, origin=origin, train=train, debit=debit, only=only
+                signer, prompt, task_class, budget, key_id=key_id, origin=origin, train=train, debit=debit, only=only,
+                pair_cap=pair_cap,
             )
 
     @contextmanager
@@ -1248,7 +1253,7 @@ class Relayer:
 
     def _answer_custodial(
         self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,
-        train: bool, debit: bool, only: Subset | None,
+        train: bool, debit: bool, only: Subset | None, pair_cap: int | None,
     ) -> MarketResult:  # fmt: skip
         hold = f"hold:{secrets.token_urlsafe(9)}"
         if not debit:
@@ -1267,7 +1272,7 @@ class Relayer:
             # A job in which a provider did not commit cannot settle: propose again. A provider that declined
             # (no answer) is passed over, one that failed is left out; the customer sees none of this.
             for _ in range(3):
-                proposal = self.propose(signer.address, prompt, task_class, budget, exclude=failed, only=only)
+                proposal = self.propose(signer.address, prompt, task_class, budget, exclude=failed, only=only, pair_cap=pair_cap)
                 auth = proposal.authorization
                 signature = signer.sign_digest(self.domain.digest(auth.job_key()))
                 result = self.run(
@@ -1285,7 +1290,11 @@ class Relayer:
         result.attempts = attempts
         trace = _trace()
         result.asked_cost = trace.early_cost if trace is not None else 0
-        self._finish(result, prompt, key_id, train=train and origin == "third_party")
+        self._finish(
+            result, prompt, key_id,
+            # A pair the buyer steered says nothing about whom the market should pick: it must not train selection.
+            train=train and only is None and origin == "third_party",
+        )
         return result
 
     def answer_signed(
