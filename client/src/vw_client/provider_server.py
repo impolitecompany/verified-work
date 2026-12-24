@@ -379,6 +379,8 @@ class ProviderNode:
         watch_margin: int = 300,
         on_alert: Callable[[WatchAlert], None] | None = None,
         simulate: Callable[[Address | None, bytes], str] | None = None,
+        name: str = "",
+        model: str = "",
     ) -> None:
         if funds_check is None and not allow_unfunded_jobs:
             raise ValueError(
@@ -398,6 +400,7 @@ class ProviderNode:
         self.task_classes = task_classes
         self.roles = roles
         self.family = family
+        self.name, self.model = name, model  # shown in the market's list
         self.access = access
         self.bid = bid
         self._clock = clock
@@ -424,7 +427,7 @@ class ProviderNode:
     def info(self) -> ProviderInfo:
         return ProviderInfo(
             self.address, self.roles, self.task_classes, self.family, self.domain.chain_id,
-            self.domain.verifying_contract, self.token,
+            self.domain.verifying_contract, self.token, self.name, self.model,
         )  # fmt: skip
 
     def unavailable(self) -> str | None:

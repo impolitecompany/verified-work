@@ -22,7 +22,7 @@ The lineup has the settings every provider shares and one short entry per provid
 
 `service` is a directory id or the service's URL. For a service the directory does not list, give the chat
 endpoint as `url` and any name as `service`; its quote is then read at start. An entry may override `currencies`, `limits`, `shape`
-and `access_token_env`, and may name `key_env` instead of `kms_key` for a local key. Each provider gets
+and `access_token_env`, and may name `key_env` instead of `kms_key` for a local key. `operator` is the name the market's list shows: who runs the model. Each provider gets
 `listen` and `public_endpoint` on 127.0.0.1 at its port and `access_token_env` VW_PROVIDER_TOKEN_<NAME>.
 
 Checked against the cached MPP directory (`mpp_directory.py`): the service exists, lists the intent and
@@ -117,6 +117,8 @@ def provider_config(common: Mapping[str, Any], entry: Mapping[str, Any], directo
             "payer_key_env": str(need(common, "payer_key_env")), "chain_id": int(common.get("upstream_chain_id", 4217)),
         },
     }  # fmt: skip
+    if entry.get("operator"):  # who runs the model, for the market's list
+        config["name"] = str(entry["operator"])
     if quoted is None:
         # Without a recorded quote the bid would start from per_call_max; read the upstream's 402 at start.
         config["access"]["quote_at_start"] = True

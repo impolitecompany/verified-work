@@ -1,7 +1,7 @@
 """What a new provider needs around `provider_cli serve`: a config, a trial of its model, a check of its
 public endpoint before it registers, and its money out of the contract.
 
-    vw-provider init      --model M --base-url URL --family F --price-usd P --public-endpoint URL
+    vw-provider init      --name N --model M --base-url URL --family F --price-usd P --public-endpoint URL
     vw-provider probe     --config provider.json    # asks the model five questions with known answers
     vw-provider register  --config provider.json    # checks the public endpoint first, then registers
     vw-provider earnings  --config provider.json    # approval, credit at the contract, wallet balance
@@ -110,7 +110,7 @@ def load_config(path: Path, env: Mapping[str, str]) -> tuple[dict[str, Any], dic
 
 
 def init(
-    directory: Path, *, api: str, model: str, base_url: str, family: str, price_usd: str, public_endpoint: str,
+    directory: Path, *, api: str, name: str, model: str, base_url: str, family: str, price_usd: str, public_endpoint: str,
     api_key_env: str | None = None, usd_per_mtok_in: float = 0.0, usd_per_mtok_out: float = 0.0, port: int = 8101,
     rpc_url: str | None = None, http: Any = None,
 ) -> tuple[Path, Path, str]:  # fmt: skip
@@ -121,6 +121,8 @@ def init(
     from .signers import LocalSigner
 
     min_price = usd_units(price_usd)
+    if not name.strip() or len(name.strip()) > 40:
+        raise SetupError("--name must have 1 to 40 characters")
     try:
         info = (http or httpx).get(api.rstrip("/") + "/v1/info", timeout=20).json()
         chain_id, protocol = int(info["chain_id"]), info["provider_protocol"]
@@ -145,7 +147,7 @@ def init(
     config = {
         "secrets_file": "provider-secrets.json", "key_env": KEY_NAME, "access_token_env": TOKEN_NAME,
         "allow_mainnet": chain_id == TEMPO_MAINNET, "chain_id": chain_id, **market, "roles": ["low_cost"],
-        "family": family, "listen": {"host": "127.0.0.1", "port": port}, "public_endpoint": public_endpoint.rstrip("/"),
+        "name": name.strip(), "family": family, "listen": {"host": "127.0.0.1", "port": port}, "public_endpoint": public_endpoint.rstrip("/"),
         "relayer": api.rstrip("/"), "rpc_url": rpc_url, "bid": {"min_price": min_price}, "access": access,
     }  # fmt: skip
     config_file, secrets_file = directory / "provider.json", directory / "provider-secrets.json"

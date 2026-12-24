@@ -381,7 +381,8 @@ class Relayer:
         """Accepts a registration signed by the provider's key. The provider at the endpoint must answer
         as that address, on this chain and contract. New providers wait for the operator's approval
         unless `auto_approve` is set, and so does an approved provider that changes its endpoint, task
-        classes, roles or family: it is offered no job until approved again."""
+        classes, roles, family, name or model: it is offered no job until approved again. The name and the
+        model come from the endpoint's own `/v1/provider`."""
         now = self.now()
         if not valid_signature(registration.provider, registration.digest(self.domain), registration.signature):
             raise ApiError(400, "bad_registration_signature", "the registration is not signed by the provider's key")
@@ -409,11 +410,14 @@ class Relayer:
             registration.provider, self.domain.chain_id, self.domain.verifying_contract, self.market.token,
         ):  # fmt: skip
             raise unusable
+        name, model = info.name.strip(), info.model.strip()
+        if len(name) > 40 or len(model) > 80 or not (name + model).isprintable():
+            raise ApiError(400, "bad_name", "the provider's name has at most 40 characters and its model 80, all printable")
         address = to_hex(registration.provider)
         status = "approved" if self.market.auto_approve else "pending"
         stored = self.db.save_provider(
             address, registration.endpoint, registration.task_classes, registration.roles, registration.family,
-            kind, status, registration.issued_at, to_hex(registration.signature), registration.access_token,
+            kind, status, registration.issued_at, to_hex(registration.signature), registration.access_token, name, model,
         )  # fmt: skip
         if not stored:
             raise ApiError(409, "registration_not_newer", "a registration at least as new is already stored")

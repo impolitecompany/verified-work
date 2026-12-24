@@ -279,7 +279,7 @@ must let you sell its answers.
 ```
 uv tool install --python 3.13 "vw-client[market,mpp] @ https://github.com/impolitecompany/verified-work/archive/refs/heads/main.zip#subdirectory=client"
 
-vw-provider init --model qwen2.5:3b --family qwen --base-url http://127.0.0.1:11434/v1 \
+vw-provider init --name "Your Company" --model qwen2.5:3b --family qwen --base-url http://127.0.0.1:11434/v1 \
                  --price-usd 0.0005 --public-endpoint https://provider.example.com
 vw-provider probe       # five questions with known answers: is the model right, and fast enough?
 vw-provider serve       # leave this running
@@ -297,6 +297,8 @@ vw-provider withdraw --to 0x...          # shows what it would do; add --yes to 
 
 - **Files.** `init` writes `provider.json`, which holds no secret, and `provider-secrets.json`, which holds the
   signing key. That key owns everything the provider earns: back it up, and share it with nobody.
+- **Name.** The market's public list shows `--name`, `--model` and `--family` once you are approved. A changed name or
+  model has to be registered and approved again.
 - **Public address.** `serve` listens on 127.0.0.1:8101; a reverse proxy or a tunnel with a fixed name brings
   https to it. In a container, set `listen.host` to `0.0.0.0`. A changed address, model family or list of
   task classes has to be registered and approved again. A plain restart does not.
