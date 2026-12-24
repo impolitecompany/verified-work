@@ -124,7 +124,7 @@ class Envelope:
         status = 0
         headers = {name.decode("latin-1"): value.decode("latin-1") for name, value in scope["headers"]}
         length = headers.get("content-length")
-        sent = headers.get("x-edge-secret", "").encode("latin-1")
+        sent = headers.get("x-impolite-edge", "").encode("latin-1")
         edge = bool(self.edge_secret) and hmac.compare_digest(sent, self.edge_secret)
         scope["state"]["edge"] = edge
 
