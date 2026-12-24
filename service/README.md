@@ -211,6 +211,21 @@ anything is charged. Free trials and trial credit cannot choose providers, and o
 the first two bids, the flat fee and the settlement gas together may not exceed that price. Jobs with limits do not train provider selection. The operator sets `size` and `privacy` with `admin set-provider` after checking; a
 provider without a label does not match a limit on it, and a changed registration loses both labels.
 
+### Evidence: what was checked (market mode)
+
+`status`, `decided_by` and `matched_final` say which models agreed and who was paid. They do not say the
+answer is right. `evidence`, on the answer and its receipt, lists what was checked separately. A request may
+state rules on `POST /v1/answers` or `/v1/try`:
+
+```json
+{"prompt": "How many cases? ...", "checks": {"minimum": 1, "maximum": 500, "whole": true}}
+```
+
+`one_of` lists the allowed answers; `minimum`, `maximum` and `whole` describe a number. Each finding has the
+`property`, the `result` (`passed`, `failed`, `unknown`), the `rule` with its `version` and `rule_hash`, and
+its `source`. `correctness` is always listed as `unknown`: a rule covers its own property and nothing else.
+Findings are a record. A failed rule does not change the answer, the charge, who is paid or any statistic.
+
 ### Slow answers: 202 and GET /v1/answers/{id}
 
 `POST /v1/answers` and `POST /v1/try` wait for their job at most `VW_ANSWER_WAIT_SECONDS` (default 25,

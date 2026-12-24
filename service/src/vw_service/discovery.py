@@ -79,6 +79,16 @@ RESPONSES: dict[str, tuple[str, dict[str, Any]]] = {
                 "decided_by": {"type": "string", "enum": ["low_cost", "mid", "trusted", "nobody"]},
                 "task_class": {"type": "string"},
                 "receipt_id": {"type": "string"},
+                "evidence": {
+                    "type": "array", "description": "what was checked about the answer, apart from who agreed on it",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "property": {"type": "string"},
+                            "result": {"type": "string", "enum": ["passed", "failed", "unknown"]},
+                        },
+                    },
+                },
                 "charged": {"type": "integer", "description": "what the settlement contract charged for the job"},
                 "payment": PAYMENT_SCHEMA,
             },

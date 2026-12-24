@@ -43,6 +43,7 @@ from .dashboard import add_dashboard_routes
 from .discovery import HOMEPAGE, PaymentInfo, install_discovery
 from .errors import ApiError, error_body
 from .evaluations import EvalItem, item_reservation, new_evaluation_id, run_evaluation
+from .evidence import Checks
 from .instances import Instances
 from .logs import configure, log
 from .mailer import Mailer, mailer_from
@@ -498,7 +499,8 @@ def create_app(
         )
 
     def start_billed(
-        key: KeyRow, prompt: str, task_class: str | None, kind: str = "answer", only: Subset | None = None
+        key: KeyRow, prompt: str, task_class: str | None, kind: str = "answer", only: Subset | None = None,
+        checks: Checks | None = None,
     ) -> tuple[Hold, Callable[[], CheckedRun]]:
         """One job billed per job, before it runs: checked and held. Returns the hold and the job to run; the
         answer job that runs it keeps the hold or gives it back with the result (answer_jobs.py)."""
@@ -510,8 +512,8 @@ def create_app(
             raise ApiError(402, "limits_need_paid_credit", "trial credit cannot choose its providers; add paid credit or pay per request")
 
         def run() -> CheckedRun:
-            return job_runner.run(prepared, prompt, resolved, key.id, kind=kind, 
-                origin=origin_for(key, hold), only=only,
+            return job_runner.run(prepared, prompt, resolved, key.id, kind=kind,
+                origin=origin_for(key, hold), only=only, checks=checks,
                 # The price is flat and the bids are not: whoever steers the job to a pair must not make us pay more
                 # for it than the job brings in.
                 pair_cap=hold.price if only is not None else None,
