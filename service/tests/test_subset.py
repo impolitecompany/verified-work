@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from market_harness import Market, running_market
 from test_market_api import AGREE, SPLIT, api, new_key, specs
+from vw_client.settlement import budget_for
 
 from vw_service.app import create_app
 from vw_service.config import BillingSettings
@@ -133,11 +134,14 @@ def test_a_steered_job_does_not_train_selection(world: Market) -> None:
 def test_jobs_the_operator_pays_for_cannot_be_steered_to_a_dear_provider(world: Market) -> None:
     trial = api(world).post("/v1/try", json={"prompt": AGREE, "providers": {"operators": ["Op a", "Op b"]}})
     assert (trial.status_code, trial.json()["error"]["code"]) == (400, "limits_need_payment")
-    fee = 2  # the caller's half on two bids of about 100 units
     bids = {p: q.price for p, (_, q) in world.relayer.quotes("arith").items()}
     pair = bids[world.providers["b"].hex] + bids[world.providers["c"].hex]
-    for price, works in ((pair + 2 * fee, True), (pair - 1, False)):
-        settings = dataclasses.replace(world.settings, billing=BillingSettings(mode="per_job", job_price_micro=price))
+    # The price has to cover the two bids with the caller's half of the fee, the flat fee and the gas.
+    backend, gas = world.relayer.backend, 700
+    least = budget_for([bids[world.providers[p].hex] for p in ("b", "c")], backend.fee_bps(), backend.flat_fee()) + gas
+    assert least > pair + gas
+    for price, works in ((least, True), (least - 1, False)):
+        settings = dataclasses.replace(world.settings, billing=BillingSettings(mode="per_job", job_price_micro=price, gas_nano_per_job=gas * 1_000))
         client = TestClient(create_app(settings, market=MarketRuntime(world.relayer, world.caller), store=world.store, benchmark=None))
         key_id, raw = world.store.create_key("customer")
         world.store.credit(key_id, 1_000_000, "test", funding="paid")

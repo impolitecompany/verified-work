@@ -83,9 +83,11 @@ class MarketRunner:
 
     def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str, only: Subset | None = None, pair_cap: int | None = None) -> CheckedRun:
         relayer = self.runtime.relayer
+        if pair_cap is not None:  # what the job brings in also pays for settling it
+            pair_cap = max(0, pair_cap - relayer.backend.flat_fee() - -(-self.gas_nano // 1_000))
         result = relayer.answer_custodial(
-            self.runtime.custodial, prompt, task_class, relayer.worst_case(task_class, only, pair_cap), key_id=key_id, origin=origin,
-            train=kind == "answer", debit=False, only=only,
+            self.runtime.custodial, prompt, task_class, relayer.worst_case(task_class, only), key_id=key_id, origin=origin,
+            train=kind == "answer", debit=False, only=only, pair_cap=pair_cap,
         )  # fmt: skip
         spent_units = 0
         settlement_ref = None
