@@ -159,6 +159,7 @@ class MarketConfig:
     local_provider_endpoints: tuple[str, ...] = ()
     flush_inline: bool = True
     reveal_window: int = 120
+    trial_fanout: int = 5  # the most low-cost providers a free trial asks; each buys its answer
     max_fee_bps: int = 200
     memory_fee_bps: int = 200  # backend "memory" only
     jobs_per_ip_per_minute: int = 20  # POST /v1/jobs, per requester address, on top of the general per-address limit
@@ -463,6 +464,8 @@ class Settings:
     cors_origins: tuple[str, ...] = ()
     behind_proxy: bool = False
     trusted_proxy_hops: int = 1
+    # Header in which the gateway puts the caller's address, replacing anything the client sent. Empty: not used.
+    client_ip_header: str = ""
     # A CDN in front of those proxies adds this secret in X-Edge-Secret: a request with it came through one more
     # trusted hop (EDGE_KEY_ENV). `edge_required` refuses every other request, once nothing calls the proxy behind the CDN directly.
     edge_required: bool = False
@@ -582,6 +585,7 @@ class Settings:
             cors_origins=_list(env.get("VW_CORS_ORIGINS", "")),
             behind_proxy=_flag(env, "VW_BEHIND_PROXY"),
             trusted_proxy_hops=_int(env, "VW_TRUSTED_PROXY_HOPS", cls.trusted_proxy_hops),
+            client_ip_header=env.get("VW_CLIENT_IP_HEADER", "").strip(),
             edge_required=_flag(env, "VW_EDGE_REQUIRED"),
             baseline_low_cost_model=env.get("VW_BASELINE_LOW_COST_MODEL") or None,
             recorded_low_cost_models=_list(env.get("VW_RECORDED_LOW_COST_MODELS", "")),
@@ -697,6 +701,7 @@ def _market_from_env(env: Mapping[str, str]) -> MarketConfig:
         local_provider_endpoints=_list(env.get("VW_MARKET_LOCAL_PROVIDER_ENDPOINTS", "")),
         flush_inline=env.get("VW_MARKET_FLUSH_INLINE", "1").strip().lower() not in ("0", "false", "no", "off"),
         reveal_window=_int(env, "VW_MARKET_REVEAL_WINDOW", 120),
+        trial_fanout=_int(env, "VW_MARKET_TRIAL_FANOUT", 5),
         max_fee_bps=_int(env, "VW_MARKET_MAX_FEE_BPS", 200),
         memory_fee_bps=_int(env, "VW_MARKET_MEMORY_FEE_BPS", 200),
         jobs_per_ip_per_minute=_int(env, "VW_MARKET_JOBS_PER_IP_PER_MINUTE", 20),

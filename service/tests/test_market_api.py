@@ -143,6 +143,39 @@ def test_registration_is_signed_checked_against_the_endpoint_and_waits_for_appro
         assert world.market_store.providers("approved")[0].access_token == "rotated-token-0123456789abcdef"
 
 
+def test_the_market_lists_a_provider_by_the_name_and_model_it_signed_up_with(tmp_path: Path) -> None:
+    with running_market(tmp_path, specs(), register=False, auto_approve=False) as world:
+        client = TestClient(create_app(world.settings, market=MarketRuntime(world.relayer, world.caller), store=world.store))
+        a = world.providers["a"]
+
+        def register(name: str, model: str = "zed-7b") -> tuple[int, dict[str, Any]]:
+            world.clock.advance(1)
+            a.node.name, a.node.model = name, model
+            response = client.post("/v1/providers", json=a.node.registration(a.endpoint).to_json())
+            return response.status_code, response.json()
+
+        def listed() -> list[tuple[str, str]]:
+            return [(p["name"], p["model"]) for p in client.get("/v1/providers").json()["providers"]]
+
+        def approve() -> None:
+            world.market_store.set_provider(a.hex, status="approved", issued_at=world.market_store.providers()[0].issued_at)
+
+        assert register(" Zed Compute ")[1]["status"] == "pending" and listed() == []
+        approve()
+        assert listed() == [("Zed Compute", "zed-7b")]
+        assert register("Zed Compute")[1]["status"] == "approved"
+        # Another name or model is not what the operator approved.
+        assert register("OpenAI")[1]["status"] == "pending" and listed() == []
+        approve()
+        assert register("OpenAI", "gpt-6")[1]["status"] == "pending"
+        for bad in ("x" * 41, "two\nlines", "right\u202eleft"):
+            assert register(bad)[1]["error"]["code"] == "bad_name"
+        # The operator can correct both.
+        assert world.market_store.set_provider(a.hex, name="Zed", model="zed-8b")
+        approve()
+        assert listed() == [("Zed", "zed-8b")]
+
+
 def test_an_approved_provider_cannot_change_what_was_approved_and_stay_approved(tmp_path: Path) -> None:
     import dataclasses
 

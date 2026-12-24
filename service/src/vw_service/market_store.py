@@ -37,7 +37,9 @@ CREATE TABLE IF NOT EXISTS market_providers (
     status TEXT NOT NULL,
     issued_at BIGINT NOT NULL,
     registered_at BIGINT NOT NULL,
-    signature TEXT NOT NULL
+    signature TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS market_jobs (
     job_key TEXT PRIMARY KEY,
@@ -141,6 +143,9 @@ class ProviderRow:
     issued_at: int
     # The bearer token this provider wants from its relayers. A secret: never returned by the API.
     access_token: str = field(default="", repr=False)
+    # Who runs it and which model, as the provider gave them. For people to read only.
+    name: str = ""
+    model: str = ""
 
 
 @dataclass(frozen=True)
@@ -178,6 +183,8 @@ MIGRATIONS = (
     # the request it belongs to, shared with its rows in market_prepares. '' for jobs written before.
     ("market_jobs", "release_tag", "TEXT NOT NULL DEFAULT ''"),
     ("market_jobs", "request_ref", "TEXT NOT NULL DEFAULT ''"),
+    ("market_providers", "name", "TEXT NOT NULL DEFAULT ''"),
+    ("market_providers", "model", "TEXT NOT NULL DEFAULT ''"),
     # 0 when the relayer did not debit the job's key, because the job is billed by a hold (billing.py): a
     # rejected job then gives back its price or nothing, never the relayer's charge.
     ("market_jobs", "key_debited", "BIGINT NOT NULL DEFAULT 1"),
@@ -258,46 +265,50 @@ class MarketStore:
 
     def save_provider(
         self, address: str, endpoint: str, task_classes: Sequence[str], roles: Sequence[str], family: str,
-        kind: str, status: str, issued_at: int, signature: str, access_token: str = "",
+        kind: str, status: str, issued_at: int, signature: str, access_token: str = "", name: str = "", model: str = "",
     ) -> bool:  # fmt: skip
         """Inserts or replaces a registration. A replacement must be newer than the stored one (so an old
         signed registration cannot be replayed) and keeps the stored kind. `status` is what a registration
         nobody has approved gets. It is given to a new provider, and again to an approved one whose
-        endpoint, task classes, roles or family changed: the operator approved those, so a provider cannot
+        endpoint, task classes, roles, family, name or model changed: the operator approved those, so a provider cannot
         change them and stay approved. Only the access token rotates without that. A suspended provider
         stays suspended whatever it sends. Returns whether it was stored."""
         values = (
             endpoint, json.dumps(list(task_classes)), json.dumps(list(roles)), family, issued_at, signature,
-            self._seal(access_token, address),
+            self._seal(access_token, address), name, model,
         )  # fmt: skip
         with self._db.begin(True) as con:
             row = con.execute(
-                "SELECT issued_at, endpoint, task_classes, roles, family, status FROM market_providers WHERE address = ?",
+                "SELECT issued_at, endpoint, task_classes, roles, family, status, name, model FROM market_providers"
+                " WHERE address = ?",
                 (address,),
             ).fetchone()
             if row is None:
                 con.execute(
                     "INSERT INTO market_providers (address, endpoint, task_classes, roles, family, issued_at,"
-                    " signature, access_token, kind, status, registered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " signature, access_token, name, model, kind, status, registered_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (address, *values, kind, status, self.now()),
                 )
                 return True
             if issued_at <= int(row[0]):
                 return False
-            approved = (str(row[1]), sorted(json.loads(row[2])), sorted(json.loads(row[3])), str(row[4]))
-            unchanged = approved == (endpoint, sorted(task_classes), sorted(roles), family)
+            approved = (str(row[1]), sorted(json.loads(row[2])), sorted(json.loads(row[3])), str(row[4]),
+                        str(row[6]), str(row[7]))  # fmt: skip
+            unchanged = approved == (endpoint, sorted(task_classes), sorted(roles), family, name, model)
             kept = str(row[5]) if unchanged or str(row[5]) != "approved" else status
             con.execute(
                 "UPDATE market_providers SET endpoint = ?, task_classes = ?, roles = ?, family = ?, issued_at = ?,"
-                " signature = ?, access_token = ?, status = ? WHERE address = ?",
+                " signature = ?, access_token = ?, name = ?, model = ?, status = ? WHERE address = ?",
                 (*values, kept, address),
             )
             return True
 
     def set_provider(
-        self, address: str, *, status: str | None = None, kind: str | None = None, issued_at: int | None = None
-    ) -> bool:
-        """Changes a provider's status or kind. Approving is bound to the registration that was looked
+        self, address: str, *, status: str | None = None, kind: str | None = None, issued_at: int | None = None,
+        name: str | None = None, model: str | None = None,
+    ) -> bool:  # fmt: skip
+        """Changes a provider's status, kind, or the name and model that the market's list shows. Approving is bound to the registration that was looked
         at: `issued_at` must be given and must be the stored registration's, checked in the same
         statement that sets the status, so a provider that registers again while the operator decides is
         not approved for an endpoint, roles, task classes or family nobody saw. Raises
@@ -327,12 +338,16 @@ class MarketStore:
                 con.execute("UPDATE market_providers SET status = ? WHERE address = ?", (status, address))
             if kind is not None:
                 con.execute("UPDATE market_providers SET kind = ? WHERE address = ?", (kind, address))
+            if name is not None:
+                con.execute("UPDATE market_providers SET name = ? WHERE address = ?", (name, address))
+            if model is not None:
+                con.execute("UPDATE market_providers SET model = ? WHERE address = ?", (model, address))
         return True
 
     def providers(self, status: str | None = None, with_tokens: bool = True) -> list[ProviderRow]:
         """`with_tokens=False` leaves every access token empty, for listings that must not need the key."""
         sql = (
-            "SELECT address, endpoint, task_classes, roles, family, kind, status, issued_at, access_token"
+            "SELECT address, endpoint, task_classes, roles, family, kind, status, issued_at, access_token, name, model"
             " FROM market_providers"
         )
         with self._db.begin(False) as con:
@@ -344,7 +359,7 @@ class MarketStore:
         return [
             ProviderRow(
                 str(r[0]), str(r[1]), tuple(json.loads(r[2])), tuple(json.loads(r[3])), str(r[4]), str(r[5]), str(r[6]),
-                int(r[7]), self._open(str(r[8]), str(r[0])) if with_tokens else "",
+                int(r[7]), self._open(str(r[8]), str(r[0])) if with_tokens else "", str(r[9]), str(r[10]),
             )
             for r in rows
         ]  # fmt: skip

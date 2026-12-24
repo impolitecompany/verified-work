@@ -4,7 +4,8 @@
     python -m vw_client.provider_cli serve    --config provider.json   # serve the provider protocol
     python -m vw_client.provider_cli register --config provider.json   # sign and POST the registration
 
-The config names environment variables; it never holds a secret itself:
+`init`, `probe`, `earnings` and `withdraw` are described in `provider_setup.py`; `vw-provider` is this
+program's installed name. The config names environment variables; it never holds a secret itself:
 
     {
       "key_env": "VW_PROVIDER_KEY",              provider signing key (commit, reveal, quotes, registration),
@@ -21,7 +22,10 @@ The config names environment variables; it never holds a secret itself:
       "listen": {"host": "127.0.0.1", "port": 8101},
       "public_endpoint": "https://provider.example.com",
       "relayer": "https://relayer.example.com",
-      "rpc_url_env": "VW_PROVIDER_RPC_URL",      NAME of the variable holding a JSON-RPC URL (read-only use)
+      "rpc_url_env": "VW_PROVIDER_RPC_URL",      NAME of the variable holding a JSON-RPC URL (read-only use),
+                                                 or instead "rpc_url": a public node's URL, which is no secret
+      "secrets_file": "provider-secrets.json",   optional: a JSON object beside the config, mode 600, with values
+                                                 for the variables named here that the environment does not set
       "limits_per_caller": {"new_jobs_per_minute": 120, "max_open_exposure": 5000000, "max_open_jobs": 500},
       "bid": {"margin_bps": 2000},
       "access": { ... one of the three below ... }
@@ -31,12 +35,18 @@ The config names environment variables; it never holds a secret itself:
       {"kind": "mpp", "service": "openrouter", "model": "openai/gpt-oss-120b", "intent": "charge",
        "max_tokens": 1024, "payer_key_env": "TEMPO_PRIVATE_KEY", "root_account": null,
        "limits": {"daily_cap": 2000000, "per_call_max": 20000, "session_deposit_cap": 1000000},
+       "url": "https://...",                     the chat endpoint of a service the directory does not list;
+                                                 "service" is then any name for it
+       "token_field": "max_completion_tokens",   for a service that does not take "max_tokens"
+       "nonce_header": "X-...",                  a header that service wants a new random value in every time
        "quote_at_start": true}                   with no recorded 402 quote for the request, read the live one
                                                  once at start (unpaid) to seed the bid; else it starts from
                                                  per_call_max until the first paid call in any task class
-    access, an OpenAI-compatible endpoint paid with an API key:
+    access, an OpenAI-compatible endpoint, with an API key if it needs one (leave api_key_env out if not):
       {"kind": "openai", "base_url": "https://...", "api_key_env": "UPSTREAM_API_KEY", "model": "...",
-       "usd_per_mtok_in": 0.09, "usd_per_mtok_out": 0.36, "max_tokens": 1024}
+       "usd_per_mtok_in": 0.09, "usd_per_mtok_out": 0.36, "max_tokens": 1024,
+       "bare_answer": true}                      also take a reply that is only the answer, without the ANSWER:
+                                                 line the model is told to end with: small models leave it out
     access, recorded answers (costs nothing, for trials):
       {"kind": "recorded", "model": "openai-gpt-oss-120b"}
 
@@ -83,7 +93,21 @@ from .provider_server import (
     RecordedAccess,
     create_provider_app,
 )
-from .settlement import Domain, from_hex
+from .provider_setup import (
+    DEFAULT_API,
+    SetupError,
+    approval,
+    check_endpoint,
+    init,
+    load_config,
+    probe,
+    usd,
+    usd_units,
+    wallet_balance,
+    withdraw,
+)
+from .settlement import Domain, from_hex, to_hex
+from .settlement_backend import RpcError, SettlementError
 from .signers import KmsSigner, LocalSigner, Signer, SignerError
 
 DEFAULT_MAX_TOKENS = 1024
@@ -159,10 +183,12 @@ def build_access(
         return RecordedAccess(table), mean_cost, "recorded"
     if kind == "openai":
         price_in, price_out = float(_need(access, "usd_per_mtok_in")), float(_need(access, "usd_per_mtok_out"))
-        key = secret_from(env, str(_need(access, "api_key_env")), "the upstream API key")
+        # A local model server needs no key.
+        key = secret_from(env, str(access["api_key_env"]), "the upstream API key") if access.get("api_key_env") else ""
         model_access = OpenAICompatibleAccess(
             base_url=str(_need(access, "base_url")), api_key=key, model=str(_need(access, "model")),
             in_nano_per_mtok=round(price_in * 1e9), out_nano_per_mtok=round(price_out * 1e9), max_tokens=max_tokens,
+            bare=access.get("bare_answer") is True,
         )  # fmt: skip
         return model_access, round((200 * price_in + max_tokens / 4 * price_out) * 1e3), "openai"
     if kind != "mpp":
@@ -186,17 +212,20 @@ def build_access(
         limits = SpendLimits(*caps)  # refuses anything but three positive integers
     except (TypeError, ValueError) as error:
         raise ConfigError(str(error)) from None
-    try:
-        listed = Directory.load(access.get("directory_file")).get(str(_need(access, "service")))
-    except DirectoryError as error:
-        raise ConfigError(str(error)) from None
-    shape = str(access.get("shape", "openai"))
-    endpoint = listed.endpoint("messages" if shape == "anthropic" else "chat")
-    if endpoint is None:
-        raise ConfigError(f"service {listed.id} lists no endpoint of that shape")
+    name, shape = str(_need(access, "service")), str(access.get("shape", "openai"))
     intent = str(access.get("intent", "charge"))
-    if intent not in listed.intents:
-        raise ConfigError(f"service {listed.id} does not list the {intent} intent (it lists {listed.intents})")
+    url = str(access.get("url") or "")
+    if not url:
+        try:
+            listed = Directory.load(access.get("directory_file")).get(name)
+        except DirectoryError as error:
+            raise ConfigError(str(error)) from None
+        endpoint = listed.endpoint("messages" if shape == "anthropic" else "chat")
+        if endpoint is None:
+            raise ConfigError(f"service {listed.id} lists no endpoint of that shape")
+        if intent not in listed.intents:
+            raise ConfigError(f"service {listed.id} does not list the {intent} intent (it lists {listed.intents})")
+        url = listed.url + endpoint.path
     model = str(_need(access, "model"))
     currencies = access.get("currencies", [OUSD, USDC_E])
     if (
@@ -212,8 +241,9 @@ def build_access(
         raise ConfigError("access.bare_answer must be true or false")
     try:
         service = UpstreamService(
-            service=listed.id, url=listed.url + endpoint.path, model=model, intent=intent, max_tokens=max_tokens,
-            shape=shape, chain_id=int(access.get("chain_id", 4217)), currencies=tuple(c.lower() for c in currencies),
+            service=name, url=url, model=model, intent=intent, max_tokens=max_tokens,
+            token_field=str(access.get("token_field", "max_tokens")),
+            nonce_header=str(access.get("nonce_header") or ""), shape=shape, chain_id=int(access.get("chain_id", 4217)), currencies=tuple(c.lower() for c in currencies),
             extra=tuple(sorted(extra.items())), bare_answer=bare,
         )  # fmt: skip
     except ValueError as error:
@@ -229,7 +259,7 @@ def build_access(
             methods = tempo_methods(service, limits, key_env=key_env, root_account=access.get("root_account"))
     except ValueError as error:
         raise ConfigError(str(error)) from None
-    quoted = quoted_amount(listed.id, model, max_tokens, intent)
+    quoted = quoted_amount(name, model, max_tokens, intent)
     if quoted is None and access.get("quote_at_start") is True:
         # No recorded quote: read the upstream's 402 for this request once, unpaid. Without it the bid would
         # start from the per-call limit and stay there until the first paid call in some task class.
@@ -249,7 +279,8 @@ def chain_reader(config: Mapping[str, Any], env: Mapping[str, str], rpc: Any = N
     allowed = (*ALLOWED_CHAIN_IDS, TEMPO_MAINNET) if config.get("allow_mainnet") is True else ALLOWED_CHAIN_IDS
 
     if rpc is None:
-        rpc = http_rpc(secret_from(env, str(_need(config, "rpc_url_env")), "the JSON-RPC URL"))
+        url = config.get("rpc_url") or secret_from(env, str(_need(config, "rpc_url_env")), "the JSON-RPC URL")
+        rpc = http_rpc(str(url))
     try:
         reader = ChainSettlement(rpc, from_hex(str(_need(config, "settlement")), 20), allowed_chain_ids=allowed)
     except SettlementError as error:
@@ -282,8 +313,8 @@ def build_node(config: Mapping[str, Any], env: Mapping[str, str], ledger: Any = 
     domain = Domain(int(_need(config, "chain_id")), settlement)
     unfunded = config.get("allow_unfunded_jobs") is True
     funds_check = outcome_source = trusted_window = simulate = None
-    if not unfunded or rpc is not None or config.get("rpc_url_env"):
-        if rpc is None and not config.get("rpc_url_env"):
+    if not unfunded or rpc is not None or config.get("rpc_url_env") or config.get("rpc_url"):
+        if rpc is None and not config.get("rpc_url_env") and not config.get("rpc_url"):
             raise ConfigError(
                 "refusing to start: the config needs 'rpc_url_env' so that jobs can be checked against the "
                 "settlement contract before any model call ('allow_unfunded_jobs': true is for tests only)"
@@ -301,16 +332,17 @@ def build_node(config: Mapping[str, Any], env: Mapping[str, str], ledger: Any = 
                 return f"FAILS now: {error}"
 
         def outcome_source(job_key: bytes) -> Any:
+            """The job's `JobSettled` event, or None when the contract has not settled it. Raises when the
+            chain cannot be read: that says nothing about the job, and must not count as "not paid"."""
             from .caller import JOB_SETTLED_TOPIC, decode_job_settled
-            from .settlement import to_hex
 
+            # Public nodes refuse a query over more than 100,000 blocks (about 14 hours on Tempo). A job is
+            # looked up from its reveal until it settles or expires, which is well within that.
+            latest = int(rpc("eth_blockNumber", []), 16)
             query = {"address": to_hex(settlement), "topics": [to_hex(JOB_SETTLED_TOPIC), to_hex(job_key)],
-                     "fromBlock": "0x0", "toBlock": "latest"}  # fmt: skip
-            try:
-                logs = [log for log in rpc("eth_getLogs", [query]) if from_hex(log["address"], 20) == settlement]
-                return decode_job_settled(logs[0]) if logs else None
-            except Exception:  # noqa: BLE001 - not known to be settled
-                return None
+                     "fromBlock": hex(max(0, latest - reader.log_lookback_blocks)), "toBlock": hex(latest)}  # fmt: skip
+            logs = [log for log in rpc("eth_getLogs", [query]) if from_hex(log["address"], 20) == settlement]
+            return decode_job_settled(logs[0]) if logs else None
 
     token_env = config.get("access_token_env")
     access, start_nano, _ = build_access(_need(config, "access"), env, ledger)
@@ -320,6 +352,7 @@ def build_node(config: Mapping[str, Any], env: Mapping[str, str], ledger: Any = 
             signer=signer, domain=domain, token=from_hex(str(_need(config, "token")), 20),
             task_classes=tuple(_need(config, "task_classes")), roles=tuple(_need(config, "roles")),
             family=str(_need(config, "family")), access=access,
+            name=str(config.get("name") or ""), model=str(config.get("model") or config["access"].get("model") or ""),
             bid=StandingBid(int(config.get("fee_bps", 200)), start_nano, policy),
             funds_check=funds_check, allow_unfunded_jobs=unfunded, outcome_source=outcome_source,
             limits=Limits(**(config.get("limits_per_caller") or {})),
@@ -355,6 +388,7 @@ def watch_in_thread(node: ProviderNode, interval: float = 15.0) -> threading.Eve
         while not stop.wait(interval):
             try:
                 node.watch()
+                node.refresh()  # while the job's event is still within reach of the node's log queries
             except Exception as error:  # noqa: BLE001 - the watcher must outlive one bad pass
                 print(f"WATCHER ERROR ({type(error).__name__}): unsettled jobs are not being watched", file=sys.stderr)
 
@@ -362,29 +396,91 @@ def watch_in_thread(node: ProviderNode, interval: float = 15.0) -> threading.Eve
     return stop
 
 
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="vw-provider", description="Run a provider and get paid per agreed answer.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    new = commands.add_parser("init", help="write provider.json and a new key for an OpenAI-compatible model")
+    new.add_argument("--name", required=True, help="your name or your company's, as the market's list shows it")
+    new.add_argument("--model", required=True, help="the model's name at the endpoint; the market's list shows it")
+    new.add_argument("--base-url", required=True, help="the OpenAI-compatible endpoint, up to and including /v1")
+    new.add_argument("--family", required=True, help="who made the model: qwen, meta, mistral, openai, ...")
+    new.add_argument("--price-usd", required=True, help="the least you accept for a paid answer, for example 0.0005")
+    new.add_argument("--public-endpoint", required=True, help="the https URL under which the market reaches `serve`")
+    new.add_argument("--api-key-env", help="the NAME of the variable with the endpoint's API key, if it needs one")
+    new.add_argument("--usd-per-mtok-in", type=float, default=0.0, help="what a million input tokens cost you")
+    new.add_argument("--usd-per-mtok-out", type=float, default=0.0, help="what a million output tokens cost you")
+    new.add_argument("--port", type=int, default=8101)
+    new.add_argument("--rpc-url", help="a Tempo node; default: the public one")
+    new.add_argument("--api", default=DEFAULT_API)
+    new.add_argument("--dir", type=Path, default=Path("."))
+    for name, text in (
+        ("check", "build everything, start nothing"),
+        ("probe", "ask the model five questions with known answers"),
+        ("serve", "serve the provider protocol"),
+        ("register", "check the public endpoint, then sign and send the registration"),
+        ("earnings", "approval, credit at the contract, wallet balance"),
+        ("withdraw", "move earnings from the contract to an address"),
+    ):
+        command = commands.add_parser(name, help=text)
+        command.add_argument("--config", type=Path, default=Path("provider.json"))
+        if name == "withdraw":
+            command.add_argument("--to", required=True)
+            command.add_argument("--amount-usd", help="default: everything but the last base unit")
+            command.add_argument("--yes", action="store_true", help="send the transaction")
+    return parser
+
+
+def _init(args: argparse.Namespace) -> int:
+    config, held, address = init(
+        args.dir, api=args.api, name=args.name, model=args.model, base_url=args.base_url, family=args.family, price_usd=args.price_usd,
+        public_endpoint=args.public_endpoint, api_key_env=args.api_key_env, usd_per_mtok_in=args.usd_per_mtok_in,
+        usd_per_mtok_out=args.usd_per_mtok_out, port=args.port, rpc_url=args.rpc_url,
+    )  # fmt: skip
+    print(f"provider address {address}\nwrote {config} and {held}")
+    print(f"back up {held}: its key owns everything this provider earns")
+    print("next: vw-provider probe, then vw-provider serve, then (in another terminal) vw-provider register")
+    return 0
+
+
 def main(argv: list[str], env: Mapping[str, str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="vw_client.provider_cli", description="Run a reference provider.")
-    parser.add_argument("command", choices=("check", "serve", "register"))
-    parser.add_argument("--config", type=Path, required=True)
-    args = parser.parse_args(argv)
+    args = _parser().parse_args(argv)
     env = os.environ if env is None else env
     try:
-        config = json.loads(args.config.read_text())
+        if args.command == "init":
+            return _init(args)
+        config, env = load_config(args.config, env)
+        if args.command in ("earnings", "withdraw"):  # these need the key and the chain, not the model
+            signer, token = provider_signer(config, env), from_hex(str(_need(config, "token")), 20)
+            reader, rpc = chain_reader(config, env)
+            if args.command == "withdraw":
+                amount = usd_units(args.amount_usd) if args.amount_usd else None
+                withdraw(rpc, reader, signer, token, args.to, amount, args.yes)
+                return 0
+            print(f"provider {to_hex(signer.address)}: {approval(str(_need(config, 'relayer')), to_hex(signer.address))}")
+            print(f"earned, held by the contract: {usd(reader.credit_of(token, signer.address))}")
+            print(f"in the provider's wallet:     {usd(wallet_balance(rpc, token, signer.address))}")
+            return 0
         node = build_node(config, env)
-    except (OSError, ValueError, TypeError, ConfigError) as error:
+        info = node.info().to_json()
+        if args.command == "register":
+            endpoint = str(_need(config, "public_endpoint")).rstrip("/")
+            check_endpoint(endpoint, info, node.access_token, node.task_classes[0])
+    except (OSError, ValueError, TypeError, ConfigError, SetupError, SettlementError, RpcError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    info = node.info().to_json()
     if config.get("allow_unfunded_jobs") is True:
         print("WARNING: allow_unfunded_jobs is set: jobs are NOT checked against the contract", file=sys.stderr)
     if args.command == "check":
         print(json.dumps({"provider": info, "bids": {c: node.bid.price(c) for c in node.task_classes}}, indent=1))
         return 0
+    if args.command == "probe":
+        return 0 if probe(node.access) else 1
     if args.command == "register":
         import httpx
 
-        registration = node.registration(str(_need(config, "public_endpoint")))
-        response = httpx.post(str(_need(config, "relayer")).rstrip("/") + "/v1/providers", json=registration.to_json())
+        response = httpx.post(
+            str(_need(config, "relayer")).rstrip("/") + "/v1/providers", json=node.registration(endpoint).to_json(), timeout=60
+        )
         print(response.status_code, response.text)
         return 0 if response.status_code == 201 else 1
     import uvicorn
@@ -399,5 +495,10 @@ def main(argv: list[str], env: Mapping[str, str] | None = None) -> int:
     return 0
 
 
-if __name__ == "__main__":
+def run() -> None:
+    """The `vw-provider` command."""
     raise SystemExit(main(sys.argv[1:]))
+
+
+if __name__ == "__main__":
+    run()

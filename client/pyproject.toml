@@ -28,6 +28,9 @@ kms = [
     "boto3>=1.34",
 ]
 
+[project.scripts]
+vw-provider = "vw_client.provider_cli:run"
+
 [build-system]
 requires = ["uv_build>=0.13.8,<0.14.0"]
 build-backend = "uv_build"

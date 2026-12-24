@@ -351,6 +351,11 @@ def create_app(
 
     def client_ip(request: Request) -> str:
         """The peer address, or the forwarded one only when configured as being behind a proxy."""
+        if settings.client_ip_header:
+            # The gateway sets it over whatever the client sent. A request without it did not pass the gateway.
+            address = request.headers.get(settings.client_ip_header, "").strip()
+            if address:
+                return address
         if settings.behind_proxy:
             hops = [part.strip() for part in request.headers.get("x-forwarded-for", "").split(",") if part.strip()]
             # Each trusted proxy appends the address it saw; anything left of that is client-supplied.

@@ -20,8 +20,9 @@ The lineup has the settings every provider shares and one short entry per provid
       ]
     }
 
-`service` is a directory id or the service's URL. An entry may override `currencies`, `limits`, `shape`
-and `access_token_env`, and may name `key_env` instead of `kms_key` for a local key. Each provider gets
+`service` is a directory id or the service's URL. For a service the directory does not list, give the chat
+endpoint as `url` and any name as `service`; its quote is then read at start. An entry may override `currencies`, `limits`, `shape`
+and `access_token_env`, and may name `key_env` instead of `kms_key` for a local key. `operator` is the name the market's list shows: who runs the model. Each provider gets
 `listen` and `public_endpoint` on 127.0.0.1 at its port and `access_token_env` VW_PROVIDER_TOKEN_<NAME>.
 
 Checked against the cached MPP directory (`mpp_directory.py`): the service exists, lists the intent and
@@ -71,28 +72,32 @@ def provider_config(common: Mapping[str, Any], entry: Mapping[str, Any], directo
             raise ConfigError(f"{name or 'a provider'}: {key!r} is required")
         return source[key]
 
-    service = resolve_service(directory, str(need(entry, "service")))
+    url = str(entry.get("url") or "")  # the chat endpoint of a service the directory does not list
+    service = None if url else resolve_service(directory, str(need(entry, "service")))
+    service_id = service.id if service else str(need(entry, "service"))
+    if url and service_id in directory.services:
+        raise ConfigError(f"{name}: {service_id} is in the directory; leave out the url")
     model, intent = str(need(entry, "model")), str(entry.get("intent", "charge"))
     max_tokens, shape = int(need(entry, "max_tokens")), str(entry.get("shape", "openai"))
     roles = need(entry, "roles")
     if not isinstance(roles, list) or not set(roles) <= set(ROLES):
         raise ConfigError(f"{name}: roles must be a list drawn from {ROLES}")
-    if intent not in service.intents:
+    if service and intent not in service.intents:
         raise ConfigError(f"{name}: {service.id} does not list the {intent} intent (it lists {service.intents})")
-    if service.endpoint("messages" if shape == "anthropic" else "chat") is None:
+    if service and service.endpoint("messages" if shape == "anthropic" else "chat") is None:
         raise ConfigError(f"{name}: {service.id} lists no endpoint of the {shape} shape")
     currencies = [str(c).lower() for c in entry.get("currencies") or need(common, "currencies")]
     for currency in currencies:
-        if service.assets and currency not in service.assets:
+        if service and service.assets and currency not in service.assets:
             raise ConfigError(f"{name}: {service.id} does not list {currency} among its assets")
     limits = dict(entry.get("limits") or need(common, "limits"))
-    offered = [q for q in recorded_quotes() if (q.service, q.model, q.intent) == (service.id, model, intent)]
+    offered = [q for q in recorded_quotes() if (q.service, q.model, q.intent) == (service_id, model, intent)]
     if offered and not any(c in {x.lower() for x in q.currencies} for q in offered for c in currencies):
         raise ConfigError(f"{name}: the recorded {intent} quotes for {model} offer none of {currencies}")
-    quoted = quoted_amount(service.id, model, max_tokens, intent)
+    quoted = quoted_amount(service_id, model, max_tokens, intent)
     if quoted is None:
         warn(
-            f"warning: {name}: no recorded quote for {service.id} {model} {intent} at {max_tokens} tokens; "
+            f"warning: {name}: no recorded quote for {service_id} {model} {intent} at {max_tokens} tokens; "
             "the provider reads the live 402 quote at start (quote_at_start)"
         )
     elif quoted > int(limits.get("per_call_max", 0)):
@@ -107,11 +112,13 @@ def provider_config(common: Mapping[str, Any], entry: Mapping[str, Any], directo
         "listen": {"host": "127.0.0.1", "port": port}, "public_endpoint": f"http://127.0.0.1:{port}",
         "access_token_env": str(entry.get("access_token_env") or token_env(name)),
         "access": {
-            "kind": "mpp", "service": service.id, "model": model, "intent": intent, "max_tokens": max_tokens,
+            "kind": "mpp", "service": service_id, "model": model, "intent": intent, "max_tokens": max_tokens,
             "shape": shape, "currencies": currencies, "limits": limits,
             "payer_key_env": str(need(common, "payer_key_env")), "chain_id": int(common.get("upstream_chain_id", 4217)),
         },
     }  # fmt: skip
+    if entry.get("operator"):  # who runs the model, for the market's list
+        config["name"] = str(entry["operator"])
     if quoted is None:
         # Without a recorded quote the bid would start from per_call_max; read the upstream's 402 at start.
         config["access"]["quote_at_start"] = True
@@ -119,9 +126,12 @@ def provider_config(common: Mapping[str, Any], entry: Mapping[str, Any], directo
         config["access"]["root_account"] = common["root_account"]
     # Extra request fields: a per-service default in `common.request_extra` ({"openrouter": {...}}), and
     # the entry's own, which wins field by field.
-    extra = dict((common.get("request_extra") or {}).get(service.id) or {}) | dict(entry.get("request_extra") or {})
+    extra = dict((common.get("request_extra") or {}).get(service_id) or {}) | dict(entry.get("request_extra") or {})
     if extra:
         config["access"]["request_extra"] = extra
+    if url:
+        config["access"]["url"] = url
+    config["access"] |= {key: entry[key] for key in ("token_field", "nonce_header") if entry.get(key)}
     if "bare_answer" in entry:  # this model may leave the ANSWER: marker out
         config["access"]["bare_answer"] = entry["bare_answer"]
     return config

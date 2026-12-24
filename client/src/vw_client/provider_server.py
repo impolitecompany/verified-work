@@ -174,12 +174,15 @@ class OpenAICompatibleAccess:
         system: str | None = ANSWER_SYSTEM_PROMPT,
         http: Any = None,
         timeout: float = 120.0,
+        bare: bool = False,
     ) -> None:
         import httpx
 
+        self._bare = bare  # accept a finished reply that is only the answer (`bare_answer`)
+
         self._system = system
         self._url = base_url.rstrip("/") + "/chat/completions"
-        self._headers = {"Authorization": f"Bearer {api_key}"}
+        self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._model = model
         self._prices = (in_nano_per_mtok, out_nano_per_mtok)
         self._max_tokens = max_tokens
@@ -200,10 +203,13 @@ class OpenAICompatibleAccess:
             raise ModelFailure(f"upstream call failed: {type(error).__name__}") from None
         tokens_in, tokens_out = int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))
         cost = -(-(tokens_in * self._prices[0] + tokens_out * self._prices[1]) // 1_000_000)
-        if not isinstance(text, str) or not read_answer(text, bool(self._system)):
-            finish = (data.get("choices") or [{}])[0].get("finish_reason")
+        finish = data["choices"][0].get("finish_reason")
+        answer = read_answer(text, bool(self._system)) if isinstance(text, str) else ""
+        if not answer and self._bare and isinstance(text, str):
+            answer = bare_answer(text, finish)
+        if not answer:
             raise ModelFailure(f"upstream returned no answer: {output_tail(text, finish)}", cost)
-        return ModelReply(read_answer(text, bool(self._system)), cost)
+        return ModelReply(answer, cost)
 
 
 class ProviderError(Exception):
@@ -373,6 +379,8 @@ class ProviderNode:
         watch_margin: int = 300,
         on_alert: Callable[[WatchAlert], None] | None = None,
         simulate: Callable[[Address | None, bytes], str] | None = None,
+        name: str = "",
+        model: str = "",
     ) -> None:
         if funds_check is None and not allow_unfunded_jobs:
             raise ValueError(
@@ -392,6 +400,7 @@ class ProviderNode:
         self.task_classes = task_classes
         self.roles = roles
         self.family = family
+        self.name, self.model = name, model  # shown in the market's list
         self.access = access
         self.bid = bid
         self._clock = clock
@@ -418,7 +427,7 @@ class ProviderNode:
     def info(self) -> ProviderInfo:
         return ProviderInfo(
             self.address, self.roles, self.task_classes, self.family, self.domain.chain_id,
-            self.domain.verifying_contract, self.token,
+            self.domain.verifying_contract, self.token, self.name, self.model,
         )  # fmt: skip
 
     def unavailable(self) -> str | None:
@@ -521,10 +530,19 @@ class ProviderNode:
         """The caller's jobs that could still be settled: not expired and not seen settled. Lock held."""
         jobs = self._open.get(caller, {})
         for job_key, (expiry, _, _) in list(jobs.items()):
-            settled = self._outcome_source is not None and self._outcome_source(job_key) is not None
-            if now >= expiry or settled:
+            if now >= expiry or self._outcome(job_key)[0] is not None:
                 del jobs[job_key]
         return jobs
+
+    def _outcome(self, job_key: bytes) -> tuple[JobSettled | None, bool]:
+        """(the job's settlement, whether the chain could be read). An unreadable chain is not "unsettled"."""
+        if self._outcome_source is None:
+            return None, False
+        try:
+            return self._outcome_source(job_key), True
+        except Exception as error:  # noqa: BLE001 - a node error; asked again later
+            _LOG.warning("settlement of job %s could not be read: %s", to_hex(job_key), type(error).__name__)
+            return None, False
 
     def _admit(self, auth: JobAuthorization, owed: int) -> int:
         """Rate limit and exposure cap for the job's caller. Returns the budgets of the caller's other
@@ -560,8 +578,6 @@ class ProviderNode:
         """`prepare`, with the call behind the answer and whether this request paid for it (False when an
         earlier request on the same prompt already had), so a relayer can account for calls it never used."""
         self._known_class(task_class)
-        if "low_cost" not in self.roles:
-            raise ProviderError("role_not_offered", "this provider does not act as low_cost")
         limits = self.limits
         if limits.prepares_per_caller_per_hour == 0 or limits.prepares_per_hour == 0:
             raise ProviderError("prepare_not_offered", "this provider answers only for a signed job", 409)
@@ -797,12 +813,7 @@ class ProviderNode:
             due = max(deadline - self._watch_margin, job.acted_at + (deadline - job.acted_at) // 2)
             if now < due or now >= deadline:
                 continue
-            settled = None
-            if self._outcome_source is not None:
-                try:
-                    settled = self._outcome_source(job_key)
-                except Exception:  # noqa: BLE001 - not known to be settled
-                    settled = None
+            settled, _ = self._outcome(job_key)
             with self._lock:
                 if job.alerted:
                     continue
@@ -831,7 +842,8 @@ class ProviderNode:
 
     def refresh(self) -> None:
         """Judges every call whose fate is now known: paid if any of its jobs settled with a payment
-        to this provider; not paid once all of its jobs have settled without one or expired."""
+        to this provider; not paid once all of its jobs have settled without one or expired. A job whose
+        settlement could not be read is judged later, never as unpaid."""
         if self._outcome_source is None:
             return
         now = int(self._clock())
@@ -841,10 +853,10 @@ class ProviderNode:
             paid = False
             pending = False
             for job_key, expiry in list(call.jobs.items()):
-                event = self._outcome_source(job_key)
+                event, readable = self._outcome(job_key)
                 if event is not None:
                     paid = paid or event.paid(self.address) > 0
-                elif now < expiry:
+                elif now < expiry or not readable:
                     pending = True
             if paid or not pending:
                 with self._lock:

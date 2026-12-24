@@ -150,6 +150,7 @@ def market_settings(config: MarketConfig) -> MarketSettings:
     return MarketSettings(
         token=from_hex(config.token, 20),
         reveal_window=config.reveal_window,
+        trial_fanout=config.trial_fanout,
         max_fee_bps=config.max_fee_bps,
         cross_family=config.cross_family,
         ladder=config.ladder,
@@ -538,7 +539,7 @@ def add_market_routes(
             "providers": [
                 {
                     "address": p.address, "task_classes": list(p.task_classes), "roles": list(p.roles),
-                    "family": p.family, "kind": p.kind,
+                    "family": p.family, "kind": p.kind, "name": p.name, "model": p.model,
                 }
                 for p in relayer.db.providers("approved")
             ]
@@ -694,7 +695,12 @@ def add_market_routes(
             try:
                 runs_left = take_trial_runs(subject)
                 result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin="trial")
-                store.spend_add(TRIAL_BUCKET, result.charged * 1_000)
+                # A trial asks more providers than it uses, and the operator pays for all of them.
+                store.spend_add(TRIAL_BUCKET, max(result.charged, result.asked_cost) * 1_000)
+            except ApiError as error:
+                if error.code == "trial_too_slow":  # the providers were asked all the same
+                    store.spend_add(TRIAL_BUCKET, budget * 1_000)
+                raise
             finally:
                 with trial_lock:
                     trials_running[0] -= budget * 1_000
