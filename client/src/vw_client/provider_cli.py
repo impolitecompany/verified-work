@@ -352,6 +352,7 @@ def build_node(config: Mapping[str, Any], env: Mapping[str, str], ledger: Any = 
             signer=signer, domain=domain, token=from_hex(str(_need(config, "token")), 20),
             task_classes=tuple(_need(config, "task_classes")), roles=tuple(_need(config, "roles")),
             family=str(_need(config, "family")), access=access,
+            name=str(config.get("name") or ""), model=str(config.get("model") or config["access"].get("model") or ""),
             bid=StandingBid(int(config.get("fee_bps", 200)), start_nano, policy),
             funds_check=funds_check, allow_unfunded_jobs=unfunded, outcome_source=outcome_source,
             limits=Limits(**(config.get("limits_per_caller") or {})),
@@ -399,7 +400,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vw-provider", description="Run a provider and get paid per agreed answer.")
     commands = parser.add_subparsers(dest="command", required=True)
     new = commands.add_parser("init", help="write provider.json and a new key for an OpenAI-compatible model")
-    new.add_argument("--model", required=True, help="the model's name at the endpoint")
+    new.add_argument("--name", required=True, help="your name or your company's, as the market's list shows it")
+    new.add_argument("--model", required=True, help="the model's name at the endpoint; the market's list shows it")
     new.add_argument("--base-url", required=True, help="the OpenAI-compatible endpoint, up to and including /v1")
     new.add_argument("--family", required=True, help="who made the model: qwen, meta, mistral, openai, ...")
     new.add_argument("--price-usd", required=True, help="the least you accept for a paid answer, for example 0.0005")
@@ -430,7 +432,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _init(args: argparse.Namespace) -> int:
     config, held, address = init(
-        args.dir, api=args.api, model=args.model, base_url=args.base_url, family=args.family, price_usd=args.price_usd,
+        args.dir, api=args.api, name=args.name, model=args.model, base_url=args.base_url, family=args.family, price_usd=args.price_usd,
         public_endpoint=args.public_endpoint, api_key_env=args.api_key_env, usd_per_mtok_in=args.usd_per_mtok_in,
         usd_per_mtok_out=args.usd_per_mtok_out, port=args.port, rpc_url=args.rpc_url,
     )  # fmt: skip

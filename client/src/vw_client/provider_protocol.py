@@ -342,6 +342,9 @@ class ProviderInfo:
     chain_id: int
     settlement: Address
     token: Address
+    # Who runs it and which model, for people to read. The market shows them; nothing is decided on them.
+    name: str = ""
+    model: str = ""
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -353,6 +356,8 @@ class ProviderInfo:
             "chain_id": self.chain_id,
             "settlement": to_hex(self.settlement),
             "token": to_hex(self.token),
+            "name": self.name,
+            "model": self.model,
         }
 
     @classmethod
@@ -362,6 +367,7 @@ class ProviderInfo:
         return cls(
             from_hex(data["address"], 20), tuple(data["roles"]), tuple(data["task_classes"]), str(data["family"]),
             int(data["chain_id"]), from_hex(data["settlement"], 20), from_hex(data["token"], 20),
+            str(data.get("name") or ""), str(data.get("model") or ""),
         )  # fmt: skip
 
 

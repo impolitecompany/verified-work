@@ -539,7 +539,7 @@ def add_market_routes(
             "providers": [
                 {
                     "address": p.address, "task_classes": list(p.task_classes), "roles": list(p.roles),
-                    "family": p.family, "kind": p.kind,
+                    "family": p.family, "kind": p.kind, "name": p.name, "model": p.model,
                 }
                 for p in relayer.db.providers("approved")
             ]

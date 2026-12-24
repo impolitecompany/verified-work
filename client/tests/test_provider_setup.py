@@ -61,10 +61,22 @@ class Node:
 def made(tmp_path: Path, info: dict[str, Any] = INFO, **changes: Any) -> tuple[Path, Path, str]:
     http = httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=info)))
     values: dict[str, Any] = {
-        "api": "https://api.example/", "model": "qwen2.5:1.5b", "base_url": "http://127.0.0.1:11434/v1", "family": "qwen",
+        "api": "https://api.example/", "name": "Zed Compute", "model": "qwen2.5:1.5b", "base_url": "http://127.0.0.1:11434/v1", "family": "qwen",
         "price_usd": "0.0005", "public_endpoint": "https://me.example/", "http": http,
     }  # fmt: skip
     return init(tmp_path, **(values | changes))
+
+
+def test_the_name_given_to_init_is_what_the_endpoint_says(tmp_path: Path) -> None:
+    config, env = load_config(made(tmp_path)[0], {})
+    info = build_node(config, env).info()
+    assert (info.name, info.model) == ("Zed Compute", "qwen2.5:1.5b")
+    assert type(info).from_json(info.to_json()) == info
+    old = {key: value for key, value in info.to_json().items() if key not in ("name", "model")}
+    assert type(info).from_json(old).name == ""  # a provider from before names
+    for bad in (" ", "x" * 41):
+        with pytest.raises(SetupError, match="--name"):
+            made(tmp_path / "other", name=bad)
 
 
 def test_init_writes_a_config_that_serves_a_keyless_model_at_the_asked_price(tmp_path: Path) -> None:
