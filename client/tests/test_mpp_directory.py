@@ -307,3 +307,14 @@ def test_the_cli_built_provider_reads_the_contract_before_any_model_call(reason:
         node.commit(auth, signature, "q", "arith")
     assert refused.value.code == "job_not_backed" and reason in refused.value.message and calls == []
     assert set(rpc.methods) <= {"eth_chainId", "eth_call", "eth_getLogs"}
+
+
+def test_an_answer_inside_a_resellers_envelope_is_read() -> None:
+    from vw_client.mpp_access import UpstreamService, usage_of
+
+    service = UpstreamService(service="groq", url="https://groq.example/chat", model="m")
+    reply = {"choices": [{"message": {"content": "ANSWER: 42"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 7}}
+    for data in (reply, {"success": True, "data": reply}, reply | {"data": {"other": 1}}):
+        assert service.text_of(data) == "42" and "in 7" in usage_of(data)
+    assert service.text_of({"success": False, "data": None}) is None
+    assert "keys ['error']" in service.why_no_text({"data": {"error": "x"}})
