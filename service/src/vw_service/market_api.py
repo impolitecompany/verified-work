@@ -150,6 +150,7 @@ def market_settings(config: MarketConfig) -> MarketSettings:
     return MarketSettings(
         token=from_hex(config.token, 20),
         reveal_window=config.reveal_window,
+        trial_fanout=config.trial_fanout,
         max_fee_bps=config.max_fee_bps,
         cross_family=config.cross_family,
         ladder=config.ladder,

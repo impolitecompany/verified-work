@@ -170,9 +170,14 @@ class MarketSettings:
     middle: Address | None = None  # which mid-role provider is the middle rung; None: the cheapest
     operator_callers: frozenset[Address] = frozenset()  # caller addresses that are the operator's own
     provider_timeout: float = 120.0
-    # A free trial has a person watching it: it asks every low-cost provider at once, goes on with the first
+    # A free trial has a person watching it: it asks several low-cost providers at once, goes on with the first
     # two that have an answer, and ends after this many seconds with an answer or an error. 0: as any other job.
     trial_seconds: float = 10.0
+    # How many low-cost providers a trial asks at most (`_shortlist`). Every one of them buys its answer.
+    trial_fanout: int = 5
+    # Quotes are collected from every approved provider before each job. One that has not quoted after this
+    # many seconds is left out, so that a provider that hangs cannot hold up everybody else's jobs.
+    quote_seconds: float = 3.0
     quote_cache_seconds: int = 30  # how long a provider's signed quote is reused before asking again
     flush_inline: bool = True  # submit due settlements right after each request; False: only when `flush` is called
     # A job with a mid or trusted answer that is still unsettled this long before its answer window ends
@@ -192,6 +197,8 @@ class MarketSettings:
     def __post_init__(self) -> None:
         if self.reveal_window < 10 or self.settle_grace < 60:
             raise ValueError("reveal_window must be at least 10 seconds and settle_grace at least 60")
+        if self.trial_fanout < 2 or self.quote_seconds <= 0:
+            raise ValueError("trial_fanout must be at least 2 and quote_seconds above zero")
 
 
 @dataclass(frozen=True)
@@ -321,7 +328,9 @@ class Relayer:
         self._unsigned: dict[Address, list[int]] = {}  # caller -> times of prepared proposals not yet signed
         self._requests_seen: dict[bytes, int] = {}  # digest of a signed proposal request -> its issuedAt
         self._quote_seen: dict[tuple[str, str], int] = {}
+        self._quote_missed: dict[tuple[str, str], int] = {}  # when a low-cost provider last failed to quote
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="relayer")
+        self._quote_pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="relayer-quote")
         # Separate, so that a slow provider nobody waits for any more never holds up another job's commit.
         self._early_pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="relayer-early")
         self.policy = PairingPolicy(
@@ -336,6 +345,7 @@ class Relayer:
     def close(self) -> None:
         self._pool.shutdown(wait=False, cancel_futures=True)
         self._early_pool.shutdown(wait=False, cancel_futures=True)
+        self._quote_pool.shutdown(wait=False, cancel_futures=True)
         self._http.close()
 
     def _client(self, endpoint: str, token: str = "") -> ProviderClient:
@@ -418,7 +428,7 @@ class Relayer:
         if held is not None and held.valid_until - now > self.market.reveal_window and now < self._quote_seen.get(key, 0) + self.market.quote_cache_seconds:
             return held
         try:
-            quote = self._client(row.endpoint, row.access_token).quote(task_class)
+            quote = ProviderClient(row.endpoint, self._http, self.market.quote_seconds, row.access_token).quote(task_class)
         except ProtocolError:
             return None
         if (
@@ -437,8 +447,27 @@ class Relayer:
     def quotes(self, task_class: str) -> dict[str, tuple[ProviderRow, Quote]]:
         rows = [row for row in self.db.providers("approved") if task_class in row.task_classes]
         with _timed("quotes"):
-            found = list(self._pool.map(lambda row: self._quote(row, task_class), rows))
-        return {row.address: (row, quote) for row, quote in zip(rows, found, strict=True) if quote is not None}
+            now = self.now()
+            # A low-cost provider that failed to quote is not asked again for a while: there are others. The
+            # upper rungs have no stand-in, so they are asked every time.
+            asked = {
+                row.address: (row, self._quote_pool.submit(self._quote, row, task_class))
+                for row in rows
+                if set(row.roles) != {"low_cost"}
+                or now >= self._quote_missed.get((row.address, task_class), -self.market.quote_cache_seconds) + self.market.quote_cache_seconds
+            }
+            # The wait is bounded here and not only by the HTTP timeout, which a reply sent byte by byte outlasts.
+            wait([future for _, future in asked.values()], timeout=self.market.quote_seconds)
+            found: dict[str, tuple[ProviderRow, Quote]] = {}
+            for address, (row, future) in asked.items():
+                quote = future.result() if future.done() else None
+                if quote is None:
+                    self._quote_missed[address, task_class] = now
+                    future.cancel()
+                else:
+                    self._quote_missed.pop((address, task_class), None)
+                    found[address] = (row, quote)
+        return found
 
     def _rungs(self, quotes: Mapping[str, tuple[ProviderRow, Quote]]) -> tuple[Quote | None, Quote]:
         """(mid rung or None, last rung). The last rung is a trusted-role provider on the contract's
@@ -545,8 +574,9 @@ class Relayer:
         racing = _trace()
         if racing is not None and racing.deadline is not None and prepare and self.market.prepare:
             with _timed("prepare"):
-                pair, ready = self._race(racing, candidates, quotes, middle, pick, topic, prompt, task_class)
-            asked = {quote.provider for _, quote in candidates.values()}
+                raced = self._shortlist(candidates, self._without_answer(topic))
+                pair, ready = self._race(racing, raced, quotes, middle, pick, topic, prompt, task_class)
+            asked = {quote.provider for _, quote in raced.values()}
         for _ in range(8 if pair is None else 0):
             without = self._without_answer(topic)
             tries: list[tuple[set[Address], set[Address]]] = [(without, ready), (without, set())] if ready else [(without, set())]
@@ -601,12 +631,35 @@ class Relayer:
             self._log_pair_scores(trace, candidates, class_id, task_class, budget - reserved, middle, top, (first, second))
         return Proposal(task_class, authorization, tuple(used))
 
+    def _shortlist(
+        self, candidates: Mapping[str, tuple[ProviderRow, Quote]], without: Collection[Address]
+    ) -> dict[str, tuple[ProviderRow, Quote]]:
+        """The low-cost providers a trial asks, at most `trial_fanout`. Asking is what costs money, so all but
+        one place go to the lowest bids, one per vendor family before a second of any, because a pair needs two
+        families. The last place goes to one of the others at random, so that every approved provider gets
+        asked in the end, whatever it bids."""
+        usable = {a: entry for a, entry in candidates.items() if entry[1].provider not in without}
+        if len(usable) < 2:
+            usable = dict(candidates)
+        if len(usable) <= self.market.trial_fanout:
+            return usable
+        in_family: dict[str, int] = {}
+        order: list[tuple[int, int, str]] = []
+        for address, (row, quote) in sorted(usable.items(), key=lambda item: (item[1][1].price, item[0])):
+            rank = in_family.get(row.family, 0)
+            in_family[row.family] = rank + 1
+            order.append((rank, quote.price, address))
+        ranked = [address for _, _, address in sorted(order)]
+        chosen = ranked[: self.market.trial_fanout - 1]
+        chosen.append(self._rng.choice(ranked[self.market.trial_fanout - 1 :]))
+        return {address: usable[address] for address in chosen}
+
     def _race(
         self, trace: _Trace, candidates: Mapping[str, tuple[ProviderRow, Quote]], quotes: Mapping[str, tuple[ProviderRow, Quote]],
         middle: Quote | None, pick: Callable[[Collection[Address]], tuple[ProviderRecord, ProviderRecord]],
         topic: tuple[Address, bytes], prompt: str, task_class: str,
     ) -> tuple[tuple[ProviderRecord, ProviderRecord] | None, set[Address]]:  # fmt: skip
-        """Asks every low-cost candidate at once and takes the first pair that can be made of those with an
+        """Asks every one of `candidates` at once and takes the first pair that can be made of those with an
         answer. The mid provider starts too, so that a split pair does not wait for it. Returns the pair, or
         None when everybody has replied and no pair can be made, and the providers that have an answer."""
         for row, quote in candidates.values():
@@ -614,6 +667,7 @@ class Relayer:
         if middle is not None:
             self._ask_early(trace, quotes[to_hex(middle.provider)][0], middle, topic[0], prompt, task_class)
         everyone = {quote.provider for _, quote in candidates.values()}
+        others = {quote.provider for _, quote in quotes.values()} - everyone  # quoted, but not asked here
         while True:
             waiting = {trace.early[address] for address in everyone if not trace.early[address].done()}
             replies = {a: trace.early[a].result() for a in everyone if trace.early[a] not in waiting}
@@ -621,7 +675,7 @@ class Relayer:
             self._note_no_answer(topic, [a for a, report in replies.items() if report is not None and not report.ready])
             if len(ready) >= 2:
                 try:
-                    return pick(everyone - ready), ready
+                    return pick((everyone | others) - ready), ready
                 except NotEnoughProviders:
                     pass  # of one family, or too dear together: wait for another
             if not waiting:

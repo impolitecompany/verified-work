@@ -158,6 +158,7 @@ class MarketConfig:
     local_provider_endpoints: tuple[str, ...] = ()
     flush_inline: bool = True
     reveal_window: int = 120
+    trial_fanout: int = 5  # the most low-cost providers a free trial asks; each buys its answer
     max_fee_bps: int = 200
     memory_fee_bps: int = 200  # backend "memory" only
     jobs_per_ip_per_minute: int = 20  # POST /v1/jobs, per requester address, on top of the general per-address limit
@@ -692,6 +693,7 @@ def _market_from_env(env: Mapping[str, str]) -> MarketConfig:
         local_provider_endpoints=_list(env.get("VW_MARKET_LOCAL_PROVIDER_ENDPOINTS", "")),
         flush_inline=env.get("VW_MARKET_FLUSH_INLINE", "1").strip().lower() not in ("0", "false", "no", "off"),
         reveal_window=_int(env, "VW_MARKET_REVEAL_WINDOW", 120),
+        trial_fanout=_int(env, "VW_MARKET_TRIAL_FANOUT", 5),
         max_fee_bps=_int(env, "VW_MARKET_MAX_FEE_BPS", 200),
         memory_fee_bps=_int(env, "VW_MARKET_MEMORY_FEE_BPS", 200),
         jobs_per_ip_per_minute=_int(env, "VW_MARKET_JOBS_PER_IP_PER_MINUTE", 20),

@@ -36,6 +36,7 @@ from typing import Any
 from .provider_server import ANSWER_SYSTEM_PROMPT, ModelFailure, ModelReply, bare_answer, output_tail, read_answer
 
 TEMPO_MAINNET = 4217
+TOKEN_FIELDS = ("max_tokens", "max_completion_tokens")
 TEMPO_TESTNET = 42431
 OUSD = "0x20c0000000000000000000006a37da5c996874be"
 USDC_E = "0x20c000000000000000000000b9537d11c60e8b50"
@@ -199,6 +200,7 @@ class UpstreamService:
     # can never replace the model, the messages or the token limit.
     extra: tuple[tuple[str, Any], ...] = ()
     bare_answer: bool = False  # this model may leave the ANSWER: marker out (see `bare_answer`)
+    token_field: str = "max_tokens"  # what this service calls the output limit: "max_completion_tokens" at some
 
     def __post_init__(self) -> None:
         if self.intent not in INTENTS:
@@ -207,11 +209,13 @@ class UpstreamService:
             raise ValueError("shape must be 'openai' or 'anthropic'")
         if not self.url.startswith("https://") and not self.url.startswith("http://127.0.0.1"):
             raise ValueError("an upstream service must be https")
-        if {name for name, _ in self.extra} & {"model", "messages", "max_tokens", "system", "stream"}:
+        if self.token_field not in TOKEN_FIELDS:
+            raise ValueError(f"token_field must be one of {TOKEN_FIELDS}")
+        if {name for name, _ in self.extra} & {"model", "messages", *TOKEN_FIELDS, "system", "stream"}:
             raise ValueError("extra request fields cannot set model, messages, max_tokens, system or stream")
 
     def body(self, prompt: str) -> dict[str, Any]:
-        body: dict[str, Any] = dict(self.extra) | {"model": self.model, "max_tokens": self.max_tokens}
+        body: dict[str, Any] = dict(self.extra) | {"model": self.model, self.token_field: self.max_tokens}
         messages = [{"role": "user", "content": prompt}]
         if self.system and self.shape == "anthropic":
             body["system"] = self.system
@@ -220,6 +224,7 @@ class UpstreamService:
         return body | {"messages": messages}
 
     def text_of(self, data: Any) -> str | None:
+        data = unwrapped(data)
         try:
             if self.shape == "anthropic":
                 text = "".join(part["text"] for part in data["content"] if part.get("type") == "text")
@@ -238,6 +243,7 @@ class UpstreamService:
         """Why `text_of` found no answer in this response, for the provider's log."""
         if not isinstance(data, dict):
             return "the body was not JSON"
+        data = unwrapped(data)
         try:
             if self.shape == "anthropic":
                 text = "".join(part.get("text", "") for part in data["content"] if isinstance(part, dict))
@@ -248,8 +254,16 @@ class UpstreamService:
             return f"no message in the body, keys {sorted(data)[:8]}"
 
 
+def unwrapped(data: Any) -> Any:
+    """The model's response out of a `{"success": true, "data": {...}}` envelope, which some resellers put
+    around it. Anything else is returned as it is."""
+    inner = data.get("data") if isinstance(data, dict) else None
+    return inner if isinstance(inner, dict) and not {"choices", "content"} & set(data) else data
+
+
 def usage_of(data: Any) -> str:
     """Token counts of a chat or messages response, for the provider's log ("" parts when absent)."""
+    data = unwrapped(data)
     usage = data.get("usage") if isinstance(data, dict) else None
     if not isinstance(usage, dict):
         return "no usage"
