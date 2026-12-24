@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .db import Connection, Database
@@ -18,6 +18,8 @@ from .token_vault import TokenCipher, TokenKeyError, is_sealed
 ORIGINS = ("third_party", "trial", "operator")
 POSTED_BUILT, POSTED_DONE = 2, 1
 PROVIDER_STATUSES = ("pending", "approved", "suspended")
+SIZES = ("small", "medium", "large")
+PRIVACY = ("no_retention", "attested")  # written terms; proof from the hardware. Each covers those before it.
 # queued: a settlement is waiting to be submitted. simulated: it passed simulation and is in an unsigned
 # batch an operator has yet to send. settled: the contract (or the in-memory mirror) settled it.
 # ("superseded" is in rows written before the contract had a mid rung, when a request could take two jobs.)
@@ -39,7 +41,9 @@ CREATE TABLE IF NOT EXISTS market_providers (
     registered_at BIGINT NOT NULL,
     signature TEXT NOT NULL,
     name TEXT NOT NULL DEFAULT '',
-    model TEXT NOT NULL DEFAULT ''
+    model TEXT NOT NULL DEFAULT '',
+    size TEXT NOT NULL DEFAULT '',
+    privacy TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS market_jobs (
     job_key TEXT PRIMARY KEY,
@@ -146,6 +150,13 @@ class ProviderRow:
     # Who runs it and which model, as the provider gave them. For people to read only.
     name: str = ""
     model: str = ""
+    # Labels the operator gives after checking, one of SIZES and of PRIVACY; "" is not checked. Never taken
+    # from the provider, and dropped when it registers anything new.
+    size: str = ""
+    privacy: str = ""
+
+    def with_roles(self, roles: tuple[str, ...]) -> ProviderRow:
+        return replace(self, roles=roles)
 
 
 @dataclass(frozen=True)
@@ -185,6 +196,8 @@ MIGRATIONS = (
     ("market_jobs", "request_ref", "TEXT NOT NULL DEFAULT ''"),
     ("market_providers", "name", "TEXT NOT NULL DEFAULT ''"),
     ("market_providers", "model", "TEXT NOT NULL DEFAULT ''"),
+    ("market_providers", "size", "TEXT NOT NULL DEFAULT ''"),
+    ("market_providers", "privacy", "TEXT NOT NULL DEFAULT ''"),
     # 0 when the relayer did not debit the job's key, because the job is billed by a hold (billing.py): a
     # rejected job then gives back its price or nothing, never the relayer's charge.
     ("market_jobs", "key_debited", "BIGINT NOT NULL DEFAULT 1"),
@@ -302,13 +315,15 @@ class MarketStore:
                 " signature = ?, access_token = ?, name = ?, model = ?, status = ? WHERE address = ?",
                 (*values, kept, address),
             )
+            if not unchanged:  # the labels were given to what was registered before
+                con.execute("UPDATE market_providers SET size = '', privacy = '' WHERE address = ?", (address,))
             return True
 
     def set_provider(
         self, address: str, *, status: str | None = None, kind: str | None = None, issued_at: int | None = None,
-        name: str | None = None, model: str | None = None,
+        name: str | None = None, model: str | None = None, size: str | None = None, privacy: str | None = None,
     ) -> bool:  # fmt: skip
-        """Changes a provider's status, kind, or the name and model that the market's list shows. Approving is bound to the registration that was looked
+        """Changes a provider's status, kind, labels, or the name and model that the market's list shows. Approving is bound to the registration that was looked
         at: `issued_at` must be given and must be the stored registration's, checked in the same
         statement that sets the status, so a provider that registers again while the operator decides is
         not approved for an endpoint, roles, task classes or family nobody saw. Raises
@@ -317,6 +332,10 @@ class MarketStore:
             raise ValueError(f"status must be one of {PROVIDER_STATUSES}")
         if kind is not None and kind not in ("wrapped", "independent"):
             raise ValueError("kind must be 'wrapped' or 'independent'")
+        if size and size not in SIZES:
+            raise ValueError(f"size must be one of {SIZES}, or empty")
+        if privacy and privacy not in PRIVACY:
+            raise ValueError(f"privacy must be one of {PRIVACY}, or empty")
         if status == "approved" and issued_at is None:
             raise ValueError("approving needs issued_at, the one of the registration that was reviewed (list-providers shows it)")
         with self._db.begin(True) as con:
@@ -342,13 +361,17 @@ class MarketStore:
                 con.execute("UPDATE market_providers SET name = ? WHERE address = ?", (name, address))
             if model is not None:
                 con.execute("UPDATE market_providers SET model = ? WHERE address = ?", (model, address))
+            if size is not None:
+                con.execute("UPDATE market_providers SET size = ? WHERE address = ?", (size, address))
+            if privacy is not None:
+                con.execute("UPDATE market_providers SET privacy = ? WHERE address = ?", (privacy, address))
         return True
 
     def providers(self, status: str | None = None, with_tokens: bool = True) -> list[ProviderRow]:
         """`with_tokens=False` leaves every access token empty, for listings that must not need the key."""
         sql = (
-            "SELECT address, endpoint, task_classes, roles, family, kind, status, issued_at, access_token, name, model"
-            " FROM market_providers"
+            "SELECT address, endpoint, task_classes, roles, family, kind, status, issued_at, access_token, name, model,"
+            " size, privacy FROM market_providers"
         )
         with self._db.begin(False) as con:
             rows = (
@@ -360,6 +383,7 @@ class MarketStore:
             ProviderRow(
                 str(r[0]), str(r[1]), tuple(json.loads(r[2])), tuple(json.loads(r[3])), str(r[4]), str(r[5]), str(r[6]),
                 int(r[7]), self._open(str(r[8]), str(r[0])) if with_tokens else "", str(r[9]), str(r[10]),
+                str(r[11]), str(r[12]),
             )
             for r in rows
         ]  # fmt: skip

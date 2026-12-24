@@ -17,6 +17,7 @@ from typing import Any, Protocol
 from .billing import ExecutionCost
 from .errors import ApiError
 from .pipeline import JobReport, Pipeline
+from .subset import Subset
 
 
 @dataclass
@@ -42,7 +43,7 @@ class Runner(Protocol):
         """Checks that the prompt can be run, before anything is held or queued. (prepared, task class)."""
         ...
 
-    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str) -> CheckedRun: ...
+    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str, only: Subset | None = None) -> CheckedRun: ...
 
 
 class PipelineRunner:
@@ -55,7 +56,7 @@ class PipelineRunner:
         calls = self.pipeline.begin(prompt, key_id)
         return calls, self.pipeline.task_class_for(task_class, calls.task)
 
-    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str) -> CheckedRun:
+    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str, only: Subset | None = None) -> CheckedRun:
         report: JobReport = self.pipeline.run(
             prepared, task_class=task_class, max_price=None, key_id=key_id, train=kind == "answer", meter=True
         )
@@ -80,11 +81,11 @@ class MarketRunner:
             raise ApiError(400, "unknown_task_class", "that task class is not served", allowed=list(allowed))
         return None, task_class
 
-    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str) -> CheckedRun:
+    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str, only: Subset | None = None) -> CheckedRun:
         relayer = self.runtime.relayer
         result = relayer.answer_custodial(
-            self.runtime.custodial, prompt, task_class, relayer.worst_case(task_class), key_id=key_id, origin=origin,
-            train=kind == "answer", debit=False,
+            self.runtime.custodial, prompt, task_class, relayer.worst_case(task_class, only), key_id=key_id, origin=origin,
+            train=kind == "answer", debit=False, only=only,
         )  # fmt: skip
         spent_units = 0
         settlement_ref = None

@@ -55,6 +55,7 @@ from .sessions import COOKIE as SESSION_COOKIE
 from .sessions import Sessions, add_session_routes, origin_of
 from .shadow import ShadowQueue, ShadowStore, add_shadow_routes
 from .store import DAY, MONTH, KeyRow, Store, subject_for_ip, trial_left, window_bounds
+from .subset import Subset
 from .token_vault import TokenCipher
 
 logger = logging.getLogger("vw_service")
@@ -497,7 +498,7 @@ def create_app(
         )
 
     def start_billed(
-        key: KeyRow, prompt: str, task_class: str | None, kind: str = "answer"
+        key: KeyRow, prompt: str, task_class: str | None, kind: str = "answer", only: Subset | None = None
     ) -> tuple[Hold, Callable[[], CheckedRun]]:
         """One job billed per job, before it runs: checked and held. Returns the hold and the job to run; the
         answer job that runs it keeps the hold or gives it back with the result (answer_jobs.py)."""
@@ -506,7 +507,7 @@ def create_app(
         hold = billing.hold(key, resolved, kind)
 
         def run() -> CheckedRun:
-            return job_runner.run(prepared, prompt, resolved, key.id, kind=kind, origin=origin_for(key, hold))
+            return job_runner.run(prepared, prompt, resolved, key.id, kind=kind, origin=origin_for(key, hold), only=only)
 
         return hold, run
 
