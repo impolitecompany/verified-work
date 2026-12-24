@@ -589,6 +589,7 @@ class Relayer:
                     trusted_cost=charge_for((middle or top).price, fee_bps), max_total_cost=room,
                     policy=self.policy,
                     families={q.provider: row.family for row, q in low_cost.values()} if self.market.cross_family else None,
+                    operators={q.provider: row.operator for row, q in low_cost.values() if row.operator},
                     require=keep,
                 )  # fmt: skip
 
@@ -675,21 +676,23 @@ class Relayer:
         self, candidates: Mapping[str, tuple[ProviderRow, Quote]], without: Collection[Address]
     ) -> dict[str, tuple[ProviderRow, Quote]]:
         """The low-cost providers a trial asks, at most `trial_fanout`. Asking is what costs money, so all but
-        one place go to the lowest bids, one per vendor family before a second of any, because a pair needs two
-        families. The last place goes to one of the others at random, so that every approved provider gets
+        one place go to the lowest bids, one per vendor and operator before a second of any, because a pair needs
+        two of each. The last place goes to one of the others at random, so that every approved provider gets
         asked in the end, whatever it bids."""
         usable = {a: entry for a, entry in candidates.items() if entry[1].provider not in without}
         if len(usable) < 2:
             usable = dict(candidates)
         if len(usable) <= self.market.trial_fanout:
             return usable
-        in_family: dict[str, int] = {}
-        order: list[tuple[int, int, str]] = []
-        for address, (row, quote) in sorted(usable.items(), key=lambda item: (item[1][1].price, item[0])):
-            rank = in_family.get(row.family, 0)
-            in_family[row.family] = rank + 1
-            order.append((rank, quote.price, address))
-        ranked = [address for _, _, address in sorted(order)]
+        # In rounds: each takes the lowest bids that share no vendor and no operator with one already in it.
+        left, ranked = sorted(usable, key=lambda address: (usable[address][1].price, address)), []
+        while left:
+            taken: list[str] = []
+            for address in left:
+                if all(usable[address][0].may_pair(usable[other][0], True) for other in taken):
+                    taken.append(address)
+            ranked += taken
+            left = [address for address in left if address not in taken]
         chosen = ranked[: self.market.trial_fanout - 1]
         chosen.append(self._rng.choice(ranked[self.market.trial_fanout - 1 :]))
         return {address: usable[address] for address in chosen}
@@ -717,7 +720,7 @@ class Relayer:
                 try:
                     return pick((everyone | others) - ready), ready
                 except NotEnoughProviders:
-                    pass  # of one family, or too dear together: wait for another
+                    pass  # of one vendor or operator, or too dear together: wait for another
             if not waiting:
                 return None, ready
             left = (trace.left() or 0.0) - SIGNING_SECONDS
@@ -743,6 +746,7 @@ class Relayer:
                 top_cost=charge_for(top.price, fee_bps), mid_settles=Fraction(by_mid + 1, by_mid + by_top + 2),
                 policy=self.policy, max_total_cost=max_total,
                 families={q.provider: row.family for row, q in candidates.values()} if self.market.cross_family else None,
+                operators={q.provider: row.operator for row, q in candidates.values() if row.operator},
             )  # fmt: skip
             log(
                 _LOG, "pair_scores", request_ref=trace.ref, task_class=task_class, release=self.market.release,

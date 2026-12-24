@@ -144,7 +144,7 @@ One job, no key, for the onboarding page. Body: `{"prompt": "...", "task_class":
 same number). `charged` is what a key would have been charged; nobody is.
 
 A trial asks at most `VW_MARKET_TRIAL_FANOUT` (5) low-cost providers at once and goes on with the first two
-answers that make a pair: the lowest bids from different vendors, and one other provider at random, so that
+answers that make a pair: the lowest bids from different vendors and operators, and one other provider at random, so that
 every approved provider is asked in the end. A provider that has not quoted a price within three seconds is
 left out of the job, trial or paid.
 
@@ -205,8 +205,12 @@ tasks"), 422 `max_price_too_low`, 422 `unknown_task_class`, 429 `rate_limited`, 
 | `direct` | the first two models | only operators that joined with their own key |
 | `privacy` | every model that may see the prompt, judges included | `no_retention` (written terms) or `attested` (proof from the hardware) |
 
+With or without limits, the first two answers come from two operators as well as two vendors: whoever runs both
+models could make both answers the same. Operators are told apart by the name they registered. The same name rules a
+pair out; different names do not prove separate control.
+
 A provider outside the limits is not asked for a bid and never sees the prompt. Limits that leave no two
-models from different vendors, or no trusted provider that meets `privacy`, are refused with 422 before
+models from different vendors, run by different operators, or no trusted provider that meets `privacy`, are refused with 422 before
 anything is charged. Free trials and trial credit cannot choose providers, and on a job billed at a flat price
 the first two bids, the flat fee and the settlement gas together may not exceed that price. Jobs with limits do not train provider selection. The operator sets `size` and `privacy` with `admin set-provider` after checking; a
 provider without a label does not match a limit on it, and a changed registration loses both labels.
@@ -1136,6 +1140,7 @@ recorded and its `JobSettled` event was read back from the chain. With the in-me
 | `VW_MARKET_SEND` and the sender's limits | see "Keys by role, and sending" |
 | `VW_MPP_*` | see "Paying with a stock MPP client" |
 | `VW_MPP_AUTO_REFUND` | `1`: the service sends MPP refunds itself, signed by the custodial key, which must own `VW_MPP_RECIPIENT` |
+| `VW_MARKET_RENEW_LOCK` | `1`: the service renews the custodial caller's credit lock at the contract when it has less than 15 days left, and raises the alarm below 7. Needs `VW_MPP_AUTO_REFUND=1` (same key) |
 | `VW_MPP_MIN_REFUND` | `100` base units: a smaller refund is kept as dust |
 | `VW_MPP_REFUND_DAILY_USD` | `50`: refunds sent per UTC day at most |
 | `VW_MARKET_TOKEN` | settlement token, default OUSD `0x20c0000000000000000000006a37da5c996874be` |

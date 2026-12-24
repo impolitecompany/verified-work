@@ -178,6 +178,8 @@ class MarketConfig:
     allow_mainnet: bool = False
     # Sending (off by default): the service signs with the relayer key and submits its own transactions.
     send: bool = False
+    # The custodial caller's credit lock is renewed before it runs out (credit_lock.py). Needs VW_MPP_AUTO_REFUND.
+    renew_lock: bool = False
     send_seconds: int = 10  # how often unsent batches are looked at
     fee_token: str = ""  # the stablecoin gas is paid in (a Tempo transaction); empty: a plain EIP-1559 transaction
     max_fee_per_gas: int = 0  # refuse to send above this
@@ -715,6 +717,7 @@ def _market_from_env(env: Mapping[str, str]) -> MarketConfig:
         allowed_chains=chains,
         allow_mainnet=_flag(env, "VW_MARKET_ALLOW_MAINNET"),
         send=_flag(env, "VW_MARKET_SEND"),
+        renew_lock=_flag(env, "VW_MARKET_RENEW_LOCK"),
         send_seconds=_int(env, "VW_MARKET_SEND_SECONDS", 10),
         fee_token="" if fee_token.lower() == "none" else fee_token,
         max_fee_per_gas=_int(env, "VW_MARKET_MAX_FEE_PER_GAS", 0),

@@ -39,6 +39,7 @@ from .config import (
     nano_to_usd,
     public_pricing,
 )
+from .credit_lock import CreditLock
 from .dashboard import add_dashboard_routes
 from .discovery import HOMEPAGE, PaymentInfo, install_discovery
 from .errors import ApiError, error_body
@@ -606,6 +607,14 @@ def create_app(
         # Right after the reconcile on the same timer: owed refunds, those of interrupted purchases included,
         # are sent from what the database says, so nothing is lost at a restart (mpp_refunds.py).
         answer_jobs.every_sweep(refunder.run_once)
+    if settings.market is not None and settings.market.renew_lock:
+        if refunder is None or market is None or market.custodial is None or market.rpc is None:
+            raise ConfigError("VW_MARKET_RENEW_LOCK needs the chain backend and VW_MPP_AUTO_REFUND")
+        backend, token, custodial = market.relayer.backend, market.relayer.market.token, market.custodial
+        credit_lock = CreditLock(
+            settings.market, custodial, refunder, market.rpc, lambda: backend.locked_until(token, custodial.address)
+        )  # fmt: skip
+        answer_jobs.every_sweep(credit_lock.run_once)
     if benchmark is _DEFAULT and settings.benchmark.purge_seconds > 0:
         # Retention must hold on an idle service too: expired reports go on a timer, like the market's watcher.
         app.state.benchmarks.watch_in_thread(settings.benchmark.purge_seconds)

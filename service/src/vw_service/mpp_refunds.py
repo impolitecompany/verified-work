@@ -38,7 +38,8 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -134,13 +135,21 @@ class Refunder:
     def run_once(self) -> dict[str, Any]:
         """Looks at the refund in flight, then sends the next one owed. A second caller, in this process or
         another, gets `{"busy": True}`."""
+        with self.exclusive() as free:
+            return self._pass() if free else {"busy": True}
+
+    @contextmanager
+    def exclusive(self) -> Iterator[bool]:
+        """Whether this process may send with the key now; nobody else does until the block ends."""
         if not self._local.acquire(blocking=False):
-            return {"busy": True}
+            yield False
+            return
         try:
             if not self._lease():
-                return {"busy": True}
+                yield False
+                return
             try:
-                return self._pass()
+                yield True
             finally:
                 self._release()
         finally:
