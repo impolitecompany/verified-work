@@ -475,3 +475,44 @@ def test_mpp_payments_replay_sends_and_benchmark_tokens_on_both_engines(open_any
     sends.release("one")
     clock.time += 86_400
     assert sends.halted() is None and sends.spent_today() == 0 and SendLedger(open_any().database, clock).lease("two")
+
+
+def test_two_copies_share_one_database_on_both_engines(open_any: StoreFactory) -> None:
+    """What a deployment without downtime relies on: heartbeats, leases, whose work is orphaned, fair refunds."""
+    from vw_service.benchmarks import BenchmarkStore
+    from vw_service.instances import DEAD_SECONDS, Instances
+    from vw_service.mpp_gateway import EMPTY_REQUEST, PaymentLedger
+    from vw_service.shadow import ShadowStore
+
+    clock = Clock()
+    stores = [open_any(clock), open_any(clock)]
+    old, new = (Instances(store.database, store.now) for store in stores)
+    assert old.lease("flush", 30) and not new.lease("flush", 30)
+    old.release("flush")
+    assert new.lease("flush", 30)
+
+    runs = [BenchmarkStore(s.database, s.now, None, 7, instances=i) for s, i in zip(stores, (old, new), strict=True)]
+    first, second = runs[0].create(1, 5, 9), runs[1].create(1, 5, 9)
+    assert first and second and runs[0].may_start(first) and not runs[1].may_start(second)
+    assert runs[1].fail_interrupted() == 0
+    ShadowStore(stores[1], None, 7, instances=new).fail_interrupted()
+    clock.time += DEAD_SECONDS + 1  # the old copy is gone, the new one goes on
+    new.beat()
+    assert runs[1].fail_interrupted() == 1 and runs[1].may_start(second)
+    row = runs[1].get(first)
+    assert row is not None and row.status == "failed"
+
+    ledger = PaymentLedger(stores[0].database, stores[0].now)
+    claim = {"challenge_id": "c", "product": "answer", "amount": 4_000, "currency": "0x" + "20" * 20, "chain_id": 4217}
+
+    def owed(tag: int, payer: str, reason: str) -> str:
+        paid = ledger.claim(reference="0x" + f"{tag:064x}", payer=payer, **claim)
+        assert paid is not None
+        ledger.owe_refund(paid.payment_id, reason)
+        return str(paid.payment_id)
+
+    empty, real, other = owed(1, "0xaa", EMPTY_REQUEST), owed(2, "0xaa", "no answer"), owed(3, "0xbb", "no answer")
+    assert [r.payment_id for r in ledger.refunds_due()][-1] == empty
+    assert ledger.refund_signed(real, net=3_000, gas=1_000, nonce=1, raw="0x", tx_hash="0x01")
+    assert [r.payment_id for r in ledger.refunds_due(since=0, payer_cap=3_000)] == [other]
+    assert ledger.refunded_since(0, payer="0xaa") == 3_000 and ledger.refunded_since(0, EMPTY_REQUEST, "0xaa") == 0

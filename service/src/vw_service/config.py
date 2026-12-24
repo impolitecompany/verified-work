@@ -27,6 +27,7 @@ MODES = ("recorded", "live", "market")
 MARKET_BACKENDS = ("chain", "memory")
 OUSD = "0x20c0000000000000000000006a37da5c996874be"  # Tempo mainnet and testnet, 6 decimals
 PAIRINGS = ("agreement", "spec")
+EDGE_KEY_ENV = "VW_EDGE_SECRET"  # shared with the CDN, see Settings.edge_required
 TASK_CLASS_PATTERN = r"^[a-z0-9][a-z0-9_.-]{0,31}$"
 
 
@@ -465,6 +466,9 @@ class Settings:
     trusted_proxy_hops: int = 1
     # Header in which the gateway puts the caller's address, replacing anything the client sent. Empty: not used.
     client_ip_header: str = ""
+    # A CDN in front of those proxies adds this secret in X-Edge-Secret: a request with it came through one more
+    # trusted hop (EDGE_KEY_ENV). `edge_required` refuses every other request, once nothing calls the proxy behind the CDN directly.
+    edge_required: bool = False
     # Which low-cost model stands for "one low-cost model alone" in evaluations. None: first of the pool.
     baseline_low_cost_model: str | None = None
     # Recorded mode only: which recorded models form the low-cost pool. Empty: the client replay's pool of five.
@@ -582,6 +586,7 @@ class Settings:
             behind_proxy=_flag(env, "VW_BEHIND_PROXY"),
             trusted_proxy_hops=_int(env, "VW_TRUSTED_PROXY_HOPS", cls.trusted_proxy_hops),
             client_ip_header=env.get("VW_CLIENT_IP_HEADER", "").strip(),
+            edge_required=_flag(env, "VW_EDGE_REQUIRED"),
             baseline_low_cost_model=env.get("VW_BASELINE_LOW_COST_MODEL") or None,
             recorded_low_cost_models=_list(env.get("VW_RECORDED_LOW_COST_MODELS", "")),
             live=_live_from_env(env) if mode == "live" else None,

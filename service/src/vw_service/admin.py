@@ -297,11 +297,17 @@ def market_command(args: argparse.Namespace, store: Store) -> int:
             return 2
         print(json.dumps(found_batch[0]["transaction"], indent=1))
     else:
+        from .billing import Billing
+        from .mailer import NullMailer
         from .market_api import build_market, confirm_batch
 
         try:
-            runtime = build_market(Settings.from_env(os.environ), store)
+            market_env = Settings.from_env(os.environ)
+            runtime = build_market(market_env, store)
             if args.command == "flush":
+                # As in the service: a job it rejects gives back its price, now or when the price is recorded.
+                biller = Billing(market_env.billing, market_env.signup, store, NullMailer())
+                runtime.relayer.refund_hook = biller.refund_rejected_in
                 print(json.dumps(runtime.relayer.flush()))
             else:
                 print(json.dumps(confirm_batch(runtime, args.id, args.tx)))

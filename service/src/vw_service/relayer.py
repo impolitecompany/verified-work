@@ -312,6 +312,10 @@ class Relayer:
         self._clock = clock or backend.now
         self._lock = threading.Lock()  # selection and admission
         self._flush_lock = threading.Lock()  # one flush at a time in this process
+        # Set by the app: one flush at a time across processes, while a deployment runs two copies. Two would do
+        # no harm to the money (every step is taken once, from the job's status) but would build a batch twice.
+        self.flush_lease: Callable[[], bool] | None = None
+        self.flush_release: Callable[[], None] | None = None
         # Admitted requests whose jobs are not in the database yet: their budgets count against the
         # caller's credit, and their job keys cannot be admitted a second time. Guarded by `_lock`.
         self._admitted_budget: dict[Address, int] = {}
@@ -1075,18 +1079,20 @@ class Relayer:
         custody: str,
         key_id: int | None = None,
         channel_id: str | None = None,
+        key_debited: bool = True,
     ) -> MarketResult:
         """Runs a request: one signed authorization, one job, one settlement."""
         with _timed("admit"):
             rows = self.admit(prompt, task_class, auth, signature)
         try:
-            return self._run(rows, prompt, task_class, auth, signature, origin, custody, key_id, channel_id)
+            return self._run(rows, prompt, task_class, auth, signature, origin, custody, key_id, channel_id, key_debited)
         finally:
             self._release(auth)
 
     def _run(
         self, rows: Mapping[str, ProviderRow], prompt: str, task_class: str, auth: JobAuthorization,
         signature: bytes, origin: str, custody: str, key_id: int | None, channel_id: str | None,
+        key_debited: bool,
     ) -> MarketResult:  # fmt: skip
         receipt_id = "rcpt_" + secrets.token_urlsafe(16)
         trace = _trace()
@@ -1108,7 +1114,7 @@ class Relayer:
             fee=event.fee if event else 0, not_before=attempt.not_before,
             settlement=attempt.settlement.to_json() if attempt.settlement else None, channel_id=channel_id,
             reason=attempt.reason or None, settle_by=attempt.settle_by, release=self.market.release,
-            request_ref=trace.ref if trace is not None else "",
+            request_ref=trace.ref if trace is not None else "", key_debited=key_debited,
         )  # fmt: skip
         for provider, details in attempt.upstream.items():
             try:
@@ -1250,7 +1256,9 @@ class Relayer:
                 proposal = self.propose(signer.address, prompt, task_class, budget, exclude=failed)
                 auth = proposal.authorization
                 signature = signer.sign_digest(self.domain.digest(auth.job_key()))
-                result = self.run(prompt, task_class, auth, signature, origin=origin, custody="custodial", key_id=key_id)
+                result = self.run(
+                    prompt, task_class, auth, signature, origin=origin, custody="custodial", key_id=key_id, key_debited=debit
+                )
                 attempts.append(result.receipt_id)
                 if result.settlement_status != "abandoned":
                     break
@@ -1374,11 +1382,17 @@ class Relayer:
         wait as `simulated` until the operator records the transaction hash (`confirm`).
         """
         with self._flush_lock:
-            result = self._flush(limit)
-            result["posted"] = self.watch()
-            stranded = self._refund_stranded()
-            if stranded:
-                result["rejected"] = result.get("rejected", 0) + stranded
+            if self.flush_lease is not None and not self.flush_lease():
+                return {"submitted": 0, "settled": 0, "rejected": 0, "batch": None, "posted": [], "busy": True}
+            try:
+                result = self._flush(limit)
+                result["posted"] = self.watch()
+                stranded = self._refund_stranded()
+                if stranded:
+                    result["rejected"] = result.get("rejected", 0) + stranded
+            finally:
+                if self.flush_release is not None:
+                    self.flush_release()
         return result
 
     def _refund_stranded(self) -> int:
@@ -1671,6 +1685,11 @@ class Relayer:
         def refund(con: Connection, job: QueuedJob) -> None:
             if self.refund_hook is not None and self.refund_hook(con, job.receipt_id):
                 return  # billed per job: the price comes back (billing.py)
+            if not self.db.key_debited_in(con, job.job_key):
+                # No price is recorded: the request is still running, and whoever records the price gives it back;
+                # or a sweep ended the job and gave its hold back, and nobody ever will.
+                self.db.owe_price_in(con, job.job_key)
+                return
             debited = job.charged - job.absorbed  # what the key paid for this job
             if job.key_id is not None and debited > 0:
                 self.store.credit_in(con, job.key_id, debited, f"refund:{job.receipt_id}")

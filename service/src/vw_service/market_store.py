@@ -77,7 +77,9 @@ CREATE TABLE IF NOT EXISTS market_jobs (
     reason TEXT,
     settled_at BIGINT,
     release_tag TEXT NOT NULL DEFAULT '',
-    request_ref TEXT NOT NULL DEFAULT ''
+    request_ref TEXT NOT NULL DEFAULT '',
+    key_debited BIGINT NOT NULL DEFAULT 1,
+    price_due BIGINT NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS market_jobs_status ON market_jobs(status, not_before);
 CREATE INDEX IF NOT EXISTS market_jobs_receipt ON market_jobs(receipt_id);
@@ -183,6 +185,12 @@ MIGRATIONS = (
     ("market_jobs", "request_ref", "TEXT NOT NULL DEFAULT ''"),
     ("market_providers", "name", "TEXT NOT NULL DEFAULT ''"),
     ("market_providers", "model", "TEXT NOT NULL DEFAULT ''"),
+    # 0 when the relayer did not debit the job's key, because the job is billed by a hold (billing.py): a
+    # rejected job then gives back its price or nothing, never the relayer's charge.
+    ("market_jobs", "key_debited", "BIGINT NOT NULL DEFAULT 1"),
+    # 1 when such a job was rejected, refundably, before its price was recorded (a flush inside the request):
+    # whoever records the price then gives it back in the same transaction (`Billing.record_in`).
+    ("market_jobs", "price_due", "BIGINT NOT NULL DEFAULT 0"),
 )
 
 
@@ -365,6 +373,7 @@ class MarketStore:
         paid: tuple[int, int, int, int] = (0, 0, 0, 0), fee: int = 0,
         not_before: int = 0, settlement: dict[str, Any] | None = None, channel_id: str | None = None,
         reason: str | None = None, position: int = 0, settle_by: int = 0, release: str = "", request_ref: str = "",
+        key_debited: bool = True,
     ) -> None:  # fmt: skip
         """`paid` is what providers A, B, mid and trusted are paid; `mid` is '' for a job without a mid rung."""
         if decided_by is not None and decided_by not in DECIDERS:
@@ -378,16 +387,29 @@ class MarketStore:
                 "INSERT INTO market_jobs (job_key, receipt_id, position, created_at, origin, custody, key_id, caller, task_class,"
                 " provider_a, provider_b, mid, trusted, status, outcome, decided_by, agreed, paid_a, paid_b, paid_mid,"
                 " paid_trusted, fee, charged, budget, expiry, not_before, settle_by, settlement, channel_id, reason,"
-                " release_tag, request_ref)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " release_tag, request_ref, key_debited)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     job_key, receipt_id, position, self.now(), origin, custody, key_id, caller, task_class, provider_a,
                     provider_b, mid, trusted, status, outcome, decided_by, int(agreed), *paid, fee, sum(paid) + fee,
                     budget, expiry,
                     not_before, settle_by, None if settlement is None else json.dumps(settlement), channel_id, reason,
-                    release, request_ref,
+                    release, request_ref, int(key_debited),
                 ),
             )  # fmt: skip
+
+    @staticmethod
+    def key_debited_in(con: Connection, job_key: str) -> bool:
+        row = con.execute("SELECT key_debited FROM market_jobs WHERE job_key = ?", (job_key,)).fetchone()
+        return row is not None and bool(row[0])
+
+    @staticmethod
+    def owe_price_in(con: Connection, job_key: str) -> None:
+        con.execute("UPDATE market_jobs SET price_due = 1 WHERE job_key = ?", (job_key,))
+
+    @staticmethod
+    def price_due_in(con: Connection, receipt_id: str) -> bool:
+        return con.execute("SELECT 1 FROM market_jobs WHERE receipt_id = ? AND price_due = 1", (receipt_id,)).fetchone() is not None
 
     def add_upstream(
         self, job_key: str, provider: str, origin: str, *, service: str, intent: str, amount: int, currency: str,

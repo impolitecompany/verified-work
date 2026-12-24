@@ -26,6 +26,7 @@ import logging
 import os
 import secrets
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,6 +55,7 @@ from vw_client.benchmark_report import render_html, render_markdown
 from .config import BenchmarkSettings, ConfigError, micro_to_usd_str
 from .db import Database, add_missing_columns
 from .errors import ApiError
+from .instances import ORPHANED, Instances
 from .logs import log
 from .mpp_gateway import MppGateway, Paid, failed_after_payment
 from .store import DAY, KeyRow
@@ -82,6 +84,7 @@ CREATE TABLE IF NOT EXISTS benchmarks (
     access_hash TEXT
 )
 """
+OTHER_RUN_POLL_SECONDS = 5
 MIGRATIONS = (
     # 1: a free run (price 0), counted against the account's free runs and the daily ceiling of free runs.
     ("benchmarks", "free", "BIGINT NOT NULL DEFAULT 0"),
@@ -90,6 +93,10 @@ MIGRATIONS = (
     # When the run actually stopped spending. Until then a free run counts against the daily ceiling at its
     # whole budget, whatever its status says (a run deleted mid-way keeps spending until it notices).
     ("benchmarks", "stopped_at", "BIGINT"),
+    # The process running it (instances.py).
+    ("benchmarks", "owner", "TEXT"),
+    # When it began to use the payment channels: from here to `stopped_at` it may be spending.
+    ("benchmarks", "started_at", "BIGINT"),
 )
 
 
@@ -136,10 +143,13 @@ class BenchmarkRow:
 
 class BenchmarkStore:
     def __init__(
-        self, database: Database, clock: Callable[[], int], cipher: TokenCipher | None, retention_days: int, fresh: bool = True
-    ) -> None:
+        self, database: Database, clock: Callable[[], int], cipher: TokenCipher | None, retention_days: int, fresh: bool = True,
+        instances: Instances | None = None,
+    ) -> None:  # fmt: skip
         """`fresh` is for the process that runs benchmarks: it marks runs a restart interrupted as failed.
-        The admin CLI passes False, since a run may be under way in the service."""
+        The admin CLI passes False, since a run may be under way in the service. With `instances`, only runs
+        whose process is gone are taken as interrupted; without, all open ones."""
+        self._instances = instances
         self._db, self._now, self._cipher, self._retention = database, clock, cipher, retention_days
         with self._db.begin(True) as con:
             con.execute(SCHEMA)
@@ -155,20 +165,50 @@ class BenchmarkStore:
                 con.execute(
                     "UPDATE benchmarks SET stopped_at = COALESCE(finished_at, created_at) WHERE status NOT IN ('queued', 'running')"
                 )
-            if fresh:
-                # A run does not survive a restart: the examples were only in memory, and the process that spent
-                # for it is gone. What it spent after its last progress report is unknown, so it counts at the
-                # larger of that report and its whole budget.
-                now = self._now()
-                con.execute(
-                    "UPDATE benchmarks SET status = CASE WHEN status = 'deleted' THEN 'deleted' ELSE 'failed' END,"
-                    " error = CASE WHEN status = 'deleted' THEN error ELSE 'interrupted by a restart' END,"
-                    " finished_at = COALESCE(finished_at, ?), stopped_at = ?,"
-                    " spent_nano = CASE WHEN ceiling_nano > spent_nano THEN ceiling_nano ELSE spent_nano END"
-                    " WHERE stopped_at IS NULL",
-                    (now, now),
-                )
+        if fresh:
+            self.fail_interrupted()
         self.purge()
+
+    def fail_interrupted(self) -> int:
+        """A run does not survive its process: the examples were only in memory. What it spent after its last
+        progress report is unknown, so it counts at the larger of that report and its whole budget."""
+        now = self._now()
+        orphaned, cutoff = ("", ()) if self._instances is None else (f" AND {ORPHANED}", (self._instances.cutoff(),))
+        with self._db.begin(True) as con:
+            return int(con.execute(
+                "UPDATE benchmarks SET status = CASE WHEN status = 'deleted' THEN 'deleted' ELSE 'failed' END,"
+                " error = CASE WHEN status = 'deleted' THEN error ELSE 'interrupted by a restart' END,"
+                " finished_at = COALESCE(finished_at, ?), stopped_at = ?,"
+                " spent_nano = CASE WHEN ceiling_nano > spent_nano THEN ceiling_nano ELSE spent_nano END"
+                f" WHERE stopped_at IS NULL{orphaned}",
+                (now, now, *cutoff),
+            ).rowcount)  # fmt: skip
+
+    def may_start(self, benchmark_id: str) -> bool:
+        """Marks the run as running, unless a run of another live process is under way: both would pay from the
+        same payment channels, whose state is a file only one process may write. The status does not decide: a
+        run deleted or failed meanwhile spends until it is `stopped`. Raises `BenchmarkCancelled`
+        when it was deleted while it waited."""
+        with self._db.begin(True) as con:
+            if self._instances is not None:
+                other = con.execute(
+                    "SELECT COUNT(*) FROM benchmarks WHERE started_at IS NOT NULL AND stopped_at IS NULL AND owner <> ?"
+                    f" AND NOT {ORPHANED}",
+                    (self._instances.id, self._instances.cutoff()),
+                ).fetchone()
+                if int(other[0]) > 0:
+                    return False
+            started = con.execute(
+                "UPDATE benchmarks SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'",
+                (self._now(), benchmark_id),
+            ).rowcount
+        if started != 1:
+            raise BenchmarkCancelled(benchmark_id)
+        return True
+
+    @property
+    def _owner(self) -> str | None:
+        return None if self._instances is None else self._instances.id
 
     @property
     def stored(self) -> str:
@@ -211,10 +251,10 @@ class BenchmarkStore:
                 return None
             con.execute(
                 "INSERT INTO benchmarks (id, key_id, status, examples_total, created_at, expires_at, stored, paid, paid_at,"
-                " access_hash) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
+                " access_hash, owner) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     benchmark_id, key_id, examples_total, now, now + self._retention * DAY, self.stored, int(paid),
-                    now if paid else None, access_hash,
+                    now if paid else None, access_hash, self._owner,
                 ),
             )
         return benchmark_id
@@ -249,8 +289,8 @@ class BenchmarkStore:
                 return None, "daily_cap"
             con.execute(
                 "INSERT INTO benchmarks (id, key_id, status, examples_total, created_at, expires_at, stored, paid, free,"
-                " ceiling_nano) VALUES (?, ?, 'queued', ?, ?, ?, ?, 0, 1, ?)",
-                (benchmark_id, key_id, examples_total, now, now + self._retention * DAY, self.stored, ceiling_nano),
+                " ceiling_nano, owner) VALUES (?, ?, 'queued', ?, ?, ?, ?, 0, 1, ?, ?)",
+                (benchmark_id, key_id, examples_total, now, now + self._retention * DAY, self.stored, ceiling_nano, self._owner),
             )
         return benchmark_id, ""
 
@@ -545,6 +585,8 @@ def run_benchmark(
 
     try:
         config = setup.config
+        while not store.may_start(benchmark_id):
+            time.sleep(OTHER_RUN_POLL_SECONDS)
         holder["runner"] = RunConfig(
             arms=config.arms, ceiling_nano=ceiling_nano, terms=terms, current_cost_nano=current_cost_nano, models={},
             retries=config.retries, markup_bps=config.markup_bps, min_eligible=config.min_eligible,
@@ -581,11 +623,12 @@ def add_benchmark_routes(
     require_reader: Callable[..., KeyRow | str] | None = None,
     paid_operations: dict[str, Callable[[], dict[str, Any] | None]] | None = None,
     account_keys: Callable[[int], list[int]] | None = None,
+    instances: Instances | None = None,
 ) -> Callable[[], dict[str, Any]]:
     """Registers the benchmark routes (every mode) and returns the function that describes the offer for
     `/v1/info`. `live_terms` gives (fee_bps, flat_fee_units, source) read from the settlement contract; in
     its absence the terms are the ones in the benchmark configuration."""
-    store = BenchmarkStore(database, clock, setup.cipher if setup else None, settings.retention_days)
+    store = BenchmarkStore(database, clock, setup.cipher if setup else None, settings.retention_days, instances=instances)
     app.state.benchmarks = store
     storage_off = (
         f"no report could be stored: the service has no data key ({settings.data_key_env} is not set), and a "

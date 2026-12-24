@@ -35,8 +35,9 @@ from vw_client.canonical import canonical
 from .billing import Billing, Hold
 from .checked import Runner
 from .config import ShadowSettings, usd_to_nano
-from .db import add_missing_columns, has_table
+from .db import Connection, add_missing_columns, has_table
 from .errors import ApiError
+from .instances import ORPHANED, Instances
 from .logs import log
 from .store import DAY, KeyRow, Store
 from .token_vault import TokenCipher
@@ -73,6 +74,7 @@ CREATE INDEX IF NOT EXISTS shadow_jobs_key ON shadow_jobs(key_id, created_at)
 MIGRATIONS = (
     # The billing hold of the job, so a restart that interrupts it can give the hold back.
     ("shadow_jobs", "hold_reference", "TEXT"),
+    ("shadow_jobs", "owner", "TEXT"),  # the process it is queued in (instances.py)
 )
 EXTERNAL_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
 
@@ -145,8 +147,10 @@ def _flag(value: Any) -> bool | None:
 
 
 class ShadowStore:
-    def __init__(self, store: Store, cipher: TokenCipher | None, retention_days: int, fresh: bool = True) -> None:
-        """`fresh` is for the process that runs shadow jobs; the admin CLI passes False."""
+    def __init__(self, store: Store, cipher: TokenCipher | None, retention_days: int, fresh: bool = True, instances: Instances | None = None) -> None:
+        """`fresh` is for the process that runs shadow jobs; the admin CLI passes False. With `instances`, only
+        jobs whose process is gone are taken as interrupted; without, all open ones."""
+        self._instances = instances
         self._store, self._db, self._cipher, self._retention = store, store.database, cipher, retention_days
         with self._db.begin(True) as con:
             for statement in SCHEMA.split(";"):
@@ -154,31 +158,39 @@ class ShadowStore:
                     con.execute(statement)
         add_missing_columns(self._db, MIGRATIONS)
         if fresh:
-            self._fail_interrupted()
+            self.fail_interrupted()
         self.purge()
 
-    def _fail_interrupted(self) -> None:
-        """A job does not survive a restart: its task was only in memory until it ran. Each interrupted job is
+    def fail_interrupted(self) -> None:
+        """A job does not survive its process: its task was only in memory until it ran. Each interrupted job is
         marked failed and its hold given back (the trial part as trial credit), unless the job had already
-        been billed as completed when the process stopped."""
+        been billed as completed when the process stopped. A job its owner deleted meanwhile stays deleted.
+        `finished_at` decides whether a job is open, here and in `finish`, so that each job ends once."""
         billed_table = has_table(self._db, "job_costs")
+        orphaned, cutoff = ("", ()) if self._instances is None else (f" AND {ORPHANED}", (self._instances.cutoff(),))
         with self._db.begin(True) as con:
             rows = con.execute(
-                "SELECT id, key_id, price_micro, hold_reference FROM shadow_jobs WHERE status IN ('queued', 'running')"
+                "SELECT id, key_id, price_micro, hold_reference FROM shadow_jobs WHERE finished_at IS NULL"
+                + orphaned,
+                cutoff,
             ).fetchall()
+            ended = 0
             for shadow_id, key_id, price, reference in rows:
                 billed = billed_table and reference is not None and con.execute(
                     "SELECT 1 FROM job_costs WHERE hold_reference = ?", (reference,)
                 ).fetchone() is not None  # fmt: skip
+                claimed = con.execute(
+                    "UPDATE shadow_jobs SET status = CASE WHEN status IN ('queued', 'running') THEN 'failed' ELSE status END,"
+                    " error = 'interrupted by a restart', finished_at = ?, price_micro = ? WHERE id = ? AND finished_at IS NULL",
+                    (self._store.now(), int(price) if billed else 0, shadow_id),
+                ).rowcount
+                if claimed != 1:
+                    continue
+                ended += 1
                 if reference is not None and int(price) > 0 and not billed:
                     self._store.credit_in(con, int(key_id), int(price), f"release:{reference}", source=str(reference))
-                con.execute(
-                    "UPDATE shadow_jobs SET status = 'failed', error = 'interrupted by a restart', finished_at = ?,"
-                    " price_micro = ? WHERE id = ?",
-                    (self._store.now(), int(price) if billed else 0, shadow_id),
-                )
-        if rows:
-            log(logger, "shadow_interrupted", jobs=len(rows))
+        if ended:
+            log(logger, "shadow_interrupted", jobs=ended)
 
     @property
     def can_store(self) -> bool:
@@ -205,10 +217,11 @@ class ShadowStore:
         with self._db.begin(True) as con:
             con.execute(
                 "INSERT INTO shadow_jobs (id, key_id, external_id, status, task_class, created_at, expires_at,"
-                " their_cost_nano, price_micro, sealed, hold_reference) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)",
+                " their_cost_nano, price_micro, sealed, hold_reference, owner) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     shadow_id, key_id, external_id, task_class, now, now + self._retention * DAY, their_cost_nano,
                     price, self._seal(shadow_id, content), hold_reference,
+                    None if self._instances is None else self._instances.id,
                 ),
             )  # fmt: skip
         return shadow_id
@@ -227,9 +240,12 @@ class ShadowStore:
 
     def finish(
         self, shadow_id: str, *, status: str, agree: bool | None, decided_by: str, receipt_id: str | None,
-        settlement_ref: str | None, price: int, cost_nano: int, our_answer: str | None, error: str | None = None,
-    ) -> None:  # fmt: skip
-        """Stores the outcome. A job deleted or expired while it ran keeps no content."""
+        settlement_ref: str | None, price: int, cost_nano: int, our_answer: str | None,
+        bill: Callable[[Connection], None], error: str | None = None,
+    ) -> bool:  # fmt: skip
+        """Stores the outcome and, in the same transaction, keeps or gives back the hold (`bill`). A job deleted
+        or expired while it ran keeps no content. False, with nothing stored or billed, when a sweep had already
+        ended the job: its hold was given back then."""
         row = self.get(shadow_id)
         content = row.content if row is not None else None
         sealed = None
@@ -237,16 +253,21 @@ class ShadowStore:
             content["our_answer"] = our_answer
             sealed = self._seal(shadow_id, content)
         with self._db.begin(True) as con:
-            con.execute(
+            claimed = con.execute(
                 "UPDATE shadow_jobs SET status = CASE WHEN status IN ('queued', 'running') THEN ? ELSE status END,"
                 " finished_at = ?, agree = ?, decided_by = ?, receipt_id = ?, settlement_ref = ?, price_micro = ?,"
                 " cost_nano = ?, error = ?, sealed = CASE WHEN sealed IS NULL OR expires_at <= ? THEN NULL ELSE ? END"
-                " WHERE id = ?",
+                " WHERE id = ? AND finished_at IS NULL",
                 (
                     status, self._store.now(), None if agree is None else int(agree), decided_by, receipt_id,
                     settlement_ref, price, cost_nano, error, self._store.now(), sealed, shadow_id,
                 ),
-            )  # fmt: skip
+            ).rowcount  # fmt: skip
+            if claimed == 1:
+                bill(con)
+        if claimed != 1:
+            log(logger, "shadow_late", shadow_id=shadow_id)
+        return claimed == 1
 
     def label(self, shadow_id: str, label: str) -> ShadowRow:
         row = self.get(shadow_id)
@@ -455,25 +476,30 @@ def add_shadow_routes(
         try:
             run = runner_for().run(prepared, task, task_class, key.id, kind="shadow", origin=origin_for(key, hold))
         except Exception as error:  # noqa: BLE001 - a background job must always leave a final status
-            billing.release(hold)
             code = error.code if isinstance(error, ApiError) else type(error).__name__
             shadows.finish(
                 shadow_id, status="failed", agree=None, decided_by="nobody", receipt_id=None, settlement_ref=None,
-                price=0, cost_nano=0, our_answer=None, error=code,
+                price=0, cost_nano=0, our_answer=None, error=code, bill=lambda con: billing.release_in(con, hold),
             )  # fmt: skip
             log(logger, "shadow_failed", shadow_id=shadow_id, key_id=key.id, error=code)
             return
-        if run.completed:
-            billing.record(hold, run.receipt_id, run.decided_by, run.cost)
-            price = hold.price
-        else:
-            billing.release(hold)
-            price = 0
+
+        def bill(con: Connection) -> None:
+            if run.completed:
+                billing.record_in(con, hold, run.receipt_id, run.decided_by, run.cost)
+            else:
+                billing.release_in(con, hold)
+
         agree = scorer(scoring)(run.answer, their_answer) if run.completed else False
-        shadows.finish(
+        stored = shadows.finish(
             shadow_id, status="done", agree=agree, decided_by=run.decided_by, receipt_id=run.receipt_id,
-            settlement_ref=run.cost.settlement_ref, price=price, cost_nano=run.cost.total_nano, our_answer=run.answer,
+            settlement_ref=run.cost.settlement_ref, price=hold.price if run.completed else 0,
+            cost_nano=run.cost.total_nano, our_answer=run.answer, bill=bill,
         )  # fmt: skip
+        if not stored:
+            return
+        if run.completed:
+            billing.recorded(hold, run.receipt_id, run.cost)
         log(logger, "shadow_done", shadow_id=shadow_id, key_id=key.id, agree=agree, decided_by=run.decided_by)
 
     @app.post("/v1/shadow", status_code=202, response_model=ShadowAcceptedOut)

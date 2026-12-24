@@ -58,6 +58,7 @@ _LOG = logging.getLogger("vw_service.refunds")
 TRANSFER = keccak256(b"transfer(address,uint256)")[:4]
 LEASE_SECONDS = 120
 EMPTY_REQUEST_SHARE = 10  # refunds of payments for empty requests use at most this fraction of the daily cap
+PAYER_SHARE = 2  # a payer who was sent this fraction of the daily cap waits for the next day
 MAX_PER_PASS = 20  # refunds sent one after another in a pass, each confirmed before the next is signed
 DROP_AFTER_SECONDS = 600  # a refund whose nonce was used is taken as dropped only this long after it was sent
 STATE = """CREATE TABLE IF NOT EXISTS mpp_refund_state (
@@ -162,7 +163,10 @@ class Refunder:
         if self.ledger.refunds_sending():
             return summary | {"stopped": "a refund is in flight"}
         day_start = int(self._now()) // 86400 * 86400
-        for row in self.ledger.refunds_due(MAX_PER_PASS):
+        payer_cap = self.settings.refund_daily_cap // PAYER_SHARE
+        for row in self.ledger.refunds_due(MAX_PER_PASS, since=day_start, payer_cap=payer_cap):
+            if self.ledger.refunded_since(day_start, payer=row.payer) >= payer_cap:
+                continue  # reached within this pass
             if row.refund_reason == EMPTY_REQUEST:
                 share = self.settings.refund_daily_cap // EMPTY_REQUEST_SHARE
                 if self.ledger.refunded_since(day_start, EMPTY_REQUEST) + row.refund_due > share:

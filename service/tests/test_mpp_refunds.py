@@ -295,6 +295,32 @@ def test_refunds_of_empty_requests_cannot_use_up_the_cap_of_real_purchases(tmp_p
         assert [payment(shop, payment_id)["refund"]["status"] for payment_id in nothing].count("owed") == 0
 
 
+def test_one_payer_cannot_use_up_the_daily_refunds_of_the_others(tmp_path: Path) -> None:
+    for shop in refund_shop(tmp_path, refund_daily_cap=100_000):
+        ledger, other = shop.gateway.ledger, "0x" + "77" * 20
+
+        def owed(tag: int, payer: str, ledger: Any = ledger) -> str:
+            row = ledger.claim(reference="0x" + f"{tag:064x}", challenge_id=str(tag), product="answer", payer=payer,
+                               amount=20_000, currency=OUSD, chain_id=CHAIN)  # fmt: skip
+            assert row is not None
+            ledger.owe_refund(row.payment_id, "the job ended with no answer")
+            return str(row.payment_id)
+
+        shop.node.mint(OUSD, shop.recipient, 1_000_000)
+        flood = [owed(tag, shop.payer) for tag in range(1, 7)]
+        shop.world.clock.advance(1)
+        late = owed(99, other)
+        for _ in range(10):
+            shop.refunder.run_once()
+        assert payment(shop, late)["refund"]["status"] == "sent"
+        states = [payment(shop, one)["refund"]["status"] for one in flood]
+        assert "sent" in states and "owed" in states
+        shop.world.clock.advance(86_400)
+        for _ in range(10):
+            shop.refunder.run_once()
+        assert [payment(shop, one)["refund"]["status"] for one in flood].count("sent") > states.count("sent")
+
+
 def test_automatic_refunds_refuse_to_start_unless_the_custodial_key_owns_the_recipient(tmp_path: Path) -> None:
     for shop in refund_shop(tmp_path):
         other = dataclasses.replace(shop.gateway.settings, recipient="0x" + "5e" * 20)
