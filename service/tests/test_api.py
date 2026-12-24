@@ -185,6 +185,17 @@ def test_forwarded_for_is_trusted_only_behind_a_proxy(make_service: MakeService,
     assert (first.status_code, other.status_code, again.status_code) == (200, 200, 429)
 
 
+def test_client_ip_header_names_the_caller(make_service: MakeService) -> None:
+    service = make_service(trial_runs_per_ip_per_month=1, behind_proxy=True, client_ip_header="x-client-ip")
+    service.providers.script("q", "x", "x")
+
+    def run(address: str, forwarded: str = "9.9.9.9") -> int:
+        headers = {"X-Client-Ip": address, "X-Forwarded-For": forwarded}
+        return int(service.client.post("/v1/try", json={"prompt": "q"}, headers=headers).status_code)
+
+    assert (run("1.1.1.1"), run("2.2.2.2"), run("2.2.2.2", "8.8.8.8")) == (200, 200, 429)
+
+
 def test_rate_limits_by_ip_and_by_key(make_service: MakeService, tmp_path: Path) -> None:
     by_ip = make_service(rate_per_ip_per_minute=3)
     assert [by_ip.client.get("/v1/info").status_code for _ in range(4)] == [200, 200, 200, 429]

@@ -277,7 +277,7 @@ address that leads to your machine, and [uv](https://docs.astral.sh/uv/). Your m
 must let you sell its answers.
 
 ```
-uv tool install "vw-client[market,mpp] @ https://github.com/impolitecompany/verified-work/archive/refs/heads/main.zip#subdirectory=client"
+uv tool install --python 3.13 "vw-client[market,mpp] @ https://github.com/impolitecompany/verified-work/archive/refs/heads/main.zip#subdirectory=client"
 
 vw-provider init --model qwen2.5:3b --family qwen --base-url http://127.0.0.1:11434/v1 \
                  --price-usd 0.0005 --public-endpoint https://provider.example.com

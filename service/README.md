@@ -490,6 +490,7 @@ writes to the environment.
 | `VW_CORS_ORIGINS` | none | comma-separated frontend origins allowed to call from a browser, with credentials |
 | `VW_BEHIND_PROXY` | off | trust `X-Forwarded-For`; only set when a proxy you run always sets it |
 | `VW_TRUSTED_PROXY_HOPS` | `1` | how many proxies append to `X-Forwarded-For`; the address that many from the right is used |
+| `VW_CLIENT_IP_HEADER` | off | a header in which the gateway puts the caller's address, for gateways that do not append to `X-Forwarded-For` (AWS HTTP APIs with a private integration). Used before `X-Forwarded-For`. Set it only when the gateway overwrites the header, or a client can choose its own address |
 | `VW_DEV_MODE` | off | development only: allows `VW_MAILER=log` |
 | `VW_PUBLIC_URL` | `http://127.0.0.1:8000` | the service's own URL: base of links in emails without a frontend, and an allowed origin |
 | `VW_FRONTEND_URL` | none | the web frontend's URL: links in emails open it, and it is an allowed origin |
