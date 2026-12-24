@@ -129,8 +129,7 @@ def provider_config(common: Mapping[str, Any], entry: Mapping[str, Any], directo
         config["access"]["request_extra"] = extra
     if url:
         config["access"]["url"] = url
-    if entry.get("token_field"):
-        config["access"]["token_field"] = entry["token_field"]
+    config["access"] |= {key: entry[key] for key in ("token_field", "nonce_header") if entry.get(key)}
     if "bare_answer" in entry:  # this model may leave the ANSWER: marker out
         config["access"]["bare_answer"] = entry["bare_answer"]
     return config

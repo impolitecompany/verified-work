@@ -328,6 +328,10 @@ class Relayer:
         self._unsigned: dict[Address, list[int]] = {}  # caller -> times of prepared proposals not yet signed
         self._requests_seen: dict[bytes, int] = {}  # digest of a signed proposal request -> its issuedAt
         self._quote_seen: dict[tuple[str, str], int] = {}
+        # Quote requests still out, at most one per provider and class however many jobs ask meanwhile: one that
+        # never ends holds one worker, not all of them.
+        self._quote_asks: dict[tuple[str, str], Future[Quote | None]] = {}
+        self._quote_asks_lock = threading.Lock()
         self._quote_missed: dict[tuple[str, str], int] = {}  # when a low-cost provider last failed to quote
         self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="relayer")
         self._quote_pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="relayer-quote")
@@ -444,6 +448,14 @@ class Relayer:
         self._quote_seen[key] = now
         return quote
 
+    def _ask_quote(self, row: ProviderRow, task_class: str) -> Future[Quote | None]:
+        key = (row.address, task_class)
+        with self._quote_asks_lock:
+            out = self._quote_asks.get(key)
+            if out is None or out.done():
+                out = self._quote_asks[key] = self._quote_pool.submit(self._quote, row, task_class)
+            return out
+
     def quotes(self, task_class: str) -> dict[str, tuple[ProviderRow, Quote]]:
         rows = [row for row in self.db.providers("approved") if task_class in row.task_classes]
         with _timed("quotes"):
@@ -451,7 +463,7 @@ class Relayer:
             # A low-cost provider that failed to quote is not asked again for a while: there are others. The
             # upper rungs have no stand-in, so they are asked every time.
             asked = {
-                row.address: (row, self._quote_pool.submit(self._quote, row, task_class))
+                row.address: (row, self._ask_quote(row, task_class))
                 for row in rows
                 if set(row.roles) != {"low_cost"}
                 or now >= self._quote_missed.get((row.address, task_class), -self.market.quote_cache_seconds) + self.market.quote_cache_seconds
@@ -462,8 +474,8 @@ class Relayer:
             for address, (row, future) in asked.items():
                 quote = future.result() if future.done() else None
                 if quote is None:
-                    self._quote_missed[address, task_class] = now
-                    future.cancel()
+                    if future.done() or future.running():  # one still waiting for a worker did nothing wrong
+                        self._quote_missed[address, task_class] = now
                 else:
                     self._quote_missed.pop((address, task_class), None)
                     found[address] = (row, quote)
@@ -572,11 +584,14 @@ class Relayer:
         ready: set[Address] = set()  # said yes: its answer is bought, so it stays in the pair if it can
         pair: tuple[ProviderRecord, ProviderRecord] | None = None
         racing = _trace()
+        not_raced: set[Address] = set()
         if racing is not None and racing.deadline is not None and prepare and self.market.prepare:
             with _timed("prepare"):
                 raced = self._shortlist(candidates, self._without_answer(topic))
                 pair, ready = self._race(racing, raced, quotes, middle, pick, topic, prompt, task_class)
             asked = {quote.provider for _, quote in raced.values()}
+            # A trial never goes on to buy answers beyond those it raced, whatever they came to.
+            not_raced = {quote.provider for _, quote in candidates.values()} - asked
         for _ in range(8 if pair is None else 0):
             without = self._without_answer(topic)
             tries: list[tuple[set[Address], set[Address]]] = [(without, ready), (without, set())] if ready else [(without, set())]
@@ -584,7 +599,7 @@ class Relayer:
             pair = None
             for left_out, keep in tries:
                 try:
-                    pair = pick(left_out, keep)
+                    pair = pick(left_out | not_raced, keep)
                     break
                 except NotEnoughProviders:
                     continue

@@ -614,6 +614,26 @@ def test_mpp_charge_pays_the_challenge_and_records_the_amount_and_receipt() -> N
         access.close()
 
 
+def test_a_nonce_header_is_new_for_each_call_and_the_same_on_its_paid_retry() -> None:
+    service, seen = FakeService(amount=100), []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["x-client-nonce"])
+        return service(request)
+
+    access = MppAccess(
+        upstream(nonce_header="X-Client-Nonce"), [fake_method()], SpendLedger(LIMITS, Clock()), inner=httpx.MockTransport(record)
+    )
+    try:
+        access.answer("2+2", "arith")
+        access.answer("2+2", "arith")
+        assert len(seen) == 4 and seen[0] == seen[1] != seen[2] == seen[3]
+    finally:
+        access.close()
+    with pytest.raises(ValueError, match="nonce_header"):
+        upstream(nonce_header="Authorization")
+
+
 def test_mpp_session_intent_is_chosen_per_service() -> None:
     service = FakeService(amount=450)
     access = access_for(service, LIMITS, intent="session")

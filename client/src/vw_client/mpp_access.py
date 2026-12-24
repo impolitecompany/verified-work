@@ -26,6 +26,8 @@ import asyncio
 import base64
 import json
 import os
+import re
+import secrets
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -200,6 +202,7 @@ class UpstreamService:
     # can never replace the model, the messages or the token limit.
     extra: tuple[tuple[str, Any], ...] = ()
     bare_answer: bool = False  # this model may leave the ANSWER: marker out (see `bare_answer`)
+    nonce_header: str = ""  # a header this service wants a new random value in with every request
     token_field: str = "max_tokens"  # what this service calls the output limit: "max_completion_tokens" at some
 
     def __post_init__(self) -> None:
@@ -209,6 +212,8 @@ class UpstreamService:
             raise ValueError("shape must be 'openai' or 'anthropic'")
         if not self.url.startswith("https://") and not self.url.startswith("http://127.0.0.1"):
             raise ValueError("an upstream service must be https")
+        if self.nonce_header and not re.fullmatch(r"[Xx]-[A-Za-z0-9-]{1,60}", self.nonce_header):
+            raise ValueError("nonce_header must be the name of an X- header")
         if self.token_field not in TOKEN_FIELDS:
             raise ValueError(f"token_field must be one of {TOKEN_FIELDS}")
         if {name for name, _ in self.extra} & {"model", "messages", *TOKEN_FIELDS, "system", "stream"}:
@@ -391,8 +396,10 @@ class MppAccess:
     async def _fetch(self, body: dict[str, Any]) -> Any:
         import httpx
 
+        # One value per call: the unpaid request and its paid retry carry the same.
+        headers = {self.service.nonce_header: secrets.token_hex(16)} if self.service.nonce_header else {}
         async with httpx.AsyncClient(transport=self._transport) as client:
-            return await client.post(self.service.url, json=body, timeout=self._timeout)
+            return await client.post(self.service.url, json=body, headers=headers, timeout=self._timeout)
 
     async def _send_unpaid(self, request: Any) -> Any:
         """Sends a request without payment handling: a 402 is returned, never answered."""

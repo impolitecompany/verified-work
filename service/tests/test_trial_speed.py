@@ -155,7 +155,41 @@ def test_a_provider_that_hangs_on_its_quote_does_not_hold_up_the_others(tmp_path
                 assert set(quotes) == {world.providers[n].hex for n in ("a", "b", "top")}
             assert len(calls) == 1
             world.clock.advance(31)
-            world.relayer.quotes("arith")
-            assert len(calls) == 2
+            assert len(world.relayer.quotes("arith")) == 3 and len(calls) == 2
         finally:
             gate.set()
+
+
+def test_a_quote_request_that_never_ends_is_not_started_again(tmp_path: Path) -> None:
+    prices = {"a": 100_000, "b": 110_000, "c": 120_000, "top": 4_000_000}
+    with crowd(tmp_path, prices, {n: n for n in prices}, quote_seconds=0.3) as world:
+        gate, calls, relayer = threading.Event(), [], world.relayer
+        ask = relayer._quote
+
+        def drip(row: Any, task_class: str) -> Any:  # a reply sent byte by byte: no HTTP timeout ends it
+            if row.address == world.providers["c"].hex:
+                calls.append(1)
+                gate.wait(20)
+            return ask(row, task_class)
+
+        relayer._quote = drip  # type: ignore[method-assign]
+        try:
+            for _ in range(3):
+                assert len(relayer.quotes("arith")) == 3
+            assert len(calls) == 1
+            gate.set()
+            relayer._quote_asks[world.providers["c"].hex, "arith"].result(5)
+            assert len(relayer.quotes("arith")) == 4  # and it is back once it answers
+        finally:
+            gate.set()
+
+
+def test_a_trial_whose_providers_have_no_answer_does_not_go_on_to_buy_from_the_rest(tmp_path: Path) -> None:
+    low = {f"p{i}": 100_000 + 50_000 * i for i in range(8)}
+    prices = {**low, "mid": 900_000, "top": 4_000_000}
+    with crowd(tmp_path, prices, {n: n for n in prices}, trial_fanout=3) as world:
+        for name in low:
+            world.providers[name].access.answers.clear()
+        client = TestClient(create_app(world.settings, market=MarketRuntime(world.relayer, world.caller), store=world.store))
+        client.post("/v1/try", json={"prompt": TASK, "task_class": "arith"})
+        assert sum(world.providers[n].access.calls > 0 for n in low) == 3

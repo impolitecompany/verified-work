@@ -38,6 +38,7 @@ program's installed name. The config names environment variables; it never holds
        "url": "https://...",                     the chat endpoint of a service the directory does not list;
                                                  "service" is then any name for it
        "token_field": "max_completion_tokens",   for a service that does not take "max_tokens"
+       "nonce_header": "X-...",                  a header that service wants a new random value in every time
        "quote_at_start": true}                   with no recorded 402 quote for the request, read the live one
                                                  once at start (unpaid) to seed the bid; else it starts from
                                                  per_call_max until the first paid call in any task class
@@ -241,7 +242,8 @@ def build_access(
     try:
         service = UpstreamService(
             service=name, url=url, model=model, intent=intent, max_tokens=max_tokens,
-            token_field=str(access.get("token_field", "max_tokens")), shape=shape, chain_id=int(access.get("chain_id", 4217)), currencies=tuple(c.lower() for c in currencies),
+            token_field=str(access.get("token_field", "max_tokens")),
+            nonce_header=str(access.get("nonce_header") or ""), shape=shape, chain_id=int(access.get("chain_id", 4217)), currencies=tuple(c.lower() for c in currencies),
             extra=tuple(sorted(extra.items())), bare_answer=bare,
         )  # fmt: skip
     except ValueError as error:
