@@ -1189,8 +1189,11 @@ class Relayer:
     def best_case(self, task_class: str) -> int:
         """The least an answered request in this class is charged at current quotes: the two cheapest low-cost
         quotes that may form a pair, each with the caller's half of the fee."""
-        low = [(q.price, row.family) for row, q in self.quotes(task_class).values() if "low_cost" in row.roles]
-        pairs = [[a, b] for (a, fa), (b, fb) in combinations(low, 2) if fa != fb or not self.market.cross_family]
+        low = [(q.price, row.family, row.name.lower()) for row, q in self.quotes(task_class).values() if "low_cost" in row.roles]
+        pairs = [
+            [a, b] for (a, fa, na), (b, fb, nb) in combinations(low, 2)
+            if (fa != fb or not self.market.cross_family) and (na != nb or not na)
+        ]  # fmt: skip
         if not pairs:
             raise ApiError(503, "no_pair", "no two low-cost providers can form a pair for this task class")
         return budget_for(min(pairs, key=sum), self.backend.fee_bps(), self.backend.flat_fee())
