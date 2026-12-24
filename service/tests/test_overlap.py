@@ -77,6 +77,24 @@ def test_the_cdn_adds_one_trusted_hop_only_with_its_key(tmp_path: Path, monkeypa
     assert [ask(f"{n}.1.1.1, 8.8.8.8", **{"X-Edge-Secret": "guess"}) for n in range(3)] == [200, 200, 429]
 
 
+def test_behind_the_cdn_the_visitor_is_the_one_cloudfront_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    key = "e" * 40
+    monkeypatch.setenv("VW_EDGE_SECRET", key)
+    limited = settings_at(tmp_path, behind_proxy=True, client_ip_header="x-gateway-ip", rate_per_ip_per_minute=1)
+    client = TestClient(create_app(limited, providers=None))
+
+    def ask(viewer: str, secret: str = key, gateway: str = "9.9.9.9") -> int:
+        headers = {"CloudFront-Viewer-Address": viewer, "X-Gateway-Ip": gateway, "X-Edge-Secret": secret}
+        return client.get("/v1/info", headers=headers).status_code
+
+    # The gateway names the same CDN address for everyone; each visitor still has a limit of their own.
+    assert [ask("1.1.1.1:4000"), ask("1.1.1.1:4001"), ask("2.2.2.2:4000")] == [200, 429, 200]
+    # A caller past the CDN cannot name a visitor.
+    assert [ask(f"3.3.3.{n}:1", secret="guess", gateway="8.8.8.8") for n in range(2)] == [200, 429]
+    # One IPv6 network is one visitor.
+    assert [ask("2001:db8:0:1::1:4000"), ask("2001:db8:0:1:ffff::2:4000"), ask("2001:db8:0:2::1:4000")] == [200, 429, 200]
+
+
 def test_once_the_cdn_is_required_nothing_else_is_answered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     closed = settings_at(tmp_path, edge_required=True)
     monkeypatch.delenv("VW_EDGE_SECRET", raising=False)
