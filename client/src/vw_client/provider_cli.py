@@ -35,6 +35,10 @@ program's installed name. The config names environment variables; it never holds
       {"kind": "mpp", "service": "openrouter", "model": "openai/gpt-oss-120b", "intent": "charge",
        "max_tokens": 1024, "payer_key_env": "TEMPO_PRIVATE_KEY", "root_account": null,
        "limits": {"daily_cap": 2000000, "per_call_max": 20000, "session_deposit_cap": 1000000},
+       "url": "https://...",                     the chat endpoint of a service the directory does not list;
+                                                 "service" is then any name for it
+       "token_field": "max_completion_tokens",   for a service that does not take "max_tokens"
+       "nonce_header": "X-...",                  a header that service wants a new random value in every time
        "quote_at_start": true}                   with no recorded 402 quote for the request, read the live one
                                                  once at start (unpaid) to seed the bid; else it starts from
                                                  per_call_max until the first paid call in any task class
@@ -208,17 +212,20 @@ def build_access(
         limits = SpendLimits(*caps)  # refuses anything but three positive integers
     except (TypeError, ValueError) as error:
         raise ConfigError(str(error)) from None
-    try:
-        listed = Directory.load(access.get("directory_file")).get(str(_need(access, "service")))
-    except DirectoryError as error:
-        raise ConfigError(str(error)) from None
-    shape = str(access.get("shape", "openai"))
-    endpoint = listed.endpoint("messages" if shape == "anthropic" else "chat")
-    if endpoint is None:
-        raise ConfigError(f"service {listed.id} lists no endpoint of that shape")
+    name, shape = str(_need(access, "service")), str(access.get("shape", "openai"))
     intent = str(access.get("intent", "charge"))
-    if intent not in listed.intents:
-        raise ConfigError(f"service {listed.id} does not list the {intent} intent (it lists {listed.intents})")
+    url = str(access.get("url") or "")
+    if not url:
+        try:
+            listed = Directory.load(access.get("directory_file")).get(name)
+        except DirectoryError as error:
+            raise ConfigError(str(error)) from None
+        endpoint = listed.endpoint("messages" if shape == "anthropic" else "chat")
+        if endpoint is None:
+            raise ConfigError(f"service {listed.id} lists no endpoint of that shape")
+        if intent not in listed.intents:
+            raise ConfigError(f"service {listed.id} does not list the {intent} intent (it lists {listed.intents})")
+        url = listed.url + endpoint.path
     model = str(_need(access, "model"))
     currencies = access.get("currencies", [OUSD, USDC_E])
     if (
@@ -234,8 +241,9 @@ def build_access(
         raise ConfigError("access.bare_answer must be true or false")
     try:
         service = UpstreamService(
-            service=listed.id, url=listed.url + endpoint.path, model=model, intent=intent, max_tokens=max_tokens,
-            shape=shape, chain_id=int(access.get("chain_id", 4217)), currencies=tuple(c.lower() for c in currencies),
+            service=name, url=url, model=model, intent=intent, max_tokens=max_tokens,
+            token_field=str(access.get("token_field", "max_tokens")),
+            nonce_header=str(access.get("nonce_header") or ""), shape=shape, chain_id=int(access.get("chain_id", 4217)), currencies=tuple(c.lower() for c in currencies),
             extra=tuple(sorted(extra.items())), bare_answer=bare,
         )  # fmt: skip
     except ValueError as error:
@@ -251,7 +259,7 @@ def build_access(
             methods = tempo_methods(service, limits, key_env=key_env, root_account=access.get("root_account"))
     except ValueError as error:
         raise ConfigError(str(error)) from None
-    quoted = quoted_amount(listed.id, model, max_tokens, intent)
+    quoted = quoted_amount(name, model, max_tokens, intent)
     if quoted is None and access.get("quote_at_start") is True:
         # No recorded quote: read the upstream's 402 for this request once, unpaid. Without it the bid would
         # start from the per-call limit and stay there until the first paid call in some task class.

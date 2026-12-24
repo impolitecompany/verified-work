@@ -265,6 +265,31 @@ def test_request_extra_comes_from_the_service_default_and_the_entry() -> None:
     load_runner(result)
 
 
+def test_a_service_outside_the_directory_is_named_by_its_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    lineup = json.loads(EXAMPLE.read_text())
+    lineup["providers"][1] |= {
+        "service": "elsewhere", "url": "https://models.example.com/v1/chat/completions", "intent": "charge",
+        "token_field": "max_completion_tokens",
+    }  # fmt: skip
+    warnings: list[str] = []
+    config = generate(lineup, Directory.load(), warnings.append)["providers"][1]["config"]
+    assert len(warnings) == 1 and config["access"]["quote_at_start"] is True
+    env = {"VW_PAYER_KEY": "0x" + "11" * 32}
+    monkeypatch.setenv("VW_PAYER_KEY", env["VW_PAYER_KEY"])  # pympp reads it itself
+    access, start_nano, kind = build_access(config["access"], env, quote_live=lambda service: 700)
+    assert (start_nano, kind) == (700_000, "mpp")
+    assert access.service.url == "https://models.example.com/v1/chat/completions"  # type: ignore[attr-defined]
+    body = access.service.body("2+2")  # type: ignore[attr-defined]
+    assert body["max_completion_tokens"] == 1024 and "max_tokens" not in body
+    with pytest.raises(ConfigError, match="https"):
+        build_access(config["access"] | {"url": "http://models.example.com/chat"}, env)
+    with pytest.raises(ConfigError, match="token_field"):
+        build_access(config["access"] | {"token_field": "model"}, env)
+    lineup["providers"][1]["service"] = "openrouter"
+    with pytest.raises(ConfigError, match="leave out the url"):
+        generate(lineup, Directory.load(), lambda _: None)
+
+
 def test_the_lineup_generator_refuses_what_the_directory_or_the_quotes_rule_out() -> None:
     lineup = json.loads(EXAMPLE.read_text())
     directory = Directory.load()
