@@ -9,11 +9,12 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from decimal import Decimal
+from typing import Annotated, Any, Literal, Self
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from vw_client.caller import SETTLEMENT_LOOKBACK_BLOCKS, find_settlement
 from vw_client.canonical import keccak256
 from vw_client.provider_protocol import PROTOCOL, JobRequest, Registration
@@ -42,6 +43,7 @@ from .answer_jobs import AnswerJobs, Outcome, outcome_of
 from .config import TASK_CLASS_PATTERN, ConfigError, MarketConfig, Settings, public_pricing
 from .discovery import PaymentInfo
 from .errors import ApiError
+from .evidence import Checks
 from .logs import log
 from .market_store import MarketStore
 from .mpp_gateway import EMPTY_REQUEST, MppGateway, Paid, failed_after_payment, refund_notice
@@ -206,6 +208,28 @@ def subset_of(limits: ProviderLimits | None) -> Subset | None:
     return None if found == Subset() else found
 
 
+class AnswerChecks(BaseModel):
+    """Rules the final answer is checked against, for the record. See evidence.py."""
+
+    model_config = ConfigDict(extra="forbid")
+    one_of: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(
+        default=[], max_length=200, description="the answers that are allowed"
+    )
+    minimum: Decimal | None = Field(default=None, max_digits=40, decimal_places=20, description="the answer is a number, at least this")
+    maximum: Decimal | None = Field(default=None, max_digits=40, decimal_places=20, description="the answer is a number, at most this")
+    whole: bool = Field(default=False, description="the answer is a whole number")
+
+    @model_validator(mode="after")
+    def _ordered(self) -> Self:
+        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
+            raise ValueError("minimum is above maximum")
+        return self
+
+
+def checks_of(checks: AnswerChecks | None) -> Checks | None:
+    return None if checks is None else Checks(tuple(checks.one_of), checks.minimum, checks.maximum, checks.whole)
+
+
 class MarketAnswerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     prompt: str = Field(min_length=1)
@@ -216,6 +240,9 @@ class MarketAnswerRequest(BaseModel):
     )
     voucher: VoucherIn | None = None
     providers: ProviderLimits | None = Field(default=None, description="limits on who may bid for this job")
+    checks: AnswerChecks | None = Field(
+        default=None, description="rules to check the final answer against; the result is recorded in `evidence` and changes no payment"
+    )
 
 
 class SignedRequest(BaseModel):
@@ -332,6 +359,7 @@ def add_market_routes(
             "providers": [
                 {k: line[k] for k in ("provider", "role", "answered", "matched_final", "paid")} for line in result.lines
             ],
+            "evidence": result.evidence,
             "charged": result.charged,
             "fee": result.event.fee if result.event else 0,
             "flat_fee": result.event.flat_fee if result.event else 0,
@@ -417,7 +445,7 @@ def add_market_routes(
                 budget = paid.row.amount - settlement_gas(backend.flat_fee())
                 if budget <= 0:
                     raise ApiError(503, "price_unavailable", "the escrow does not cover the settlement gas")
-                result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin=origin, only=only)
+                result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin=origin, only=only, checks=checks_of(body.checks))
             except Exception as error:  # noqa: BLE001 - whatever stopped the job, the payment was taken: say what is owed
                 code = error.code if isinstance(error, ApiError) else type(error).__name__
                 row = gateway.owe_refund(paid, f"the job could not be run ({code})")
@@ -669,7 +697,7 @@ def add_market_routes(
                 channel_id = None
                 if voucher is not None:
                     channel_id = relayer.accept_voucher(*_voucher(voucher))["channel_id"]
-                result = relayer.answer_signed(body.prompt, task_class, auth, signature, channel_id=channel_id)
+                result = relayer.answer_signed(body.prompt, task_class, auth, signature, channel_id=channel_id, checks=checks_of(body.checks))
                 origin = "operator" if auth.caller in relayer.market.operator_callers else "third_party"
                 log_job(rid, result, None, origin)
                 if result.settlement_status == "abandoned" and result.attempt.declined:
@@ -689,7 +717,7 @@ def add_market_routes(
         if custodial is None:
             raise ApiError(501, "custodial_path_off", "this service holds no caller account; sign the job yourself")
         if billed is not None and metered is not None:
-            hold, run_job = billed(key, body.prompt, task_class, only=only)
+            hold, run_job = billed(key, body.prompt, task_class, only=only, checks=checks_of(body.checks))
             shape = metered
 
             def billed_work() -> Outcome:
@@ -703,7 +731,8 @@ def add_market_routes(
         def work() -> Outcome:
             budget = body.max_price or relayer.worst_case(task_class, only)
             result = relayer.answer_custodial(
-                custodial, body.prompt, task_class, budget, key_id=key.id, origin=origin, train=True, only=only
+                custodial, body.prompt, task_class, budget, key_id=key.id, origin=origin, train=True, only=only,
+                checks=checks_of(body.checks),
             )
             log_job(rid, result, key.id, origin)
             return Outcome(200, answer_body(result, "custodial", True))
@@ -732,7 +761,7 @@ def add_market_routes(
                 trials_running[0] += budget * 1_000
             try:
                 runs_left = take_trial_runs(subject)
-                result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin="trial")
+                result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin="trial", checks=checks_of(body.checks))
                 # A trial asks more providers than it uses, and the operator pays for all of them.
                 store.spend_add(TRIAL_BUCKET, max(result.charged, result.asked_cost) * 1_000)
             except ApiError as error:

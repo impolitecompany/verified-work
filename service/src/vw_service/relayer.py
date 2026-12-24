@@ -81,6 +81,7 @@ from vw_client.settlement_backend import (
 from .config import Settings
 from .db import Connection
 from .errors import ApiError
+from .evidence import Checks, findings
 from .logs import log
 from .market_store import POSTED_BUILT, POSTED_DONE, MarketStore, ProviderRow, QueuedJob
 from .safe_http import EndpointRefused, LocalEndpoints, Resolver, guarded_client, vet
@@ -251,6 +252,7 @@ class MarketResult:
     decided_by: str = "nobody"  # low_cost | mid | trusted | nobody: the rung whose answer is the final one
     attempts: list[str] = field(default_factory=list)  # receipt ids of every attempt of the request, this one last
     asked_cost: int = 0  # a trial: what all the providers it asked early quoted, used or not
+    evidence: list[dict[str, Any]] = field(default_factory=list)  # what was checked, see evidence.py
 
 
 ENDPOINT_UNUSABLE = (
@@ -1186,7 +1188,7 @@ class Relayer:
     def answer_custodial(
         self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,
         train: bool = False, debit: bool = True, only: Subset | None = None,
-        pair_cap: int | None = None,
+        pair_cap: int | None = None, checks: Checks | None = None,
     ) -> MarketResult:  # fmt: skip
         """A request paid from an API key's credit. The service signs the job authorization with a
         caller key it holds: custodial. The key is debited `budget` before any provider works and gets
@@ -1196,7 +1198,7 @@ class Relayer:
                 trace.deadline = time.monotonic() + self.market.trial_seconds
             return self._answer_custodial(
                 signer, prompt, task_class, budget, key_id=key_id, origin=origin, train=train, debit=debit, only=only,
-                pair_cap=pair_cap,
+                pair_cap=pair_cap, checks=checks,
             )
 
     @contextmanager
@@ -1253,7 +1255,7 @@ class Relayer:
 
     def _answer_custodial(
         self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,
-        train: bool, debit: bool, only: Subset | None, pair_cap: int | None,
+        train: bool, debit: bool, only: Subset | None, pair_cap: int | None, checks: Checks | None,
     ) -> MarketResult:  # fmt: skip
         hold = f"hold:{secrets.token_urlsafe(9)}"
         if not debit:
@@ -1291,25 +1293,27 @@ class Relayer:
         trace = _trace()
         result.asked_cost = trace.early_cost if trace is not None else 0
         self._finish(
-            result, prompt, key_id,
+            result, prompt, key_id, checks=checks,
             # A pair the buyer steered says nothing about whom the market should pick: it must not train selection.
             train=train and only is None and origin == "third_party",
         )
         return result
 
     def answer_signed(
-        self, prompt: str, task_class: str, auth: JobAuthorization, signature: bytes, *, channel_id: str | None
-    ) -> MarketResult:
+        self, prompt: str, task_class: str, auth: JobAuthorization, signature: bytes, *, channel_id: str | None,
+        checks: Checks | None = None,
+    ) -> MarketResult:  # fmt: skip
         """A request whose authorization the caller signed itself: non-custodial. The service holds
         nothing of the caller's; the contract charges the caller's own credit."""
         origin = "operator" if auth.caller in self.market.operator_callers else "third_party"
         with self.traced("non_custodial", origin, task_class):
             result = self.run(prompt, task_class, auth, signature, origin=origin, custody="non_custodial", channel_id=channel_id)
-        self._finish(result, prompt, None, train=False)
+        self._finish(result, prompt, None, train=False, checks=checks)
         return result
 
-    def _finish(self, result: MarketResult, prompt: str, key_id: int | None, *, train: bool) -> None:
+    def _finish(self, result: MarketResult, prompt: str, key_id: int | None, *, train: bool, checks: Checks | None) -> None:
         final = result.attempt
+        result.evidence = findings(result.answer, checks)
         body = {
             "receipt_id": result.receipt_id,
             "status": result.status,
@@ -1320,6 +1324,7 @@ class Relayer:
             "answer": result.answer,
             "answer_hash": result.answer_hash,
             "providers": result.lines,
+            "evidence": result.evidence,
             "charged": result.charged,
             "fee": result.event.fee if result.event else 0,
             "flat_fee": result.event.flat_fee if result.event else 0,
