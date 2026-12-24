@@ -86,6 +86,7 @@ from .market_store import POSTED_BUILT, POSTED_DONE, MarketStore, ProviderRow, Q
 from .safe_http import EndpointRefused, LocalEndpoints, Resolver, guarded_client, vet
 from .selection_state import shared_state
 from .store import Store
+from .subset import Subset
 
 # What a request's status is for each outcome. Which rung decided is reported next to it (`decided_by`).
 STATUS = {
@@ -464,8 +465,18 @@ class Relayer:
                 out = self._quote_asks[key] = self._quote_pool.submit(self._quote, row, task_class)
             return out
 
-    def quotes(self, task_class: str) -> dict[str, tuple[ProviderRow, Quote]]:
-        rows = [row for row in self.db.providers("approved") if task_class in row.task_classes]
+    def _serving(self, task_class: str) -> list[ProviderRow]:
+        return [row for row in self.db.providers("approved") if task_class in row.task_classes]
+
+    def check_subset(self, task_class: str, only: Subset | None) -> None:
+        if only is not None:
+            only.check(self._serving(task_class), self.market.cross_family)
+
+    def quotes(self, task_class: str, only: Subset | None = None) -> dict[str, tuple[ProviderRow, Quote]]:
+        """Current bids for a class. With `only`, nobody outside the buyer's limits is asked."""
+        rows = self._serving(task_class)
+        if only is not None:
+            rows = only.allowed(rows)
         with _timed("quotes"):
             now = self.now()
             # A low-cost provider that failed to quote is not asked again for a while: there are others. The
@@ -535,7 +546,7 @@ class Relayer:
 
     def propose(
         self, caller: Address, prompt: str, task_class: str, budget: int, nonce: int | None = None,
-        exclude: Collection[Address] = (), prepare: bool = True,
+        exclude: Collection[Address] = (), prepare: bool = True, only: Subset | None = None,
     ) -> Proposal:  # fmt: skip
         """Picks the pair and writes the authorization the caller is to sign. `nonce=None`: the relayer
         takes the caller's next consecutive nonce. With `prepare`, the pair is first asked whether it has
@@ -544,8 +555,9 @@ class Relayer:
         reserved or charged."""
         if task_class not in self.settings.task_classes:
             raise ApiError(400, "unknown_task_class", "that task class is not served")
+        self.check_subset(task_class, only)
         fee_bps, flat_fee = self.backend.fee_bps(), self.backend.flat_fee()
-        quotes = self.quotes(task_class)
+        quotes = self.quotes(task_class, only)
         middle, top = self._rungs(quotes)
         outside = {top.provider} | ({middle.provider} if middle else set())
         class_id = task_class_id(task_class)
@@ -835,7 +847,7 @@ class Relayer:
                 raise ApiError(409, "request_replayed", "this signed request was already used; sign a new one")
             self._requests_seen[digest] = request.issued_at
 
-    def may_prepare(self, caller: Address, task_class: str) -> bool:
+    def may_prepare(self, caller: Address, task_class: str, only: Subset | None = None) -> bool:
         """Whether providers are asked to work on an unsigned proposal for this caller: only for a caller
         whose credit at the contract is locked and covers a job, and only while it has not left too many
         prepared proposals unsigned. This is a bound on cost, not a proof of who is asking: the caller of
@@ -846,7 +858,7 @@ class Relayer:
         try:
             funded = (
                 self.backend.locked_until(self.market.token, caller) > now
-                and self.backend.credit_of(self.market.token, caller) >= self.worst_case(task_class)
+                and self.backend.credit_of(self.market.token, caller) >= self.worst_case(task_class, only)
             )
         except (SettlementError, ApiError):
             return False
@@ -1159,18 +1171,18 @@ class Relayer:
 
     # ---- the two ways a request arrives ----------------------------------------------------
 
-    def worst_case(self, task_class: str) -> int:
+    def worst_case(self, task_class: str, only: Subset | None = None) -> int:
         """The most a request in this class can be asked to cover at current quotes: the two dearest
         low-cost quotes, the mid rung and the last rung, each with the caller's half of the fee."""
         fee_bps, flat_fee = self.backend.fee_bps(), self.backend.flat_fee()
-        quotes = self.quotes(task_class)
+        quotes = self.quotes(task_class, only)
         middle, top = self._rungs(quotes)
         low = sorted((q.price for row, q in quotes.values() if "low_cost" in row.roles), reverse=True)[:2]
         return budget_for([*low, *([middle.price] if middle else []), top.price], fee_bps, flat_fee)
 
     def answer_custodial(
         self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,
-        train: bool = False, debit: bool = True,
+        train: bool = False, debit: bool = True, only: Subset | None = None,
     ) -> MarketResult:  # fmt: skip
         """A request paid from an API key's credit. The service signs the job authorization with a
         caller key it holds: custodial. The key is debited `budget` before any provider works and gets
@@ -1178,7 +1190,9 @@ class Relayer:
         with self.traced("custodial", origin, task_class) as trace:
             if origin == "trial" and self.market.trial_seconds > 0:
                 trace.deadline = time.monotonic() + self.market.trial_seconds
-            return self._answer_custodial(signer, prompt, task_class, budget, key_id=key_id, origin=origin, train=train, debit=debit)
+            return self._answer_custodial(
+                signer, prompt, task_class, budget, key_id=key_id, origin=origin, train=train, debit=debit, only=only
+            )
 
     @contextmanager
     def traced(self, custody: str, origin: str, task_class: str) -> Iterator[_Trace]:
@@ -1234,7 +1248,7 @@ class Relayer:
 
     def _answer_custodial(
         self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,
-        train: bool, debit: bool,
+        train: bool, debit: bool, only: Subset | None,
     ) -> MarketResult:  # fmt: skip
         hold = f"hold:{secrets.token_urlsafe(9)}"
         if not debit:
@@ -1253,7 +1267,7 @@ class Relayer:
             # A job in which a provider did not commit cannot settle: propose again. A provider that declined
             # (no answer) is passed over, one that failed is left out; the customer sees none of this.
             for _ in range(3):
-                proposal = self.propose(signer.address, prompt, task_class, budget, exclude=failed)
+                proposal = self.propose(signer.address, prompt, task_class, budget, exclude=failed, only=only)
                 auth = proposal.authorization
                 signature = signer.sign_digest(self.domain.digest(auth.job_key()))
                 result = self.run(

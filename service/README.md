@@ -189,6 +189,27 @@ recorded mode and `null` in live mode. Other errors: 401 `missing_api_key` /
 tasks"), 422 `max_price_too_low`, 422 `unknown_task_class`, 429 `rate_limited`, and in live mode 429
 `key_spend_cap_reached` (the key's daily model spend cap) and 503 `upstream_budget_exhausted`.
 
+### Limiting who may bid (market mode)
+
+`providers` on `POST /v1/answers`, `/v1/try` and `/v1/jobs` limits who may bid for the job:
+
+```json
+{"prompt": "...", "providers": {"size": ["medium"], "vendors": ["openai", "meta"], "privacy": "no_retention"}}
+```
+
+| Field | Limits | Meaning |
+|---|---|---|
+| `size` | the first two models | `small`, `medium` or `large` |
+| `vendors` | the first two models | who made the model |
+| `operators` | the first two models | who runs it, as `GET /v1/providers` names them |
+| `direct` | the first two models | only operators that joined with their own key |
+| `privacy` | every model that may see the prompt, judges included | `no_retention` (written terms) or `attested` (proof from the hardware) |
+
+A provider outside the limits is not asked for a bid and never sees the prompt. Limits that leave no two
+models from different vendors, or no trusted provider that meets `privacy`, are refused with 422 before
+anything is charged. The operator sets `size` and `privacy` with `admin set-provider` after checking; a
+provider without a label does not match a limit on it, and a changed registration loses both labels.
+
 ### Slow answers: 202 and GET /v1/answers/{id}
 
 `POST /v1/answers` and `POST /v1/try` wait for their job at most `VW_ANSWER_WAIT_SECONDS` (default 25,
