@@ -191,7 +191,7 @@ tasks"), 422 `max_price_too_low`, 422 `unknown_task_class`, 429 `rate_limited`, 
 
 ### Limiting who may bid (market mode)
 
-`providers` on `POST /v1/answers`, `/v1/try` and `/v1/jobs` limits who may bid for the job:
+`providers` on `POST /v1/answers` and `/v1/jobs` limits who may bid for the job:
 
 ```json
 {"prompt": "...", "providers": {"size": ["medium"], "vendors": ["openai", "meta"], "privacy": "no_retention"}}
@@ -207,7 +207,8 @@ tasks"), 422 `max_price_too_low`, 422 `unknown_task_class`, 429 `rate_limited`, 
 
 A provider outside the limits is not asked for a bid and never sees the prompt. Limits that leave no two
 models from different vendors, or no trusted provider that meets `privacy`, are refused with 422 before
-anything is charged. The operator sets `size` and `privacy` with `admin set-provider` after checking; a
+anything is charged. Free trials and trial credit cannot choose providers, and on a job billed at a flat price
+the first two bids together may not exceed that price. Jobs with limits do not train provider selection. The operator sets `size` and `privacy` with `admin set-provider` after checking; a
 provider without a label does not match a limit on it, and a changed registration loses both labels.
 
 ### Slow answers: 202 and GET /v1/answers/{id}

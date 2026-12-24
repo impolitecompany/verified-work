@@ -1171,14 +1171,17 @@ class Relayer:
 
     # ---- the two ways a request arrives ----------------------------------------------------
 
-    def worst_case(self, task_class: str, only: Subset | None = None) -> int:
+    def worst_case(self, task_class: str, only: Subset | None = None, pair_cap: int | None = None) -> int:
         """The most a request in this class can be asked to cover at current quotes: the two dearest
-        low-cost quotes, the mid rung and the last rung, each with the caller's half of the fee."""
+        low-cost quotes, the mid rung and the last rung, each with the caller's half of the fee. `pair_cap`:
+        the most the two low-cost providers may come to, for a job somebody else than the buyer pays for."""
         fee_bps, flat_fee = self.backend.fee_bps(), self.backend.flat_fee()
         quotes = self.quotes(task_class, only)
         middle, top = self._rungs(quotes)
         low = sorted((q.price for row, q in quotes.values() if "low_cost" in row.roles), reverse=True)[:2]
-        return budget_for([*low, *([middle.price] if middle else []), top.price], fee_bps, flat_fee)
+        above = budget_for([*([middle.price] if middle else []), top.price], fee_bps, flat_fee)
+        pair = budget_for(low, fee_bps)
+        return above + (pair if pair_cap is None else min(pair, pair_cap))
 
     def answer_custodial(
         self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,
@@ -1285,7 +1288,11 @@ class Relayer:
         result.attempts = attempts
         trace = _trace()
         result.asked_cost = trace.early_cost if trace is not None else 0
-        self._finish(result, prompt, key_id, train=train and origin == "third_party")
+        self._finish(
+            result, prompt, key_id,
+            # A pair the buyer steered says nothing about whom the market should pick: it must not train selection.
+            train=train and only is None and origin == "third_party",
+        )
         return result
 
     def answer_signed(
