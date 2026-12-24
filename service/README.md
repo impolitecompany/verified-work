@@ -143,6 +143,11 @@ One job, no key, for the onboarding page. Body: `{"prompt": "...", "task_class":
 `"trial": {"runs_left_this_month": N, "runs_left_today": N}` (`runs_left_today` is the old name of the
 same number). `charged` is what a key would have been charged; nobody is.
 
+A trial asks at most `VW_MARKET_TRIAL_FANOUT` (5) low-cost providers at once and goes on with the first two
+answers that make a pair: the lowest bids from different vendors, and one other provider at random, so that
+every approved provider is asked in the end. A provider that has not quoted a price within three seconds is
+left out of the job, trial or paid.
+
 Limits: 5 runs per address per UTC calendar month (429 `trial_limit_reached`), a shared daily budget of real model
 cost across all unkeyed use (429 `trial_budget_exhausted`, "the shared trial budget for today is used
 up"), and the prompt length cap (422 `prompt_too_long`). A prompt the service cannot answer does not
@@ -183,6 +188,43 @@ recorded mode and `null` in live mode. Other errors: 401 `missing_api_key` /
 `invalid_api_key`, 422 `not_a_recorded_example` ("this demo build only answers the recorded example
 tasks"), 422 `max_price_too_low`, 422 `unknown_task_class`, 429 `rate_limited`, and in live mode 429
 `key_spend_cap_reached` (the key's daily model spend cap) and 503 `upstream_budget_exhausted`.
+
+### Limiting who may bid (market mode)
+
+`providers` on `POST /v1/answers` and `/v1/jobs` limits who may bid for the job:
+
+```json
+{"prompt": "...", "providers": {"size": ["medium"], "vendors": ["openai", "meta"], "privacy": "no_retention"}}
+```
+
+| Field | Limits | Meaning |
+|---|---|---|
+| `size` | the first two models | `small`, `medium` or `large` |
+| `vendors` | the first two models | who made the model |
+| `operators` | the first two models | who runs it, as `GET /v1/providers` names them |
+| `direct` | the first two models | only operators that joined with their own key |
+| `privacy` | every model that may see the prompt, judges included | `no_retention` (written terms) or `attested` (proof from the hardware) |
+
+A provider outside the limits is not asked for a bid and never sees the prompt. Limits that leave no two
+models from different vendors, or no trusted provider that meets `privacy`, are refused with 422 before
+anything is charged. Free trials and trial credit cannot choose providers, and on a job billed at a flat price
+the first two bids, the flat fee and the settlement gas together may not exceed that price. Jobs with limits do not train provider selection. The operator sets `size` and `privacy` with `admin set-provider` after checking; a
+provider without a label does not match a limit on it, and a changed registration loses both labels.
+
+### Evidence: what was checked (market mode)
+
+`status`, `decided_by` and `matched_final` say which models agreed and who was paid. They do not say the
+answer is right. `evidence`, on the answer and its receipt, lists what was checked separately. A request may
+state rules on `POST /v1/answers` or `/v1/try`:
+
+```json
+{"prompt": "How many cases? ...", "checks": {"minimum": 1, "maximum": 500, "whole": true}}
+```
+
+`one_of` lists the allowed answers; `minimum`, `maximum` and `whole` describe a number. Each finding has the
+`property`, the `result` (`passed`, `failed`, `unknown`), the `rule` with its `version` and `rule_hash`, and
+its `source`. `correctness` is always listed as `unknown`: a rule covers its own property and nothing else.
+Findings are a record. A failed rule does not change the answer, the charge, who is paid or any statistic.
 
 ### Slow answers: 202 and GET /v1/answers/{id}
 
@@ -485,6 +527,7 @@ writes to the environment.
 | `VW_CORS_ORIGINS` | none | comma-separated frontend origins allowed to call from a browser, with credentials |
 | `VW_BEHIND_PROXY` | off | trust `X-Forwarded-For`; only set when a proxy you run always sets it |
 | `VW_TRUSTED_PROXY_HOPS` | `1` | how many proxies append to `X-Forwarded-For`; the address that many from the right is used |
+| `VW_CLIENT_IP_HEADER` | off | a header in which the gateway puts the caller's address, for gateways that do not append to `X-Forwarded-For` (AWS HTTP APIs with a private integration). Used before `X-Forwarded-For`. Set it only when the gateway overwrites the header, or a client can choose its own address |
 | `VW_DEV_MODE` | off | development only: allows `VW_MAILER=log` |
 | `VW_PUBLIC_URL` | `http://127.0.0.1:8000` | the service's own URL: base of links in emails without a frontend, and an allowed origin |
 | `VW_FRONTEND_URL` | none | the web frontend's URL: links in emails open it, and it is an allowed origin |

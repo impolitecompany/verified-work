@@ -213,6 +213,28 @@ def test_commit_reveal_settles_and_teaches_the_bid() -> None:
     assert a.bid.snapshot("arith")["judged"] == 1  # a call is judged once
 
 
+def test_a_job_whose_settlement_cannot_be_read_is_never_judged_unpaid() -> None:
+    """Public nodes refuse some log queries. Taking that for "not paid" would raise the bid job after job."""
+    market = Market({"a": "4", "b": "4"})
+    auth, signature = market.authorization()
+    a, b = market.nodes["a"], market.nodes["b"]
+    commit_b = b.commit(auth, signature, PROMPT, "arith")
+    a.commit(auth, signature, PROMPT, "arith")
+    a.reveal(auth.job_key(), commit_b)
+
+    def unreadable(job_key: bytes) -> None:
+        raise OSError("query exceeds max block range 100000")
+
+    a._outcome_source = unreadable
+    before = a.bid.price("arith")
+    market.clock.now = auth.expiry + 1
+    a.refresh()
+    assert a.bid.snapshot("arith")["judged"] == 0 and a.bid.price("arith") == before
+    a._outcome_source = lambda job_key: None  # readable, and expired without a settlement: now it is unpaid
+    a.refresh()
+    assert a.bid.snapshot("arith")["judged"] == 1 and a.bid.price("arith") > before
+
+
 def test_provider_refuses_jobs_it_should_not_work_on() -> None:
     market = Market({"a": "4", "b": "4", "trusted": "4"})
     node = market.nodes["a"]
@@ -590,6 +612,26 @@ def test_mpp_charge_pays_the_challenge_and_records_the_amount_and_receipt() -> N
         assert access.ledger.spent_today == 450 and len(access.payments) == 1
     finally:
         access.close()
+
+
+def test_a_nonce_header_is_new_for_each_call_and_the_same_on_its_paid_retry() -> None:
+    service, seen = FakeService(amount=100), []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["x-client-nonce"])
+        return service(request)
+
+    access = MppAccess(
+        upstream(nonce_header="X-Client-Nonce"), [fake_method()], SpendLedger(LIMITS, Clock()), inner=httpx.MockTransport(record)
+    )
+    try:
+        access.answer("2+2", "arith")
+        access.answer("2+2", "arith")
+        assert len(seen) == 4 and seen[0] == seen[1] != seen[2] == seen[3]
+    finally:
+        access.close()
+    with pytest.raises(ValueError, match="nonce_header"):
+        upstream(nonce_header="Authorization")
 
 
 def test_mpp_session_intent_is_chosen_per_service() -> None:

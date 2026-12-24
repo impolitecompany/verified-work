@@ -269,6 +269,54 @@ Prices (cheap 10000, trusted 100000), budget (150000) and fee (250 bps) are repl
   pass rate, price, earned, per-class records), `jobs` (id, task class, pair, agreed or escalated,
   final answer hash, charges, receipts, fee, refund, model cost) and `totals`.
 
+## Run a provider
+
+You answer jobs with your own model and are paid in USDC.e on Tempo each time your answer equals the final
+one. You need a model behind an OpenAI-compatible endpoint (Ollama and vLLM both work), a public https
+address that leads to your machine, and [uv](https://docs.astral.sh/uv/). Your model's licence or API terms
+must let you sell its answers.
+
+```
+uv tool install --python 3.13 "vw-client[market,mpp] @ https://github.com/impolitecompany/verified-work/archive/refs/heads/main.zip#subdirectory=client"
+
+vw-provider init --name "Your Company" --model qwen2.5:3b --family qwen --base-url http://127.0.0.1:11434/v1 \
+                 --price-usd 0.0005 --public-endpoint https://provider.example.com
+vw-provider probe       # five questions with known answers: is the model right, and fast enough?
+vw-provider serve       # leave this running
+vw-provider register    # in a second terminal: checks the public address, then registers
+```
+
+Then email agentk@impolitecompany.io with the provider's address, the exact model and the output of `probe`.
+A person reads it and checks that the endpoint answers. Until you are approved you get no jobs, and approval
+can be withdrawn. Name the model's real vendor: two models of one vendor are never paired.
+
+```
+vw-provider earnings
+vw-provider withdraw --to 0x...          # shows what it would do; add --yes to send it
+```
+
+- **Files.** `init` writes `provider.json`, which holds no secret, and `provider-secrets.json`, which holds the
+  signing key. That key owns everything the provider earns: back it up, and share it with nobody.
+- **Name.** The market's public list shows `--name`, `--model` and `--family` once you are approved. A changed name or
+  model has to be registered and approved again.
+- **Public address.** `serve` listens on 127.0.0.1:8101; a reverse proxy or a tunnel with a fixed name brings
+  https to it. In a container, set `listen.host` to `0.0.0.0`. A changed address, model family or list of
+  task classes has to be registered and approved again. A plain restart does not.
+- **Price.** `--price-usd` is the least you accept for a paid answer, and you receive it less 1%, your half of
+  the contract's fee. If your model costs you money per token, add `--usd-per-mtok-in` and
+  `--usd-per-mtok-out`: the bid then also covers the answers you are not paid for. Name the variable that
+  holds the endpoint's API key with `--api-key-env`.
+- **Unpaid work.** You are asked for an answer before a job names you, and are paid only if you are picked and
+  your answer matches. `"limits_per_caller": {"prepares_per_hour": 600, "prepares_per_caller_per_hour": 60}`
+  in `provider.json` are the default limits on that. Everything bought through the hosted API comes from one
+  caller, so the second number is the one that counts.
+- **Speed.** The free demo asks every low-cost provider at once and goes on with the first two answers that make
+  a pair. Aim for under five seconds.
+- **Withdrawing.** Earnings are credit in the contract until you withdraw them. The network fee is paid in
+  USDC.e from the provider's own wallet, about $0.001, so send it that much before the first withdrawal.
+- **Alerts.** `UNSETTLED JOB` on the terminal means that a job you answered is not settled shortly before its
+  deadline. The alert has the transaction that puts your answer on record.
+
 ## The provider market (settlement through `WorkSettlement`)
 
 Installed with the extras `market` (signing, the provider protocol and server, the caller SDK), `mpp`
@@ -282,7 +330,7 @@ Installed with the extras `market` (signing, the provider protocol and server, t
 | `settlement_backend.py` | `SettlementBackend`; `MemorySettlement`, a mirror of the contract's `_settleOne`; `ChainSettlement`, which by default works only on chains 31337 and 42431 (mainnet, 4217, only when whoever constructs it names it in `allowed_chain_ids`; the provider CLI does so on `"allow_mainnet": true` in its config) and only calls `eth_call` and `eth_estimateGas`, returning unsigned transactions for an operator (`pullAndSettleBatch`, `pull`, `postTrustedAnswer`). It has no method that signs or sends; the only code that does is the service's testnet runner |
 | `provider_protocol.py` | The provider protocol `vw-provider/2` (low-cost, mid and trusted roles; `prepare` before a job exists, and a commit that is declined when there is no answer): its specification, messages and the client a relayer uses |
 | `provider_server.py` | The reference provider: `ProviderNode` and its HTTP app; model access is pluggable (`RecordedAccess`, `OpenAICompatibleAccess`, `mpp_access.MppAccess`) |
-| `provider_cli.py` | `python -m vw_client.provider_cli check|serve|register --config provider.json`. The provider's signing key is a local key (`"key_env"`: the name of a variable) or a KMS key (`"kms_key"`: id, alias or ARN), never both. The payer key of its upstream MPP payments (`"payer_key_env"`) can only be local: pympp 0.32 signs Tempo transactions from the raw key (`TempoAccount.private_key`) and offers no signer hook, so keep that account's balance small |
+| `provider_cli.py` | Installed as `vw-provider`: `init`, `probe`, `check`, `serve`, `register`, `earnings`, `withdraw`; the first two and the last two are in `provider_setup.py`, and `withdraw --yes` is the only command that sends a transaction. The provider's signing key is a local key (`"key_env"`: the name of a variable) or a KMS key (`"kms_key"`: id, alias or ARN), never both. The payer key of its upstream MPP payments (`"payer_key_env"`) can only be local: pympp 0.32 signs Tempo transactions from the raw key (`TempoAccount.private_key`) and offers no signer hook, so keep that account's balance small |
 | `provider_runner.py`, `provider_lineup.py` | Several providers in one container, and the config generator for them (below) |
 | `bids.py` | A provider's standing bid per task class: rolling upstream cost and pass rate, a margin, and a floor at expected cost |
 | `mpp_access.py` | Buys one model answer over MPP with pympp. Refuses to start without a daily cap, a per-call maximum and a session deposit cap; intent `charge` (default) or `session` per upstream service |

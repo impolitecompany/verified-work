@@ -94,9 +94,13 @@ def main(argv: list[str]) -> int:
     provider.add_argument("--address", required=True)
     provider.add_argument("--status", default=None)
     provider.add_argument("--kind", default=None)
+    provider.add_argument("--name", default=None, help="who runs it, as the market's list shows it")
+    provider.add_argument("--model", default=None, help="the model, as the market's list shows it")
+    provider.add_argument("--size", default=None, help="small, medium or large; empty for not known")
+    provider.add_argument("--privacy", default=None, help="no_retention or attested, once checked; empty for not checked")
     provider.add_argument(
         "--issued-at", type=int, default=None,
-        help="the issued_at list-providers showed for the registration you reviewed; required to approve",
+        help="the issued_at list-providers showed for the registration you reviewed; required to approve or label",
     )  # fmt: skip
     batches = commands.add_parser("list-batches")
     batches.add_argument("--all", action="store_true")
@@ -255,11 +259,14 @@ def market_command(args: argparse.Namespace, store: Store) -> int:
         for row in market.providers(with_tokens=False):
             print(
                 f"{row.address}\t{row.status}\t{row.kind}\t{row.family}\t{','.join(row.roles)}\t{row.endpoint}"
-                f"\t{','.join(row.task_classes)}\tissued_at={row.issued_at}"
+                f"\t{','.join(row.task_classes)}\t{row.name}\t{row.model}\t{row.size}\t{row.privacy}\tissued_at={row.issued_at}"
             )
     elif args.command == "set-provider":
         try:
-            found = market.set_provider(args.address.lower(), status=args.status, kind=args.kind, issued_at=args.issued_at)
+            found = market.set_provider(
+                args.address.lower(), status=args.status, kind=args.kind, issued_at=args.issued_at, name=args.name,
+                model=args.model, size=args.size, privacy=args.privacy,
+            )  # fmt: skip
         except ValueError as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
@@ -292,11 +299,17 @@ def market_command(args: argparse.Namespace, store: Store) -> int:
             return 2
         print(json.dumps(found_batch[0]["transaction"], indent=1))
     else:
+        from .billing import Billing
+        from .mailer import NullMailer
         from .market_api import build_market, confirm_batch
 
         try:
-            runtime = build_market(Settings.from_env(os.environ), store)
+            market_env = Settings.from_env(os.environ)
+            runtime = build_market(market_env, store)
             if args.command == "flush":
+                # As in the service: a job it rejects gives back its price, now or when the price is recorded.
+                biller = Billing(market_env.billing, market_env.signup, store, NullMailer())
+                runtime.relayer.refund_hook = biller.refund_rejected_in
                 print(json.dumps(runtime.relayer.flush()))
             else:
                 print(json.dumps(confirm_batch(runtime, args.id, args.tx)))

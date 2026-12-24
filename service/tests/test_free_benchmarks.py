@@ -114,7 +114,7 @@ def test_deleting_a_running_benchmark_cancels_it(tmp_path: Path) -> None:
 
     def delete_when_started(task: Any, examples: Any) -> Any:
         with bench.store.database.begin(True) as con:
-            open_ids = [str(r[0]) for r in con.execute("SELECT id FROM benchmarks WHERE status = 'queued'").fetchall()]
+            open_ids = [str(r[0]) for r in con.execute("SELECT id FROM benchmarks WHERE status = 'running'").fetchall()]
         for benchmark_id in open_ids:
             bench.db.delete(benchmark_id)
         return models(task, examples)

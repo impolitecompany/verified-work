@@ -205,6 +205,37 @@ def test_a_restart_fails_interrupted_shadow_jobs_and_gives_their_holds_back(tmp_
     assert rows[billed].status == "failed" and rows[billed].price_micro == SHADOW_PRICE
 
 
+def test_a_job_a_sweep_already_ended_is_neither_stored_nor_billed(tmp_path: Path) -> None:
+    world = world_for(tmp_path)
+    owner = world.sign_up("ada@example.com")
+    key = world.store.get_key(owner["key_id"])
+    billing, shadows = world.app.state.billing, world.app.state.shadows
+
+    def held(answer: str) -> tuple[Any, str]:
+        hold = billing.hold(key, "default", "shadow")
+        return hold, shadows.create(key.id, None, "default", None, hold.price, {"task": "t", "their_answer": answer}, hold.reference)
+
+    def finish(hold: Any, shadow_id: str) -> bool:
+        return bool(shadows.finish(
+            shadow_id, status="done", agree=True, decided_by="low_cost", receipt_id="rcpt_" + shadow_id, settlement_ref=None,
+            price=hold.price, cost_nano=1, our_answer="a",
+            bill=lambda con: billing.record_in(con, hold, "rcpt_" + shadow_id, "low_cost", ExecutionCost(1_000, 0, 0)),
+        ))  # fmt: skip
+
+    hold, late = held("a")
+    deleted_hold, deleted = held("b")
+    shadows.delete(deleted)
+    ShadowStore(world.store, DATA_KEY, 30)  # this process was taken for dead; it then finishes its job
+    assert not finish(hold, late) and not finish(deleted_hold, deleted)
+    assert world.store.get_key(key.id).balance_micro == 10_000_000
+    row = shadows.get(late)
+    assert row.status == "failed" and row.price_micro == 0 and row.receipt_id is None
+    assert shadows.get(deleted).status == "deleted"
+    hold, in_time = held("c")
+    assert finish(hold, in_time) and not finish(hold, in_time)
+    assert world.store.get_key(key.id).balance_micro == 10_000_000 - SHADOW_PRICE
+
+
 CASES = [  # (answer, label) pairs where a generic canonical form and a task rule can disagree
     ("1,000.00", "1000"), ("1000.004", "1000"), ("$12.50", "12.5"), ("12.6", "12.5"), ("Forty Two", "forty two"),
     (" sku-0042 ", "SKU-0042"), ("sku-9", "SKU-0042"), ("", "0"), ("abc", "1"),

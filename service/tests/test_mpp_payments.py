@@ -660,9 +660,9 @@ def test_the_discovery_document_has_what_mppscan_lists_an_endpoint_by(shop: Shop
             # Only what a buyer without an account needs, each with a summary of its own and a tag.
             assert set(document["paths"]) == {
                 "/v1/answers", "/v1/answers/{answer_id}", "/v1/benchmarks", "/v1/benchmarks/{benchmark_id}", "/v1/info",
-                "/v1/payments/{payment_id}", "/v1/receipts/{receipt_id}", "/v1/stats",
+                "/v1/payments/{payment_id}", "/v1/providers", "/v1/receipts/{receipt_id}", "/v1/stats",
             }  # fmt: skip
-            assert set(document["paths"]["/v1/benchmarks"]) == {"post"}
+            assert set(document["paths"]["/v1/benchmarks"]) == {"post"} and set(document["paths"]["/v1/providers"]) == {"get"}
             for path, operations in document["paths"].items():
                 for method, operation in operations.items():
                     assert (path, method) in LISTING and operation["tags"] and operation["summary"] == LISTING[path, method][0]

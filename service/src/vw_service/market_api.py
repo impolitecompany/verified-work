@@ -9,11 +9,12 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Annotated, Any
+from decimal import Decimal
+from typing import Annotated, Any, Literal, Self
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from vw_client.caller import SETTLEMENT_LOOKBACK_BLOCKS, find_settlement
 from vw_client.canonical import keccak256
 from vw_client.provider_protocol import PROTOCOL, JobRequest, Registration
@@ -42,12 +43,14 @@ from .answer_jobs import AnswerJobs, Outcome, outcome_of
 from .config import TASK_CLASS_PATTERN, ConfigError, MarketConfig, Settings, public_pricing
 from .discovery import PaymentInfo
 from .errors import ApiError
+from .evidence import Checks
 from .logs import log
 from .market_store import MarketStore
 from .mpp_gateway import EMPTY_REQUEST, MppGateway, Paid, failed_after_payment, refund_notice
 from .relayer import MarketResult, MarketSettings, Relayer
 from .sender import Sender, SendRefused
 from .store import DAY, KeyRow, Store, trial_left
+from .subset import Subset
 from .token_vault import TokenCipher, TokenKeyError
 
 logger = logging.getLogger("vw_service")
@@ -150,6 +153,7 @@ def market_settings(config: MarketConfig) -> MarketSettings:
     return MarketSettings(
         token=from_hex(config.token, 20),
         reveal_window=config.reveal_window,
+        trial_fanout=config.trial_fanout,
         max_fee_bps=config.max_fee_bps,
         cross_family=config.cross_family,
         ladder=config.ladder,
@@ -179,6 +183,53 @@ class VoucherIn(BaseModel):
     signature: str = Field(pattern=HEX, max_length=1026)
 
 
+class ProviderLimits(BaseModel):
+    """Who may bid. See subset.py."""
+
+    model_config = ConfigDict(extra="forbid")
+    size: list[Literal["small", "medium", "large"]] = Field(default=[], max_length=3, description="of the first two models")
+    vendors: list[str] = Field(default=[], max_length=20, description="who made the first two models, e.g. openai, mistral")
+    operators: list[str] = Field(default=[], max_length=20, description="who runs the first two models, as GET /v1/providers names them")
+    direct: bool = Field(default=False, description="the first two only from operators that joined with their own key")
+    privacy: Literal["no_retention", "attested"] | None = Field(
+        default=None, description="for every model that may see the prompt, the judges included: written no-retention "
+        "terms, or hardware attestation (which also counts as the first)",
+    )  # fmt: skip
+
+    def subset(self) -> Subset:
+        return Subset(
+            frozenset(self.size), frozenset(v.strip().lower() for v in self.vendors),
+            frozenset(o.strip().lower() for o in self.operators), self.direct, self.privacy or "",
+        )  # fmt: skip
+
+
+def subset_of(limits: ProviderLimits | None) -> Subset | None:
+    found = limits.subset() if limits is not None else Subset()
+    return None if found == Subset() else found
+
+
+class AnswerChecks(BaseModel):
+    """Rules the final answer is checked against, for the record. See evidence.py."""
+
+    model_config = ConfigDict(extra="forbid")
+    one_of: list[Annotated[str, Field(min_length=1, max_length=200)]] = Field(
+        default=[], max_length=200, description="the answers that are allowed"
+    )
+    minimum: Decimal | None = Field(default=None, max_digits=40, decimal_places=20, description="the answer is a number, at least this")
+    maximum: Decimal | None = Field(default=None, max_digits=40, decimal_places=20, description="the answer is a number, at most this")
+    whole: bool = Field(default=False, description="the answer is a whole number")
+
+    @model_validator(mode="after")
+    def _ordered(self) -> Self:
+        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
+            raise ValueError("minimum is above maximum")
+        return self
+
+
+def checks_of(checks: AnswerChecks | None) -> Checks | None:
+    return None if checks is None else Checks(tuple(checks.one_of), checks.minimum, checks.maximum, checks.whole)
+
+
 class MarketAnswerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     prompt: str = Field(min_length=1)
@@ -188,6 +239,10 @@ class MarketAnswerRequest(BaseModel):
         default=None, description="non-custodial path: the one job authorization, signed by the caller"
     )
     voucher: VoucherIn | None = None
+    providers: ProviderLimits | None = Field(default=None, description="limits on who may bid for this job")
+    checks: AnswerChecks | None = Field(
+        default=None, description="rules to check the final answer against; the result is recorded in `evidence` and changes no payment"
+    )
 
 
 class SignedRequest(BaseModel):
@@ -202,6 +257,7 @@ class ProposalRequest(BaseModel):
     task_class: str | None = Field(default=None, pattern=TASK_CLASS_PATTERN)
     caller: str = Field(pattern=HEX_ADDRESS)
     budget: int = Field(gt=0)
+    providers: ProviderLimits | None = Field(default=None, description="limits on who may bid for this job")
     nonce: str | None = Field(
         default=None, pattern=r"^[0-9]{1,78}$",
         description="an unused nonce, decimal. Leave it out: the relayer then takes the caller's next consecutive "
@@ -303,6 +359,7 @@ def add_market_routes(
             "providers": [
                 {k: line[k] for k in ("provider", "role", "answered", "matched_final", "paid")} for line in result.lines
             ],
+            "evidence": result.evidence,
             "charged": result.charged,
             "fee": result.event.fee if result.event else 0,
             "flat_fee": result.event.flat_fee if result.event else 0,
@@ -318,14 +375,14 @@ def add_market_routes(
         relayer's settlement gas (contracts/README.md, 'Flat fee against gas'), so it is not charged twice."""
         return max(0, -(-settings.billing.gas_nano_per_job // 1_000) - flat_fee)
 
-    def answer_price(task_class: str) -> int:
+    def answer_price(task_class: str, only: Subset | None = None) -> int:
         """The escrow of one answer bought with an MPP credential, in base units of the token: what its 402
         challenge names. A charge is a fixed amount taken before the job runs, so it is the most the job can
         cost at the providers' current bids: every rung of the ladder with the caller's half of the percentage
         fee, the flat per-job fee (`worst_case`), and the settlement gas the flat fee does not cover. No margin.
         What the job does not use is refunded (`paid_answer`)."""
         assert gateway is not None
-        return relayer.worst_case(task_class) + settlement_gas(backend.flat_fee())
+        return relayer.worst_case(task_class, only) + settlement_gas(backend.flat_fee())
 
     def pricing_terms() -> dict[str, str]:
         """How the amount of an answer's 402 relates to what is finally charged, for the problem body."""
@@ -368,8 +425,9 @@ def add_market_routes(
         assert gateway is not None
         if runtime.custodial is None:
             raise ApiError(501, "custodial_path_off", "this service holds no caller account; sign the job yourself")
+        only = subset_of(body.providers)
         outcome = gateway.charge(
-            request, product="answer", price=lambda: answer_price(task_class),
+            request, product="answer", price=lambda: answer_price(task_class, only),
             description=f"One verified answer (task class {task_class}), at the job's cost; the rest is refunded",
             terms=pricing_terms(),
         )  # fmt: skip
@@ -387,7 +445,7 @@ def add_market_routes(
                 budget = paid.row.amount - settlement_gas(backend.flat_fee())
                 if budget <= 0:
                     raise ApiError(503, "price_unavailable", "the escrow does not cover the settlement gas")
-                result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin=origin)
+                result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin=origin, only=only, checks=checks_of(body.checks))
             except Exception as error:  # noqa: BLE001 - whatever stopped the job, the payment was taken: say what is owed
                 code = error.code if isinstance(error, ApiError) else type(error).__name__
                 row = gateway.owe_refund(paid, f"the job could not be run ({code})")
@@ -538,7 +596,8 @@ def add_market_routes(
             "providers": [
                 {
                     "address": p.address, "task_classes": list(p.task_classes), "roles": list(p.roles),
-                    "family": p.family, "kind": p.kind,
+                    "family": p.family, "kind": p.kind, "name": p.name, "model": p.model,
+                    "size": p.size or None, "privacy": p.privacy or None,
                 }
                 for p in relayer.db.providers("approved")
             ]
@@ -570,6 +629,8 @@ def add_market_routes(
         task_class = task_class_of(body.task_class)
         nonce = None if body.nonce is None else int(body.nonce)
         caller = from_hex(body.caller, 20)
+        only = subset_of(body.providers)
+        relayer.check_subset(task_class, only)
         # The pair is asked whether it has an answer before the authorization is written, so that the
         # caller signs once. That is work the providers pay for, so it is done only for a request the
         # caller key signed (anybody can name any address), and then only for a caller with locked credit
@@ -583,7 +644,7 @@ def add_market_routes(
         with relayer.traced("non_custodial", origin, task_class):
             proposal = relayer.propose(
                 caller, body.prompt, task_class, body.budget, nonce,
-                prepare=proven and relayer.may_prepare(caller, task_class),
+                prepare=proven and relayer.may_prepare(caller, task_class, only), only=only,
             )  # fmt: skip
         return proposal.to_json() | {
             "domain": domain.typed_data_domain(),
@@ -621,7 +682,10 @@ def add_market_routes(
         check_prompt(body.prompt)
         task_class = task_class_of(body.task_class)
         rid = request_id(request)
+        only = subset_of(body.providers)
         if body.authorization is not None:
+            if only is not None:
+                raise ApiError(400, "limits_after_signing", "the authorization names its providers: send `providers` to POST /v1/jobs")
             try:
                 auth = JobAuthorization.from_json(body.authorization.authorization)
                 signature = from_hex(body.authorization.signature)
@@ -633,7 +697,7 @@ def add_market_routes(
                 channel_id = None
                 if voucher is not None:
                     channel_id = relayer.accept_voucher(*_voucher(voucher))["channel_id"]
-                result = relayer.answer_signed(body.prompt, task_class, auth, signature, channel_id=channel_id)
+                result = relayer.answer_signed(body.prompt, task_class, auth, signature, channel_id=channel_id, checks=checks_of(body.checks))
                 origin = "operator" if auth.caller in relayer.market.operator_callers else "third_party"
                 log_job(rid, result, None, origin)
                 if result.settlement_status == "abandoned" and result.attempt.declined:
@@ -646,13 +710,14 @@ def add_market_routes(
                 return Outcome(200, answer_body(result, "non_custodial", False))
 
             return jobs.submit(route="answers", key_id=None, work=signed_work, request_id=rid)
+        relayer.check_subset(task_class, only)  # before a payment is asked for
         if key is None:
             return payment_required() if gateway is None else paid_answer(request, body, task_class)
         custodial = runtime.custodial
         if custodial is None:
             raise ApiError(501, "custodial_path_off", "this service holds no caller account; sign the job yourself")
         if billed is not None and metered is not None:
-            hold, run_job = billed(key, body.prompt, task_class)
+            hold, run_job = billed(key, body.prompt, task_class, only=only, checks=checks_of(body.checks))
             shape = metered
 
             def billed_work() -> Outcome:
@@ -664,9 +729,10 @@ def add_market_routes(
         origin = "operator" if key.operator or key.id in config.operator_key_ids else "third_party"
 
         def work() -> Outcome:
-            budget = body.max_price or relayer.worst_case(task_class)
+            budget = body.max_price or relayer.worst_case(task_class, only)
             result = relayer.answer_custodial(
-                custodial, body.prompt, task_class, budget, key_id=key.id, origin=origin, train=True
+                custodial, body.prompt, task_class, budget, key_id=key.id, origin=origin, train=True, only=only,
+                checks=checks_of(body.checks),
             )
             log_job(rid, result, key.id, origin)
             return Outcome(200, answer_body(result, "custodial", True))
@@ -681,6 +747,8 @@ def add_market_routes(
         custodial = runtime.custodial
         if custodial is None:
             raise ApiError(501, "custodial_path_off", "trial runs need the service-held caller account")
+        if subset_of(body.providers) is not None:
+            raise ApiError(400, "limits_need_payment", "a free trial cannot choose its providers; use an API key or pay per request")
         rid = request_id(request)
 
         def work() -> Outcome:
@@ -693,8 +761,13 @@ def add_market_routes(
                 trials_running[0] += budget * 1_000
             try:
                 runs_left = take_trial_runs(subject)
-                result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin="trial")
-                store.spend_add(TRIAL_BUCKET, result.charged * 1_000)
+                result = relayer.answer_custodial(custodial, body.prompt, task_class, budget, key_id=None, origin="trial", checks=checks_of(body.checks))
+                # A trial asks more providers than it uses, and the operator pays for all of them.
+                store.spend_add(TRIAL_BUCKET, max(result.charged, result.asked_cost) * 1_000)
+            except ApiError as error:
+                if error.code == "trial_too_slow":  # the providers were asked all the same
+                    store.spend_add(TRIAL_BUCKET, budget * 1_000)
+                raise
             finally:
                 with trial_lock:
                     trials_running[0] -= budget * 1_000

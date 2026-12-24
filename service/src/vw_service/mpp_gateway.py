@@ -329,13 +329,18 @@ class PaymentLedger:
 
     # ---- the refund sender's steps (mpp_refunds.py) --------------------------------------------------
 
-    def refunds_due(self, limit: int = 20) -> list[PaymentRow]:
-        """Oldest first, payments for empty requests after all others."""
+    def refunds_due(self, limit: int = 20, *, since: int = 0, payer_cap: int | None = None) -> list[PaymentRow]:
+        """Oldest first, payments for empty requests after all others. Payers who were sent `payer_cap` or more
+        since `since` are left out, so that one payer cannot use up what is there for all of them."""
+        full = (
+            "" if payer_cap is None else " AND payer NOT IN (SELECT payer FROM mpp_payments WHERE refund_state IN"
+            " ('sending', 'sent') AND refund_sent_at >= ? GROUP BY payer HAVING SUM(refund_amount) >= ?)"
+        )  # fmt: skip
         with self._db.begin(False) as con:
             rows = con.execute(
-                f"SELECT {_COLUMNS} FROM mpp_payments WHERE refund_state = 'owed' AND refund_attempts < ?"
+                f"SELECT {_COLUMNS} FROM mpp_payments WHERE refund_state = 'owed' AND refund_attempts < ?{full}"
                 " ORDER BY CASE WHEN refund_reason = ? THEN 1 ELSE 0 END, finished_at, payment_id LIMIT ?",
-                (MAX_REFUND_ATTEMPTS, EMPTY_REQUEST, limit),
+                (MAX_REFUND_ATTEMPTS, *(() if payer_cap is None else (since, payer_cap)), EMPTY_REQUEST, limit),
             ).fetchall()
         return [self._wrap(_row(row)) for row in rows]
 
@@ -387,13 +392,16 @@ class PaymentLedger:
             )
             return int(done.rowcount) == 1
 
-    def refunded_since(self, since: int, reason: str | None = None) -> int:
-        """Base units sent back, or being sent, since `since` (the daily cap); only those for `reason`, if given."""
+    def refunded_since(self, since: int, reason: str | None = None, payer: str | None = None) -> int:
+        """Base units sent back, or being sent, since `since` (the daily cap); only those for `reason`, or
+        to `payer`, if given."""
         with self._db.begin(False) as con:
             row = con.execute(
                 "SELECT COALESCE(SUM(refund_amount), 0) FROM mpp_payments WHERE refund_state IN ('sending', 'sent')"
-                " AND refund_sent_at >= ?" + ("" if reason is None else " AND refund_reason = ?"),
-                (since,) if reason is None else (since, reason),
+                " AND refund_sent_at >= ?"
+                + ("" if reason is None else " AND refund_reason = ?")
+                + ("" if payer is None else " AND payer = ?"),
+                (since, *(value for value in (reason, payer) if value is not None)),
             ).fetchone()
         return int(row[0])
 

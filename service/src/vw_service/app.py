@@ -4,10 +4,12 @@ No `from __future__ import annotations` here: FastAPI has to resolve the depende
 defined inside `create_app`, which only works when annotations are evaluated where they are written.
 """
 
+import hmac
 import logging
 import os
 import random
 import secrets
+import threading
 import time
 from collections.abc import Callable
 from typing import Annotated, Any, TypeVar
@@ -15,7 +17,7 @@ from typing import Annotated, Any, TypeVar
 from fastapi import BackgroundTasks, Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -28,11 +30,21 @@ from .answer_jobs import AnswerJobs, Outcome
 from .benchmarks import ACCESS_TOKEN_PREFIX, BenchmarkSetup, add_benchmark_routes, data_cipher_from_env, setup_from_env
 from .billing import Billing, Hold
 from .checked import CheckedRun, MarketRunner, PipelineRunner, Runner
-from .config import TASK_CLASS_PATTERN, ConfigError, Settings, micro_to_usd_str, nano_to_usd, public_pricing
+from .config import (
+    EDGE_KEY_ENV,
+    TASK_CLASS_PATTERN,
+    ConfigError,
+    Settings,
+    micro_to_usd_str,
+    nano_to_usd,
+    public_pricing,
+)
 from .dashboard import add_dashboard_routes
-from .discovery import FULL_DOCUMENT, PaymentInfo, install_discovery
+from .discovery import FULL_DOCUMENT, HOMEPAGE, PaymentInfo, install_discovery
 from .errors import ApiError, error_body
 from .evaluations import EvalItem, item_reservation, new_evaluation_id, run_evaluation
+from .evidence import Checks
+from .instances import Instances
 from .logs import configure, log
 from .mailer import Mailer, mailer_from
 from .market_api import MarketRuntime, add_market_routes, build_market
@@ -44,6 +56,7 @@ from .sessions import COOKIE as SESSION_COOKIE
 from .sessions import Sessions, add_session_routes, origin_of
 from .shadow import ShadowQueue, ShadowStore, add_shadow_routes
 from .store import DAY, MONTH, KeyRow, Store, subject_for_ip, trial_left, window_bounds
+from .subset import Subset
 from .token_vault import TokenCipher
 
 logger = logging.getLogger("vw_service")
@@ -87,12 +100,19 @@ class LedgerOut(BaseModel):
     entries: list[LedgerEntryOut]
 
 
-class Envelope:
-    """Outermost ASGI layer: request id, body size limit, one JSON log line per request (no bodies)."""
+READY_ANYWAY_SECONDS = 90
+FLUSH_LEASE_SECONDS = 120
+HEALTH_PATHS = ("/healthz", "/readyz")  # the platform asks these from inside, not through the CDN
 
-    def __init__(self, app: ASGIApp, max_body_bytes: int) -> None:
+
+class Envelope:
+    """Outermost ASGI layer: request id, body size limit, one JSON log line per request (no bodies). It also
+    tells whether the CDN sent the request (`request.state.edge`) and, with `edge_required`, refuses the rest."""
+
+    def __init__(self, app: ASGIApp, max_body_bytes: int, edge_secret: str = "", edge_required: bool = False) -> None:
         self.app = app
         self.max_body_bytes = max_body_bytes
+        self.edge_secret, self.edge_required = edge_secret.encode(), edge_required
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -104,6 +124,9 @@ class Envelope:
         status = 0
         headers = {name.decode("latin-1"): value.decode("latin-1") for name, value in scope["headers"]}
         length = headers.get("content-length")
+        sent = headers.get("x-edge-secret", "").encode("latin-1")
+        edge = bool(self.edge_secret) and hmac.compare_digest(sent, self.edge_secret)
+        scope["state"]["edge"] = edge
 
         async def tagged_send(message: Message) -> None:
             nonlocal status
@@ -118,6 +141,8 @@ class Envelope:
                 refusal = (411, "length_required", "send a Content-Length header; chunked bodies are not accepted")
             elif int(length) > self.max_body_bytes:
                 refusal = (413, "body_too_large", f"request body is limited to {self.max_body_bytes} bytes")
+        if self.edge_required and not edge and scope["path"] not in HEALTH_PATHS:
+            refusal = (403, "wrong_address", "call the API at its public address")
         if refusal is not None:
             response = JSONResponse(error_body(refusal[1], refusal[2]), status_code=refusal[0])
             await response(scope, receive, tagged_send)
@@ -226,7 +251,12 @@ def create_app(
             allow_methods=["GET", "POST", "DELETE"],
             allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
         )
-    app.add_middleware(Envelope, max_body_bytes=settings.max_body_bytes)
+    edge_secret = os.environ.get(EDGE_KEY_ENV, "").strip()
+    if settings.edge_required and len(edge_secret) < 32:
+        raise ConfigError(f"VW_EDGE_REQUIRED needs {EDGE_KEY_ENV}, at least 32 characters")
+    app.add_middleware(
+        Envelope, max_body_bytes=settings.max_body_bytes, edge_secret=edge_secret, edge_required=settings.edge_required
+    )
 
     # ---- accounts, billing, shadow jobs ------------------------------------------------------
     # The data key seals benchmark reports, shadow job content and account addresses.
@@ -241,7 +271,11 @@ def create_app(
         allowed_origins=(*settings.cors_origins, *own_origins),
     )  # fmt: skip
     app.state.sessions = sessions
-    shadows = ShadowStore(store, data_cipher, settings.shadow.retention_days)
+    # A deployment starts the new copy before it stops this one: each keeps its hands off the other's work.
+    instances = Instances(store.database, store.now)
+    instances.watch_in_thread()
+    app.state.instances = instances
+    shadows = ShadowStore(store, data_cipher, settings.shadow.retention_days, instances=instances)
     shadow_queue = ShadowQueue(settings.shadow)
     app.state.billing, app.state.accounts, app.state.shadows, app.state.shadow_queue = billing, accounts, shadows, shadow_queue
     app.state.mailer = mailer
@@ -268,7 +302,10 @@ def create_app(
         # The hook gives a per-job-billed receipt its price back; for any other receipt it returns False and the
         # relayer refunds what the job charged. Set first: stranded refunds run only with the hook in place.
         market.relayer.refund_hook = billing.refund_rejected_in
+        billing.already_rejected = market.relayer.db.price_due_in
         market.relayer.refunds_stranded = True
+        market.relayer.flush_lease = lambda: instances.lease("settlement-flush", FLUSH_LEASE_SECONDS)
+        market.relayer.flush_release = lambda: instances.release("settlement-flush")
 
     # ---- errors ------------------------------------------------------------------------
 
@@ -316,11 +353,17 @@ def create_app(
 
     def client_ip(request: Request) -> str:
         """The peer address, or the forwarded one only when configured as being behind a proxy."""
+        if settings.client_ip_header:
+            # The gateway sets it over whatever the client sent. A request without it did not pass the gateway.
+            address = request.headers.get(settings.client_ip_header, "").strip()
+            if address:
+                return address
         if settings.behind_proxy:
             hops = [part.strip() for part in request.headers.get("x-forwarded-for", "").split(",") if part.strip()]
             # Each trusted proxy appends the address it saw; anything left of that is client-supplied.
-            if len(hops) >= settings.trusted_proxy_hops:
-                return hops[-settings.trusted_proxy_hops]
+            trusted = settings.trusted_proxy_hops + (1 if request.state.edge else 0)
+            if len(hops) >= trusted:
+                return hops[-trusted]
         return request.client.host if request.client else "unknown"
 
     def _seconds_left(window: int) -> int:
@@ -456,16 +499,25 @@ def create_app(
         )
 
     def start_billed(
-        key: KeyRow, prompt: str, task_class: str | None, kind: str = "answer"
+        key: KeyRow, prompt: str, task_class: str | None, kind: str = "answer", only: Subset | None = None,
+        checks: Checks | None = None,
     ) -> tuple[Hold, Callable[[], CheckedRun]]:
         """One job billed per job, before it runs: checked and held. Returns the hold and the job to run; the
         answer job that runs it keeps the hold or gives it back with the result (answer_jobs.py)."""
         job_runner = runner_for()
         prepared, resolved = job_runner.prepare(prompt, task_class, key.id)
         hold = billing.hold(key, resolved, kind)
+        if only is not None and hold.trial > 0:  # credit we gave away must not be steered to a chosen provider
+            billing.release(hold)
+            raise ApiError(402, "limits_need_paid_credit", "trial credit cannot choose its providers; add paid credit or pay per request")
 
         def run() -> CheckedRun:
-            return job_runner.run(prepared, prompt, resolved, key.id, kind=kind, origin=origin_for(key, hold))
+            return job_runner.run(prepared, prompt, resolved, key.id, kind=kind,
+                origin=origin_for(key, hold), only=only, checks=checks,
+                # The price is flat and the bids are not: whoever steers the job to a pair must not make us pay more
+                # for it than the job brings in.
+                pair_cap=hold.price if only is not None else None,
+            )
 
         return hold, run
 
@@ -536,8 +588,11 @@ def create_app(
         setup=setup_from_env(settings.benchmark) if benchmark is _DEFAULT else benchmark, require_key=require_account,
         max_input_chars=settings.max_prompt_chars, live_terms=contract_terms if market is not None else None,
         optional_key=optional_account, gateway=gateway, require_reader=require_benchmark_reader, paid_operations=paid_operations,
-        account_keys=store.account_key_ids,
+        account_keys=store.account_key_ids, instances=instances,
     )  # fmt: skip
+    # Before the ledger's reconcile on the same timer: a paid run of a dead process is then a refund owed.
+    answer_jobs.every_sweep(shadows.fail_interrupted)
+    answer_jobs.every_sweep(app.state.benchmarks.fail_interrupted)
     add_payment_routes(app, gateway, limit_ip)
     if gateway is not None:
         # After the benchmark table exists: a paid run that a restart cut off, or that failed, is a refund owed.
@@ -574,6 +629,34 @@ def create_app(
             "database": store.kind,
         }
         return JSONResponse(body, status_code=200 if reachable else 503)
+
+    @app.get("/", include_in_schema=False)
+    def index(request: Request) -> Response:
+        """The bare address: a person gets the documentation, a program a list of where things are."""
+        headers = {"Vary": "Accept", "Cache-Control": "public, max-age=300"}
+        if "text/html" in request.headers.get("accept", ""):
+            return RedirectResponse(HOMEPAGE, status_code=302, headers=headers)
+        links = {"documentation": HOMEPAGE, "openapi": "/openapi.json", "info": "/v1/info", "health": "/healthz"}
+        return JSONResponse({"name": app.title, "version": __version__, **links}, headers=headers)
+
+    started, ready = time.monotonic(), threading.Event()
+
+    @app.get("/readyz", include_in_schema=False)
+    def readyz() -> JSONResponse:
+        """What a deployment waits for before it stops the old copy: the database answers and, in market mode,
+        the providers have quoted once. After `READY_ANYWAY_SECONDS` a service without quotes counts as ready:
+        providers that are down must not stop a deployment, and once ready this never asks them again."""
+        if not ready.is_set():
+            try:
+                if market is not None:
+                    market.relayer.worst_case(settings.task_classes[0])
+                ready.set()
+            except Exception as error:  # noqa: BLE001 - whatever is missing, the answer is "not yet"
+                if time.monotonic() - started < READY_ANYWAY_SECONDS:
+                    return JSONResponse({"status": "starting", "waiting_for": type(error).__name__}, status_code=503)
+                ready.set()
+        reachable = store.ping()
+        return JSONResponse({"status": "ready" if reachable else "database_unreachable"}, status_code=200 if reachable else 503)
 
     @route("get", "/v1/info")
     def info(_: IpSubject) -> dict[str, Any]:

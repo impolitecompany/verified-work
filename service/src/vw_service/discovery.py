@@ -49,7 +49,7 @@ CACHE_SECONDS = 60  # prices in the document follow the providers' quotes, so it
 INCOMPLETE_SECONDS = 5
 
 FULL_DOCUMENT = "/openapi-full.json"
-FREE_READS = ("/v1/info", "/v1/stats", "/v1/receipts/{receipt_id}", "/v1/payments/{payment_id}")
+FREE_READS = ("/v1/info", "/v1/providers", "/v1/stats", "/v1/receipts/{receipt_id}", "/v1/payments/{payment_id}")
 # (summary, tag, description or None to keep the route's own) of the operations a buyer sees.
 LISTING: dict[tuple[str, str], tuple[str, str, str | None]] = {
     ("/v1/answers", "post"): (
@@ -63,6 +63,7 @@ LISTING: dict[tuple[str, str], tuple[str, str, str | None]] = {
     ("/v1/payments/{payment_id}", "get"): ("Cost and refund of one payment", "Payments", None),
     ("/v1/receipts/{receipt_id}", "get"): ("Receipt of one job", "Answers", None),
     ("/v1/info", "get"): ("Task classes, limits and prices", "Service", None),
+    ("/v1/providers", "get"): ("Who can bid: model, vendor, operator, size and privacy", "Service", None),
     ("/v1/stats", "get"): ("What the market has settled", "Service", None),
     ("/v1/benchmarks", "post"): ("Benchmark the checked models on your own labelled examples", "Benchmarks", None),
     ("/v1/benchmarks/{benchmark_id}", "get"): ("Status and report of a benchmark", "Benchmarks", None),
@@ -106,6 +107,16 @@ RESPONSES: dict[str, tuple[str, dict[str, Any]]] = {
                 "decided_by": {"type": "string", "enum": ["low_cost", "mid", "trusted", "nobody"]},
                 "task_class": {"type": "string"},
                 "receipt_id": {"type": "string"},
+                "evidence": {
+                    "type": "array", "description": "what was checked about the answer, apart from who agreed on it",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "property": {"type": "string"},
+                            "result": {"type": "string", "enum": ["passed", "failed", "unknown"]},
+                        },
+                    },
+                },
                 "charged": {"type": "integer", "description": "what the settlement contract charged for the job"},
                 "payment": PAYMENT_SCHEMA,
             },
@@ -155,7 +166,9 @@ def listed(schema: dict[str, Any], paid: Collection[str]) -> dict[str, Any]:
     for path, operations in paths.items():
         if path in selling:
             operations = {"post": operations["post"]}
-        elif path not in FREE_READS and not any(path.startswith(f"{parent}/{{") for parent in selling):
+        elif path in FREE_READS:
+            operations = {"get": operations["get"]}
+        elif not any(path.startswith(f"{parent}/{{") for parent in selling):
             continue
         kept[path] = {}
         for method, operation in operations.items():

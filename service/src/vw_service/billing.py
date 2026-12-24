@@ -94,6 +94,8 @@ class Hold:
 class Billing:
     def __init__(self, settings: BillingSettings, signup: SignupSettings, store: Store, mailer: Mailer) -> None:
         self.settings, self.signup, self.store, self.mailer = settings, signup, store, mailer
+        # Set by the app in market mode: whether the receipt's job was already rejected (MarketStore.price_due_in).
+        self.already_rejected: Callable[[Connection, str], bool] | None = None
         with store.database.begin(True) as con:
             con.execute(SCHEMA)
 
@@ -176,6 +178,8 @@ class Billing:
                 decided_by, cost.attempts, cost.settlement_ref, self.store.now(),
             ),
         )  # fmt: skip
+        if self.already_rejected is not None and self.already_rejected(con, receipt_id):
+            self.refund_rejected_in(con, receipt_id)
 
     def recorded(self, hold: Hold, receipt_id: str, cost: ExecutionCost) -> None:
         """After a completed job's record is committed: the over-price flag in the log, and the credit notices."""
