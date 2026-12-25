@@ -659,7 +659,8 @@ class MppGateway:
         }  # fmt: skip
 
     def listing(self, low: int, high: int) -> dict[str, Any]:
-        """MPPscan's fields of `x-payment-info`: the USD price a challenge asks for, and how it is paid."""
+        """MPPscan's fields of `x-payment-info`: the USD price, from the least a purchase
+        ends up costing to the most a challenge asks for, and how it is paid."""
         mpp = {"method": "tempo", "intent": "charge", "currency": self.settings.currency}
         return {"price": usd_price(low, high, self.settings.decimals), "protocols": [{"mpp": mpp}]}
 

@@ -40,7 +40,7 @@ from .config import (
     public_pricing,
 )
 from .dashboard import add_dashboard_routes
-from .discovery import HOMEPAGE, PaymentInfo, install_discovery
+from .discovery import FULL_DOCUMENT, HOMEPAGE, PaymentInfo, install_discovery
 from .errors import ApiError, error_body
 from .evaluations import EvalItem, item_reservation, new_evaluation_id, run_evaluation
 from .evidence import Checks
@@ -237,7 +237,7 @@ def create_app(
         version=__version__,
     )  # fmt: skip
 
-    app = FastAPI(title="Impolite API", version=__version__)
+    app = FastAPI(title="Impolite API", version=__version__, openapi_url=FULL_DOCUMENT)
     app.state.settings = settings
     app.state.store = store
     app.state.pipeline = pipeline

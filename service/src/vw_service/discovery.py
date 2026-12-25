@@ -8,10 +8,16 @@ document.
 MPPscan reads the same file with its own fields (mppscan.com/discovery/spec): `info.x-guidance`, a contact,
 `x-payment-info.price` in USD and `.protocols`, and an auth mode on every operation: `security: []` when it is
 open, the API key when it needs one.
+
+While something is for sale without an account, `/openapi.json` holds only what such a buyer needs (`listed`):
+the paid operations, what follows from a purchase, and a few free reads. Every route is in
+`/openapi-full.json`, which `/docs` shows.
 """
 
 from __future__ import annotations
 
+import json
+import re
 import threading
 import time
 from collections.abc import Callable, Collection
@@ -41,6 +47,28 @@ A 202 means the job is still running: GET its poll_url until it is 200. GET /v1/
 cost and the refund. GET /v1/info lists the task classes and limits, and is free."""
 CACHE_SECONDS = 60  # prices in the document follow the providers' quotes, so it is rebuilt at most this often
 INCOMPLETE_SECONDS = 5
+
+FULL_DOCUMENT = "/openapi-full.json"
+FREE_READS = ("/v1/info", "/v1/providers", "/v1/stats", "/v1/receipts/{receipt_id}", "/v1/payments/{payment_id}")
+# (summary, tag, description or None to keep the route's own) of the operations a buyer sees.
+LISTING: dict[tuple[str, str], tuple[str, str, str | None]] = {
+    ("/v1/answers", "post"): (
+        "Verified answer to a short, checkable prompt", "Answers",
+        ("Two low-cost models from different vendors answer; if they disagree, a stronger model decides. For "
+        "classification, extraction, matching and routing. End the prompt with the exact form the answer must take. "
+        "The 402 asks for the most the job can cost; what it did not cost is refunded to the paying address, less "
+        "the refund's own network fee. A job still running after the wait returns 202 with a poll_url."),
+    ),
+    ("/v1/answers/{answer_id}", "get"): ("Result of an answer that was still running", "Answers", None),
+    ("/v1/payments/{payment_id}", "get"): ("Cost and refund of one payment", "Payments", None),
+    ("/v1/receipts/{receipt_id}", "get"): ("Receipt of one job", "Answers", None),
+    ("/v1/info", "get"): ("Task classes, limits and prices", "Service", None),
+    ("/v1/providers", "get"): ("Who can bid: model, vendor, operator, size and privacy", "Service", None),
+    ("/v1/stats", "get"): ("What the market has settled", "Service", None),
+    ("/v1/benchmarks", "post"): ("Benchmark the checked models on your own labelled examples", "Benchmarks", None),
+    ("/v1/benchmarks/{benchmark_id}", "get"): ("Status and report of a benchmark", "Benchmarks", None),
+    ("/v1/benchmarks/{benchmark_id}", "delete"): ("Delete a benchmark", "Benchmarks", None),
+}  # fmt: skip
 
 PaymentInfo = Callable[[], dict[str, Any] | None]
 
@@ -128,6 +156,33 @@ def _calls(dependant: Any) -> set[Any]:
     return {dependant.call}.union(*(_calls(inner) for inner in dependant.dependencies))
 
 
+def listed(schema: dict[str, Any], paid: Collection[str]) -> dict[str, Any]:
+    """The document for a buyer without an account; the full one when nothing is for sale to them."""
+    paths = schema["paths"]
+    selling = [path for path in paid if "x-payment-info" in paths.get(path, {}).get("post", {})]
+    if not any(paths[path]["post"]["x-payment-info"].keys() & {"price", "dynamic"} for path in selling):
+        return schema
+    kept: dict[str, Any] = {}
+    for path, operations in paths.items():
+        if path in selling:
+            operations = {"post": operations["post"]}
+        elif path in FREE_READS:
+            operations = {"get": operations["get"]}
+        elif not any(path.startswith(f"{parent}/{{") for parent in selling):
+            continue
+        kept[path] = {}
+        for method, operation in operations.items():
+            summary, tag, description = LISTING.get((path, method), (operation.get("summary", path), "Service", None))
+            kept[path][method] = operation | {"summary": summary, "tags": [tag]} | ({"description": description} if description else {})
+    components = schema.get("components", {})
+    schemas, waiting = components.get("schemas", {}), json.dumps(kept)
+    needed: dict[str, Any] = {}
+    while names := [name for name in re.findall(r'"#/components/schemas/([^"]+)"', waiting) if name not in needed]:
+        needed |= {name: schemas[name] for name in names}
+        waiting = json.dumps([schemas[name] for name in names])
+    return schema | {"paths": kept, "components": components | {"schemas": needed}}
+
+
 def install_discovery(
     app: FastAPI, paid: dict[str, PaymentInfo], categories: list[str], keyed: Collection[Callable[..., Any]] = ()
 ) -> None:
@@ -180,9 +235,7 @@ def install_discovery(
             return schema
 
     app.openapi = openapi  # type: ignore[method-assign]
-    # The directory asks for the document to be served with caching; FastAPI's own route sets no header.
-    app.router.routes[:] = [route for route in app.router.routes if getattr(route, "path", None) != "/openapi.json"]
 
     @app.get("/openapi.json", include_in_schema=False, response_model=None)
     def openapi_document() -> JSONResponse:
-        return JSONResponse(app.openapi(), headers={"Cache-Control": f"public, max-age={CACHE_SECONDS}"})
+        return JSONResponse(listed(app.openapi(), paid), headers={"Cache-Control": f"public, max-age={CACHE_SECONDS}"})
