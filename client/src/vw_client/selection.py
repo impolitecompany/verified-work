@@ -112,6 +112,7 @@ def select_pair_by_agreement(
     exclude: Collection[Address] = (),
     policy: PairingPolicy = PairingPolicy(),
     families: Mapping[Address, str] | None = None,
+    operators: Mapping[Address, str] | None = None,
     require: Collection[Address] = (),
 ) -> tuple[ProviderRecord, ProviderRecord]:
     """The pair for one job. Raises NotEnoughProviders if no pair of eligible providers fits the cost cap.
@@ -133,6 +134,8 @@ def select_pair_by_agreement(
     `families` names each provider's vendor family. When given, only pairs from two different
     families are candidates: two models from one vendor tend to make the same mistake, and their
     agreement is then not evidence. A provider it does not name is a family of its own.
+    `operators` does the same for who runs each provider: one operator can make both answers the same,
+    whatever the models. Different names do not prove separate control, only the same name disproves it.
     """
     pool = sorted(eligible(records, task_class, budget, fee_bps, exclude), key=lambda r: r.address)
     cost = {r.address: all_in(r.price, fee_bps) for r in pool}
@@ -141,6 +144,7 @@ def select_pair_by_agreement(
         for pair in combinations(pool, 2)
         if (max_total_cost is None or cost[pair[0].address] + cost[pair[1].address] <= max_total_cost)
         and (families is None or different_families(families, pair[0].address, pair[1].address))
+        and (operators is None or different_families(operators, pair[0].address, pair[1].address))
         and all(address in (pair[0].address, pair[1].address) for address in require)
     ]
     if not pairs:
@@ -171,6 +175,7 @@ def score_pairs(
     mid_settles: Fraction,
     policy: PairingPolicy = PairingPolicy(),
     families: Mapping[Address, str] | None = None,
+    operators: Mapping[Address, str] | None = None,
     max_total_cost: int | None = None,
 ) -> list[dict[str, object]]:
     """Every candidate pair with what the selector knows of it and two prices of a job, for routing studies.
@@ -182,6 +187,8 @@ def score_pairs(
     rows: list[dict[str, object]] = []
     for a, b in combinations(sorted(records, key=lambda r: r.address), 2):
         if families is not None and not different_families(families, a.address, b.address):
+            continue
+        if operators is not None and not different_families(operators, a.address, b.address):
             continue
         if max_total_cost is not None and cost[a.address] + cost[b.address] > max_total_cost:
             continue

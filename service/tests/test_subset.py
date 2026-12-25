@@ -154,3 +154,28 @@ def test_jobs_the_operator_pays_for_cannot_be_steered_to_a_dear_provider(world: 
         got = client.post("/v1/answers", json=body, headers={"Authorization": f"Bearer {raw}"})
         assert (got.status_code, got.json()["error"]["code"]) == (402, "limits_need_paid_credit")
         assert world.store.balance(given) == 1_000_000
+
+
+def test_one_operator_never_gives_both_answers(world: Market) -> None:
+    label(world, "a", name="Router")
+    label(world, "b", name=" ROUTER ")  # other vendors' models, one operator
+    for _ in range(4):
+        status, body = ask(world, {})
+        assert status == 200 and "c" in first_two(world, body)
+    status, body = ask(world, {"operators": ["router"]})
+    assert status == 422 and body["error"]["code"] == "too_few_providers" and body["error"]["operators"] == ["router"]
+    label(world, "c", name="Router")
+    assert ask(world, {})[0] == 503
+
+
+def test_a_trial_asks_two_operators_even_when_one_holds_the_lowest_bids(world: Market) -> None:
+    label(world, "a", name="Router")
+    label(world, "b", name="Router")
+    relayer = world.relayer
+    relayer.market = dataclasses.replace(relayer.market, trial_fanout=2)
+    quotes = {a: entry for a, entry in relayer.quotes("arith").items() if "low_cost" in entry[0].roles}
+    cheapest = min(quotes.values(), key=lambda entry: entry[1].price)[0]
+    relayer.market = dataclasses.replace(relayer.market, trial_fanout=3)
+    more = dict(quotes) | {"extra": (dataclasses.replace(cheapest, address="extra"), quotes[cheapest.address][1])}
+    chosen = relayer._shortlist(more, set())
+    assert {"router", "op c"} <= {row.operator for row, _ in chosen.values()}

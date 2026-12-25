@@ -155,6 +155,15 @@ class ProviderRow:
     size: str = ""
     privacy: str = ""
 
+    @property
+    def operator(self) -> str:
+        """Who runs it, for telling two providers apart; "" is unknown, and two unknowns may be the same."""
+        return " ".join(self.name.lower().split())
+
+    def may_pair(self, other: ProviderRow, cross_family: bool) -> bool:
+        """Whether agreement between the two counts: another operator, and another vendor's model."""
+        return (not self.operator or self.operator != other.operator) and not (cross_family and self.family == other.family)
+
     def with_roles(self, roles: tuple[str, ...]) -> ProviderRow:
         return replace(self, roles=roles)
 

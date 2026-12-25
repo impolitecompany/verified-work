@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import combinations
 
 from .errors import ApiError
 from .market_store import PRIVACY, SIZES, ProviderRow
@@ -54,12 +55,11 @@ class Subset:
         allowed = self.allowed(rows)
         first = [row for row in allowed if "low_cost" in row.roles]
         vendors = {row.family for row in first}
-        if len(first) < 2 or (cross_family and len(vendors) < 2):
-            need = "two providers whose models come from different vendors" if cross_family else "two providers"
+        if not any(a.may_pair(b, cross_family) for a, b in combinations(first, 2)):
+            need = "two providers run by different operators" + (", with models from different vendors" if cross_family else "")
             raise ApiError(
-                422, "too_few_providers", f"these limits leave {len(first)} of the {need} that a job needs"
-                if len(first) < 2 else f"these limits leave models of one vendor; a job needs {need}",
-                matching=len(first), vendors=sorted(vendors),
+                422, "too_few_providers", f"these limits leave {len(first)} provider(s) for the first two answers; a job needs {need}",
+                matching=len(first), vendors=sorted(vendors), operators=sorted({row.operator for row in first if row.operator}),
             )  # fmt: skip
         if not any("trusted" in row.roles for row in allowed):
             raise ApiError(
