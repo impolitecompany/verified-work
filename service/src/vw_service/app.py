@@ -124,7 +124,7 @@ class Envelope:
         status = 0
         headers = {name.decode("latin-1"): value.decode("latin-1") for name, value in scope["headers"]}
         length = headers.get("content-length")
-        sent = headers.get("x-edge-secret", "").encode("latin-1")
+        sent = headers.get("x-impolite-edge", "").encode("latin-1")
         edge = bool(self.edge_secret) and hmac.compare_digest(sent, self.edge_secret)
         scope["state"]["edge"] = edge
 
@@ -353,6 +353,11 @@ def create_app(
 
     def client_ip(request: Request) -> str:
         """The peer address, or the forwarded one only when configured as being behind a proxy."""
+        if request.state.edge:
+            # CloudFront writes "address:port" over whatever the client sent. The gateway behind it sees only the CDN.
+            viewer = request.headers.get("cloudfront-viewer-address", "").strip().rpartition(":")[0].strip("[]")
+            if viewer:
+                return viewer
         if settings.client_ip_header:
             # The gateway sets it over whatever the client sent. A request without it did not pass the gateway.
             address = request.headers.get(settings.client_ip_header, "").strip()

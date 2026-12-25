@@ -466,7 +466,7 @@ class Settings:
     trusted_proxy_hops: int = 1
     # Header in which the gateway puts the caller's address, replacing anything the client sent. Empty: not used.
     client_ip_header: str = ""
-    # A CDN in front of those proxies adds this secret in X-Edge-Secret: a request with it came through one more
+    # A CDN in front of those proxies adds this secret in X-Impolite-Edge: a request with it came through one more
     # trusted hop (EDGE_KEY_ENV). `edge_required` refuses every other request, once nothing calls the proxy behind the CDN directly.
     edge_required: bool = False
     # Which low-cost model stands for "one low-cost model alone" in evaluations. None: first of the pool.

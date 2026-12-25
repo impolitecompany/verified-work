@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import secrets
 import time
@@ -166,7 +167,14 @@ def hash_key(raw_key: str) -> str:
 
 
 def subject_for_ip(ip: str) -> str:
-    """Rate-limit rows hold a hash of the address, not the address. Pseudonymous at best for IPv4."""
+    """Rate-limit rows hold a hash of the address, not the address. Pseudonymous at best for IPv4.
+    One IPv6 caller holds a whole /64, so all of it counts as one."""
+    try:
+        parsed = ipaddress.ip_address(ip)
+    except ValueError:
+        parsed = None  # "unknown", or a test client's name
+    if isinstance(parsed, ipaddress.IPv6Address):
+        ip = str(parsed.ipv4_mapped or ipaddress.ip_network((parsed.packed[:8] + bytes(8), 64)))
     return hashlib.sha256(f"ip:{ip}".encode()).hexdigest()[:32]
 
 
