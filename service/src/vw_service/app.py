@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable
 from typing import Annotated, Any, TypeVar
 
+import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -51,6 +52,7 @@ from .mailer import Mailer, mailer_from
 from .market_api import MarketRuntime, add_market_routes, build_market
 from .mpp_gateway import MppGateway, add_payment_routes
 from .mpp_refunds import Refunder
+from .oauth import add_oauth_routes, providers_from
 from .pipeline import JobReport, Pipeline
 from .providers import LiveProviders, Providers, ProvidersUnavailable, RecordedProviders
 from .sessions import COOKIE as SESSION_COOKIE
@@ -211,9 +213,10 @@ def create_app(
     data_cipher: TokenCipher | None = _DEFAULT,
     runner: Runner | None = None,
     refunds: Refunder | None = _DEFAULT,
+    oauth_transport: httpx.BaseTransport | None = None,
 ) -> FastAPI:
-    """`providers`, `rng`, `market`, `store`, `benchmark`, `payments`, `mailer`, `data_cipher` and `runner` are
-    injection points for tests; by default all follow `settings`."""
+    """`providers`, `rng`, `market`, `store`, `benchmark`, `payments`, `mailer`, `data_cipher`, `runner` and
+    `oauth_transport` are injection points for tests; by default all follow `settings`."""
     configure()
     settings = settings or Settings.from_env(os.environ)
     store = store or Store(settings.database)
@@ -553,6 +556,10 @@ def create_app(
         add_session_routes(
             app, sessions=sessions, accounts=accounts, store=store, limit_ip=limit_ip, link_base=settings.signup.frontend_url
         )
+        add_oauth_routes(
+            app, providers=providers_from(settings.signup), sessions=sessions, accounts=accounts, store=store, limit_ip=limit_ip,
+            transport=oauth_transport,
+        )  # fmt: skip
     add_shadow_routes(
         app, settings=settings.shadow, store=store, shadows=shadows, queue=shadow_queue, runner_for=runner_for,
         billing=billing, require_key=require_key, require_account=require_account, check_prompt=check_prompt,

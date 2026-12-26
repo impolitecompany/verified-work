@@ -63,6 +63,13 @@ CREATE TABLE IF NOT EXISTS trial_grants (
     amount_micro BIGINT NOT NULL,
     created_at BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS identities (
+    provider TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    account_id BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (provider, subject)
+);
 CREATE UNIQUE INDEX IF NOT EXISTS accounts_address ON accounts(address_key);
 CREATE INDEX IF NOT EXISTS accounts_email ON accounts(email_key)
 """
@@ -190,18 +197,9 @@ class Accounts:
             key_of_address = str(row[4]) if row[4] is not None else address_key(contact)
             account = con.execute("SELECT id FROM accounts WHERE address_key = ?", (key_of_address,)).fetchone()
             created = account is None
-            # Another account under another form of the same address: this one stays separate, without a trial.
-            variant = created and con.execute(
-                "SELECT 1 FROM accounts WHERE email_key = ? AND address_key != ?", (key_of_email, key_of_address)
-            ).fetchone() is not None  # fmt: skip
+            variant = False
             if created:
-                account_id = int(con.execute(
-                    "INSERT INTO accounts (email_key, address_key, contact, created_at) VALUES (?, ?, '', ?) RETURNING id",
-                    (key_of_email, key_of_address, now),
-                ).fetchone()[0])  # fmt: skip
-                con.execute(
-                    "UPDATE accounts SET contact = ? WHERE id = ?", (self._seal(contact, f"account:{account_id}"), account_id)
-                )
+                account_id, variant = self._create_in(con, key_of_email, key_of_address, contact)
             else:
                 account_id = int(account[0])
                 active = con.execute(
@@ -228,6 +226,59 @@ class Accounts:
             "balance_usd": micro_to_usd_str(current.balance_micro),
             "notice": "Store the key now: only its hash is kept and it cannot be shown again.",
         }
+
+    def _create_in(self, con: Any, key_of_email: str, key_of_address: str, contact: str) -> tuple[int, bool]:
+        """A new account: (its id, whether another account has another form of the same address: this one stays
+        separate, without a trial)."""
+        variant = con.execute(
+            "SELECT 1 FROM accounts WHERE email_key = ? AND address_key != ?", (key_of_email, key_of_address)
+        ).fetchone() is not None  # fmt: skip
+        account_id = int(con.execute(
+            "INSERT INTO accounts (email_key, address_key, contact, created_at) VALUES (?, ?, '', ?) RETURNING id",
+            (key_of_email, key_of_address, self.store.now()),
+        ).fetchone()[0])  # fmt: skip
+        con.execute("UPDATE accounts SET contact = ? WHERE id = ?", (self._seal(contact, f"account:{account_id}"), account_id))
+        return account_id, variant
+
+    def _find_identity_in(self, con: Any, provider: str, subject: str, address: str) -> int | None:
+        row = con.execute("SELECT account_id FROM identities WHERE provider = ? AND subject = ?", (provider, subject)).fetchone()
+        if row is not None:
+            return int(row[0])
+        row = con.execute("SELECT id FROM accounts WHERE address_key = ?", (address_key(address),)).fetchone()
+        if row is None:
+            return None
+        self._link_in(con, provider, subject, int(row[0]))
+        return int(row[0])
+
+    def _link_in(self, con: Any, provider: str, subject: str, account_id: int) -> None:
+        con.execute(
+            "INSERT INTO identities (provider, subject, account_id, created_at) VALUES (?, ?, ?, ?)",
+            (provider, subject, account_id, self.store.now()),
+        )
+
+    def find_identity(self, provider: str, subject: str, address: str) -> int | None:
+        """The account a provider's user signs in to: the one linked to their id, else the one of their verified
+        address, which is linked now. None when there is neither."""
+        with self.store.database.begin(True) as con:
+            return self._find_identity_in(con, provider, subject, address)
+
+    def open_with_identity(self, provider: str, subject: str, address: str) -> tuple[int, bool]:
+        """`find_identity`, creating the account (with its trial credit, if due) when there is none. Returns
+        (account id, whether it is new). Nobody sees the new account's first key, so it is revoked at once: it
+        only holds the balance, and the owner makes keys from the dashboard."""
+        with self.store.database.begin(True) as con:
+            found = self._find_identity_in(con, provider, subject, address)
+            if found is not None:
+                return found, False
+            key_of_email = email_key(address)
+            account_id, variant = self._create_in(con, key_of_email, address_key(address), exact(address))
+            key_id, _ = self.store.create_key_in(con, f"{provider} sign-up", account_id)
+            con.execute("UPDATE keys SET revoked_at = ? WHERE id = ?", (self.store.now(), key_id))
+            con.execute("UPDATE accounts SET wallet_key_id = ? WHERE id = ?", (key_id, account_id))
+            self._link_in(con, provider, subject, account_id)
+            trial = "not_eligible" if variant else self._grant_trial(con, key_of_email, account_id, key_id)
+        log(logger, "account_verified", account_id=account_id, key_id=key_id, new_account=True, trial=trial)
+        return account_id, True
 
     def _grant_trial(self, con: Any, key_of_email: str, account_id: int, key_id: int) -> str:
         amount = self.settings.trial_credit_micro

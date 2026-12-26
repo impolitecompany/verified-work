@@ -343,6 +343,10 @@ class SignupSettings:
     mail_api_key_env: str = "VW_MAIL_API_KEY"  # the NAME of the variable holding the email API key
     mail_from: str = ""
     mail_reply_to: str = ""  # optional Reply-To, e.g. a support inbox on another domain
+    # Sign-in with Google or GitHub (oauth.py): the public client id of each; empty turns it off. The secrets are
+    # read from VW_GOOGLE_CLIENT_SECRET and VW_GITHUB_CLIENT_SECRET.
+    google_client_id: str = ""
+    github_client_id: str = ""
     ses_region: str = ""  # the SES region; empty: boto3's default region
 
     @property
@@ -638,6 +642,8 @@ class Settings:
                 mail_api_key_env=env.get("VW_MAIL_API_KEY_ENV", "VW_MAIL_API_KEY").strip(),
                 mail_from=env.get("VW_MAIL_FROM", "").strip(),
                 mail_reply_to=env.get("VW_MAIL_REPLY_TO", "").strip(),
+                google_client_id=env.get("VW_GOOGLE_CLIENT_ID", "").strip(),
+                github_client_id=env.get("VW_GITHUB_CLIENT_ID", "").strip(),
                 ses_region=env.get("VW_SES_REGION", "").strip(),
             ),
             shadow=ShadowSettings(

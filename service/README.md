@@ -371,6 +371,15 @@ own (`VW_PUBLIC_URL`, `VW_FRONTEND_URL`) (`403 origin_not_allowed`). CORS answer
 `VW_CORS_ORIGINS`, with credentials allowed for those and no others. With `VW_FRONTEND_URL` set, the links
 in emails open `{VW_FRONTEND_URL}/verify?token=` and `{VW_FRONTEND_URL}/signin?token=`.
 
+**Google and GitHub.** `GET /v1/session/google` and `GET /v1/session/github` send a browser to sign in there; the
+provider returns it to `{VW_PUBLIC_URL}/v1/session/{provider}/callback`, the address to register with the provider.
+Only an address the provider says is verified is accepted. The first sign-in links the provider's user id to the
+account with exactly that address, or creates one with the same limits, denylist and trial as an emailed signup;
+after that the id alone decides, whatever the address becomes. The attempt (state and PKCE verifier) lives in a
+ten-minute cookie, and the provider's access token is dropped after the one lookup. An account made this way
+starts with no usable key: its owner makes one with `POST /v1/keys`. A sign-in that fails returns to
+`{VW_FRONTEND_URL}/signin?problem=` with a code.
+
 **Mail.** `VW_MAILER=ses` sends through Amazon SES (API v2) with credentials from boto3's default chain, from `VW_MAIL_FROM` (an address on a domain verified in SES), with an optional `VW_MAIL_REPLY_TO`; `VW_SES_REGION` picks the SES region. `VW_MAILER=http` POSTs `{"from","to","subject","text"}` with `Authorization: Bearer` (the key read
 from the variable named by `VW_MAIL_API_KEY_ENV`, default `VW_MAIL_API_KEY`) to `VW_MAIL_API_URL`. The log
 mailer writes links to the log and the service refuses to start with it unless `VW_DEV_MODE=1`. Outside it,
@@ -540,6 +549,8 @@ writes to the environment.
 | `VW_MAIL_API_URL`, `VW_MAIL_FROM` | none | the email API (for `http`) and the sender (for `http` and `ses`) |
 | `VW_MAIL_REPLY_TO`, `VW_SES_REGION` | none | optional Reply-To address; SES region (default: boto3's) |
 | `VW_MAIL_API_KEY_ENV` | `VW_MAIL_API_KEY` | the variable that holds the email API key |
+| `VW_GOOGLE_CLIENT_ID`, `VW_GOOGLE_CLIENT_SECRET` | none | sign-in with Google; the secret is required with the id |
+| `VW_GITHUB_CLIENT_ID`, `VW_GITHUB_CLIENT_SECRET` | none | sign-in with GitHub; the secret is required with the id |
 | `VW_SIGNUP_LINK_SECONDS` | `3600` | how long a verification or sign-in link works |
 | `VW_SIGNUPS_PER_IP_PER_DAY` | `5` | signups per address per UTC day |
 | `VW_SIGNUP_DENYLIST_FILE` | the packaged list | disposable email domains refused at signup |
