@@ -90,6 +90,7 @@ def build(
     cipher: TokenCipher | None = DATA_KEY,
     runner: Runner | None = None,
     providers: FakeProviders | None = None,
+    oauth: Any = None,
     **overrides: Any,
 ) -> World:
     clock = [START]
@@ -103,6 +104,7 @@ def build(
     store = Store(settings.database, clock=lambda: clock[0])
     providers = providers or FakeProviders()
     app = create_app(
-        settings, providers=providers, store=store, rng=random.Random(0), data_cipher=cipher, runner=runner, benchmark=None
+        settings, providers=providers, store=store, rng=random.Random(0), data_cipher=cipher, runner=runner, benchmark=None,
+        oauth_transport=oauth,
     )
     return World(TestClient(app, base_url=BASE), store, settings, providers, clock, app)
