@@ -149,10 +149,20 @@ class Impolite:
 
     def agent_status(self, run_id: str) -> dict[str, Any]:
         """Inspect the current prepaid run limit, held balance, spend and remaining room."""
+        result: dict[str, Any] = self._call("GET", self._run_path(run_id))
+        return result
+
+    def agent_resume(self, run_id: str) -> dict[str, Any]:
+        """Lift the pause an interrupted step left, after checking the run. The limit and spend do not change.
+        The interrupted step's key stays closed: send that step again with a new one."""
+        result: dict[str, Any] = self._call("POST", self._run_path(run_id) + "/resume", {})
+        return result
+
+    @staticmethod
+    def _run_path(run_id: str) -> str:
         if not 1 <= len(run_id) <= 96 or not run_id.isascii() or not all(c.isalnum() or c in "-_" for c in run_id):
             raise ValueError("invalid run id")
-        result: dict[str, Any] = self._call("GET", f"/v1/agent-runs/{run_id}")
-        return result
+        return f"/v1/agent-runs/{run_id}"
 
     def _answer(
         self,

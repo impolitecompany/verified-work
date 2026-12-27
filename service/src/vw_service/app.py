@@ -27,7 +27,7 @@ from vw_client.canonical import canonical
 
 from . import __version__
 from .accounts import Accounts, add_account_routes
-from .agent_runs import RunTerms, reserve_in
+from .agent_runs import RunTerms, check_step_in, reserve_in
 from .answer_jobs import AnswerJobs, Outcome, Retry
 from .benchmarks import ACCESS_TOKEN_PREFIX, BenchmarkSetup, add_benchmark_routes, data_cipher_from_env, setup_from_env
 from .billing import Billing, Hold
@@ -532,7 +532,12 @@ def create_app(
                 prior = reserve_in(con, key.wallet_id, agent, job, retry.key, hold.price, resolved)
             opened.append(job)
 
-        hold = billing.hold(key, resolved, kind, first=lambda con: answer_jobs.check_in(con, retry), then=open_job)
+        def check_job(con: Connection) -> None:
+            answer_jobs.check_in(con, retry)
+            if agent is not None and retry is not None:
+                check_step_in(con, retry.key)
+
+        hold = billing.hold(key, resolved, kind, first=check_job, then=open_job)
 
         def run() -> CheckedRun:
             return job_runner.run(prepared, prompt, resolved, key.id, kind=kind,

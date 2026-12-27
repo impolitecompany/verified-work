@@ -36,15 +36,21 @@ def scope_of(wallet: int, run_id: str) -> str:
     return hashlib.sha256(f"agent:{wallet}:{run_id}".encode()).hexdigest()
 
 
+def check_step_in(con: Connection, retry: str) -> None:
+    """Raises when the step was recorded before and its result is gone. Also run before the debit, so that a wallet
+    with no credit left is not told to add some for a step that cannot run again."""
+    if con.execute("SELECT 1 FROM prepaid_steps WHERE retry_key = ?", (retry,)).fetchone():
+        raise ApiError(
+            409, "agent_step_closed", "step already recorded, result unavailable; reconcile before continuing"
+        )
+
+
 def reserve_in(
     con: Connection, wallet: int, terms: RunTerms, job: str, retry: str, price: int, task: str
 ) -> tuple[bytes, ...]:
     if price <= 0 or price > terms.max_step_micro:
         raise ApiError(409, "step_over_budget", "the current price exceeds the step allowance", price=price)
-    if con.execute("SELECT 1 FROM prepaid_steps WHERE retry_key = ?", (retry,)).fetchone():
-        raise ApiError(
-            409, "agent_step_closed", "step already recorded, result unavailable; reconcile before continuing"
-        )
+    check_step_in(con, retry)
     scope = scope_of(wallet, terms.run_id)
     con.execute(
         "INSERT INTO prepaid_runs (scope, ceiling) VALUES (?, ?) ON CONFLICT (scope) DO NOTHING",
@@ -60,7 +66,7 @@ def reserve_in(
     if limit != terms.limit_micro:
         raise ApiError(409, "run_limit_changed", "a run's limit is fixed by its first admitted step")
     if paused:
-        raise ApiError(409, "run_paused", "an earlier attempt is uncertain; reconcile before continuing")
+        raise ApiError(409, "run_paused", "an earlier step was interrupted; check the run, then resume it")
     if active is not None:
         raise ApiError(409, "run_busy", "finish the previous step before submitting another")
     if price > limit - spent:
@@ -73,14 +79,28 @@ def reserve_in(
 
 
 def finish_in(
-    con: Connection, job: str, *, paid: bool, uncertain: bool, pair: tuple[bytes, ...] = (), task: str = ""
-) -> None:
-    """Consume or release only the active hold. A second finish has no effect."""
-    con.execute(
+    con: Connection, job: str, *, paid: bool, uncertain: bool, reopen: bool = False, pair: tuple[bytes, ...] = (),
+    task: str = "",
+) -> None:  # fmt: skip
+    """Consume or release only the active hold. A second finish has no effect. `reopen`: the step ended in a known
+    error with nothing charged, so its key is free for the same request again."""
+    done = con.execute(
         "UPDATE prepaid_runs SET spent = spent + CASE WHEN ? THEN reserved ELSE 0 END, reserved = 0, active_job = NULL, paused = ?,"
         " task = ?, first_provider = ?, second_provider = ? WHERE active_job = ?",
         (paid, int(uncertain), task, pair[0].hex() if pair else None, pair[1].hex() if pair else None, job),
-    )
+    ).rowcount
+    if done == 1 and reopen and not paid:
+        con.execute("DELETE FROM prepaid_steps WHERE job_id = ?", (job,))
+
+
+def resume_in(con: Connection, wallet: int, run_id: str) -> dict[str, int | bool]:
+    """Lifts the pause once the wallet's owner has checked the run. Limit, spend and closed steps stay as they are."""
+    scope = scope_of(wallet, run_id)
+    row = con.execute("SELECT active_job FROM prepaid_runs WHERE scope = ?", (scope,)).fetchone()
+    if row is not None and row[0] is not None:
+        raise ApiError(409, "run_busy", "a step is still pending; wait for it before resuming")
+    con.execute("UPDATE prepaid_runs SET paused = 0 WHERE scope = ?", (scope,))
+    return status_in(con, wallet, run_id)
 
 
 def status_in(con: Connection, wallet: int, run_id: str) -> dict[str, int | bool]:

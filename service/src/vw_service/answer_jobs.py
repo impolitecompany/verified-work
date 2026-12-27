@@ -91,7 +91,7 @@ MIGRATIONS = (
 RETRY_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS answer_jobs_retry ON answer_jobs(retry_key)"
 RETRY_KEY = re.compile(r"[\x21-\x7e]{1,200}")
 AGENT_INTERRUPTED = error_body(
-    "run_paused", "the step was interrupted. Check the run balance and reconcile before continuing"
+    "run_paused", "the step was interrupted and not charged. Check the run, then resume it with POST /v1/agent-runs/{run_id}/resume"
 )
 INTERRUPTED = error_body(
     "job_interrupted",
@@ -157,7 +157,7 @@ class AnswerJobs:
         self._owner = secrets.token_hex(8)
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="answers")
         self._lock = threading.Lock()
-        self._running = 0
+        self._running: set[str] = set()  # the jobs this process is working on now: only their heartbeats are renewed
         self._stop = threading.Event()
         self._hooks: list[Callable[[], object]] = []
         with self._db.begin(True) as con:
@@ -240,12 +240,12 @@ class AnswerJobs:
                 self.check_in(con, retry)
                 job_id = self.open_in(con, route=route, key_id=key_id, payment_id=payment_id, retry=retry)
         with self._lock:
-            self._running += 1
+            self._running.add(job_id)
         try:
             future: Future[Outcome] = self._pool.submit(self._execute, job_id, work, hold, request_id)
         except BaseException:  # the pool is shut: the job never started
             with self._lock:
-                self._running -= 1
+                self._running.discard(job_id)
             self._finish(job_id, Outcome(503, INTERRUPTED), hold)
             raise
         try:
@@ -266,17 +266,19 @@ class AnswerJobs:
             except BaseException as error:
                 log(logger, "answer_job_error", job_id=job_id, request_id=request_id, error_type=type(error).__name__)
                 failed = error_body("internal_error", "internal error", request_id=request_id)
-                self._finish(job_id, Outcome(500, failed), hold)
+                self._finish(job_id, Outcome(500, failed), hold, uncertain=True)
                 raise
             self._finish(job_id, outcome, hold)
             return outcome
         finally:
             with self._lock:
-                self._running -= 1
+                self._running.discard(job_id)
 
-    def _finish(self, job_id: str, outcome: Outcome, hold: Hold | None) -> None:
+    def _finish(self, job_id: str, outcome: Outcome, hold: Hold | None, *, uncertain: bool = False) -> None:
         """Stores the result and, for a held price, keeps or gives back the hold: one transaction, and only
-        while the job is still running (a job a sweep already marked failed had its hold given back then)."""
+        while the job is still running (a job a sweep already marked failed had its hold given back then).
+        `uncertain`: the job died of something unforeseen, which pauses an agent's run. An error the service
+        names (no pair of providers, say) does not: nothing was charged and the step may be sent again."""
         run = outcome.run
         kept = hold is not None and run is not None and run.completed
         try:
@@ -300,7 +302,7 @@ class AnswerJobs:
                 if claimed == 1 and job_id.startswith("ans_agent_"):
                     event = run.raw.event if kept and run is not None else None
                     agent_runs.finish_in(
-                        con, job_id, paid=kept, uncertain=outcome.status_code >= 500,
+                        con, job_id, paid=kept, uncertain=uncertain, reopen=outcome.status_code >= 400 and not uncertain,
                         pair=(event.provider_a, event.provider_b) if event else (), task=run.task_class if run else "",
                     )
         except Exception as error:
@@ -343,12 +345,16 @@ class AnswerJobs:
     # ---- heartbeats and the jobs of dead processes ---------------------------------------------
 
     def beat(self) -> None:
+        """Only the jobs under way here. One whose result could not be stored is no longer under way: its heartbeat
+        stops, and a sweep gives its hold back however busy this process is."""
         with self._lock:
-            if not self._running:
-                return
+            running = sorted(self._running)
+        if not running:
+            return
         with self._db.begin(True) as con:
             con.execute(
-                "UPDATE answer_jobs SET beat_at = ? WHERE owner = ? AND status = 'running'", (self._store.now(), self._owner)
+                f"UPDATE answer_jobs SET beat_at = ? WHERE owner = ? AND status = 'running' AND id IN ({', '.join('?' * len(running))})",
+                (self._store.now(), self._owner, *running),
             )
 
     def sweep(self) -> int:

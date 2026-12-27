@@ -20,6 +20,7 @@ from test_market_api import AGREE, NOBODY, SPLIT_MID_WRONG, specs
 
 from vw_service.app import create_app
 from vw_service.config import BillingSettings
+from vw_service.errors import ApiError
 from vw_service.market_api import MarketRuntime
 from vw_service.token_vault import TokenCipher
 
@@ -348,3 +349,51 @@ def test_agent_hundred_steps_refresh_eligibility_and_stop_at_limit(world: Market
     assert len(costs(world)) == 100 and world.store.balance(key) == PRICE
     assert [world.providers[name].access.calls for name in ("a", "b", "c")] == [100, 50, 50]
     assert client.get("/v1/agent-runs/long", headers=headers).json()["remaining_micro"] == 0
+
+
+def test_a_temporary_error_leaves_the_agent_run_open_and_a_crash_can_be_resumed(
+    world: Market, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client: TestClient = world.extra["client"]
+    key, raw = world.store.create_key("agent")
+    world.store.credit(key, 2 * PRICE, "test", funding="paid")
+    auth = {"Authorization": f"Bearer {raw}"}
+    request = {"prompt": AGREE, "run_id": "r", "limit_micro": 2 * PRICE, "max_step_micro": PRICE}
+
+    def step(name: str) -> Any:
+        return client.post("/v1/agent-answers", json=request, headers=auth | {"Idempotency-Key": name})
+
+    def state() -> Any:
+        return client.get("/v1/agent-runs/r", headers=auth).json()
+
+    def broken(error: Exception) -> Any:
+        def propose(*args: Any, **kwargs: Any) -> None:
+            raise error
+
+        return propose
+
+    with monkeypatch.context() as patch:
+        patch.setattr(world.relayer, "propose", broken(ApiError(503, "no_provider_pair", "none now")))
+        refused = step("s-1")
+    assert refused.status_code == 503 and refused.json()["error"]["code"] == "no_provider_pair"
+    assert not state()["paused"] and state()["remaining_micro"] == world.store.balance(key) == 2 * PRICE
+    assert step("s-1").json()["charged"] == PRICE  # the same request, once the providers are back
+
+    quiet = TestClient(world.extra["app"], raise_server_exceptions=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(world.relayer, "propose", broken(RuntimeError("unforeseen")))
+        crashed = quiet.post("/v1/agent-answers", json=request, headers=auth | {"Idempotency-Key": "s-2"})
+    assert crashed.status_code == 500 and state()["paused"] and world.store.balance(key) == PRICE
+    assert step("s-3").json()["error"]["code"] == "run_paused"
+    resume = "/v1/agent-runs/r/resume"
+    _, other = world.store.create_key("other")
+    assert client.post(resume).status_code == 401
+    assert client.post(resume, headers={"Authorization": f"Bearer {other}"}).status_code == 404 and state()["paused"]
+    assert client.post(resume, headers=auth).json() == {
+        "limit_micro": 2 * PRICE, "spent_micro": PRICE, "held_micro": 0, "remaining_micro": PRICE, "paused": False,
+    }  # fmt: skip
+    assert step("s-2").json()["error"]["code"] == "agent_step_closed"
+    assert step("s-3").json()["charged"] == PRICE and world.store.balance(key) == 0
+    # With nothing left in the wallet a closed step still says so, instead of asking for credit.
+    assert step("s-2").json()["error"]["code"] == "agent_step_closed"
+    assert len(costs(world)) == 2

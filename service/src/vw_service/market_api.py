@@ -39,7 +39,7 @@ from vw_client.settlement_backend import (
 from vw_client.signers import SignerError, distinct_roles, signer_for
 
 from . import __version__
-from .agent_runs import RunTerms, status_in
+from .agent_runs import RunTerms, resume_in, status_in
 from .answer_jobs import AnswerJobs, Outcome, Retry, outcome_of
 from .config import TASK_CLASS_PATTERN, ConfigError, MarketConfig, Settings, public_pricing
 from .discovery import PaymentInfo
@@ -789,6 +789,15 @@ def add_market_routes(
             raise ApiError(401, "missing_key", "agent runs require an API key")
         with store.database.begin(False) as con:
             return status_in(con, key.wallet_id, run_id)
+
+    @app.post("/v1/agent-runs/{run_id}/resume")
+    def agent_resume(run_id: str, key: MaybeKey) -> dict[str, int | bool]:
+        """Lifts the pause an interrupted step left. The limit and what was spent do not change; the interrupted
+        step's own key stays closed, so send that step again with a new one."""
+        if key is None:
+            raise ApiError(401, "missing_key", "agent runs require an API key")
+        with store.database.begin(True) as con:
+            return resume_in(con, key.wallet_id, run_id)
 
     def keyed_answer(
         rid: str, body: MarketAnswerRequest | AgentAnswerRequest, key: KeyRow, custodial: Signer, task_class: str, only: Subset | None,
