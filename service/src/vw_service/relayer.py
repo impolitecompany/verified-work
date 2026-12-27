@@ -48,7 +48,7 @@ from vw_client.provider_protocol import (
     TrustedReply,
 )
 from vw_client.ranking import NotEnoughProviders
-from vw_client.selection import score_pairs, select_pair_by_agreement
+from vw_client.selection import score_pairs, select_pair_by_agreement, split_cost
 from vw_client.settlement import (
     ZERO32,
     Domain,
@@ -576,6 +576,11 @@ class Relayer:
         reserved = budget_for(above, fee_bps, flat_fee)  # the flat per-job fee is reserved here, once
         room = budget - reserved if pair_cap is None else min(budget - reserved, pair_cap)
 
+        def all_in_price(quote: Quote) -> int:
+            return charge_for(quote.price, fee_bps)
+
+        on_split = split_cost(all_in_price(middle) if middle else None, all_in_price(top), self._mid_settles(task_class))
+
         def pick(without: Collection[Address], keep: Collection[Address] = ()) -> tuple[ProviderRecord, ProviderRecord]:
             low_cost = {address: entry for address, entry in candidates.items() if entry[1].provider not in without}
             names = {address: quote.provider for address, (_, quote) in low_cost.items()}
@@ -587,7 +592,7 @@ class Relayer:
                 ]
                 return select_pair_by_agreement(
                     records, history, class_id, budget, self._rng, fee_bps,
-                    trusted_cost=charge_for((middle or top).price, fee_bps), max_total_cost=room,
+                    trusted_cost=on_split, max_total_cost=room,
                     policy=self.policy,
                     families={q.provider: row.family for row, q in low_cost.values()} if self.market.cross_family else None,
                     operators={q.provider: row.operator for row, q in low_cost.values() if row.operator},
@@ -673,6 +678,11 @@ class Relayer:
             self._log_pair_scores(trace, candidates, class_id, task_class, budget - reserved, middle, top, (first, second))
         return Proposal(task_class, authorization, tuple(used))
 
+    def _mid_settles(self, task_class: str) -> Fraction:
+        """The share of split pairs the mid rung settles in a class, one half until there is something to go by."""
+        by_mid, by_top = self.db.split_deciders(task_class)
+        return Fraction(by_mid + 1, by_mid + by_top + 2)
+
     def _shortlist(
         self, candidates: Mapping[str, tuple[ProviderRow, Quote]], without: Collection[Address]
     ) -> dict[str, tuple[ProviderRow, Quote]]:
@@ -744,7 +754,7 @@ class Relayer:
             by_mid, by_top = self.db.split_deciders(task_class)
             rows = score_pairs(
                 records, history, class_id, fee_bps, mid_cost=charge_for(middle.price, fee_bps) if middle else None,
-                top_cost=charge_for(top.price, fee_bps), mid_settles=Fraction(by_mid + 1, by_mid + by_top + 2),
+                top_cost=charge_for(top.price, fee_bps), mid_settles=self._mid_settles(task_class),
                 policy=self.policy, max_total_cost=max_total,
                 families={q.provider: row.family for row, q in candidates.values()} if self.market.cross_family else None,
                 operators={q.provider: row.operator for row, q in candidates.values() if row.operator},

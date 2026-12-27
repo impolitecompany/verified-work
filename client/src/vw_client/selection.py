@@ -85,13 +85,19 @@ def expected_agreement(pair: PairRecord, a: ProviderRecord, b: ProviderRecord, p
     return (pair.agreed + prior_weight * prior) / (pair.jobs + prior_weight)
 
 
-def expected_charge(agreement: Fraction, cost_a: int, cost_b: int, trusted_cost: int) -> Fraction:
+def expected_charge(agreement: Fraction, cost_a: int, cost_b: int, trusted_cost: int | Fraction) -> Fraction:
     """What the caller should expect to pay for the pair. Costs are all-in (price plus the caller's fee half).
 
     On agreement both are paid. Otherwise the trusted provider is paid and at most one of the two
     can have matched it; the dearer one is assumed.
     """
     return agreement * (cost_a + cost_b) + (1 - agreement) * (trusted_cost + max(cost_a, cost_b))
+
+
+def split_cost(mid_cost: int | None, top_cost: int, mid_settles: Fraction) -> Fraction:
+    """What the rungs above a pair cost on average when it disagrees: the mid rung always, the last one for the
+    share of splits (1 - `mid_settles`) the mid rung does not settle; without a mid rung, the last one."""
+    return Fraction(top_cost) if mid_cost is None else mid_cost + (1 - mid_settles) * top_cost
 
 
 def different_families(families: Mapping[Address, str], a: Address, b: Address) -> bool:
@@ -107,7 +113,7 @@ def select_pair_by_agreement(
     rng: random.Random,
     fee_bps: int = 0,
     *,
-    trusted_cost: int,
+    trusted_cost: int | Fraction,
     max_total_cost: int | None = None,
     exclude: Collection[Address] = (),
     policy: PairingPolicy = PairingPolicy(),
@@ -120,12 +126,14 @@ def select_pair_by_agreement(
     `require`: only pairs that contain every one of these providers are candidates (a provider already
     known to hold an answer for the request, when its partner is being replaced).
 
-    `trusted_cost` is the caller's all-in cost of the trusted provider: what a disagreement costs.
+    `trusted_cost` is the caller's all-in cost of a disagreement: the trusted provider's, or with a mid rung
+    `split_cost`, what the rungs above the pair come to on average.
 
     1. Candidates: every pair of eligible providers (eligibility as in SPEC section 5) whose two
        all-in costs fit `max_total_cost`.
     2. Minimum evidence: if a provider in some candidate pair has fewer than `min_jobs` jobs in the
-       class, take the candidate pair whose (fewer jobs, more jobs) is smallest.
+       class, take the candidate pair whose (fewer jobs, more jobs) is smallest, and of those the one with
+       the lowest `expected_charge`: finding out about a provider is no reason to overpay for it.
     3. Exploration: otherwise, with probability `explore_bps / 10000`, take a candidate pair
        uniformly at random.
     4. Exploitation: otherwise take the candidate pair with the lowest `expected_charge`.
@@ -151,16 +159,15 @@ def select_pair_by_agreement(
         raise NotEnoughProviders(f"no usable pair among {len(pool)} eligible providers")
     rng.shuffle(pairs)  # so that min() below breaks ties at random, independent of input order
 
-    if any(r.jobs < policy.min_jobs for pair in pairs for r in pair):
-        return min(pairs, key=lambda pair: tuple(sorted((pair[0].jobs, pair[1].jobs))))
-    if rng.randrange(BPS) < policy.explore_bps:
-        return pairs[0]  # already uniformly shuffled
-
     def charge(pair: tuple[ProviderRecord, ProviderRecord]) -> Fraction:
         a, b = pair
         agreement = expected_agreement(history.get(task_class, a.address, b.address), a, b, policy.prior_weight)
         return expected_charge(agreement, cost[a.address], cost[b.address], trusted_cost)
 
+    if any(r.jobs < policy.min_jobs for pair in pairs for r in pair):
+        return min(pairs, key=lambda pair: (*sorted((pair[0].jobs, pair[1].jobs)), charge(pair)))
+    if rng.randrange(BPS) < policy.explore_bps:
+        return pairs[0]  # already uniformly shuffled
     return min(pairs, key=charge)
 
 
@@ -179,8 +186,8 @@ def score_pairs(
     max_total_cost: int | None = None,
 ) -> list[dict[str, object]]:
     """Every candidate pair with what the selector knows of it and two prices of a job, for routing studies.
-    It chooses nothing. `current` is the score `select_pair_by_agreement` ranks by (a split costs the one
-    rung it is given). `full` prices a split through the ladder: the mid rung, then the last rung with
+    It chooses nothing. `current` prices a split at the first rung above the pair only, as the selector did
+    until December 2026. `full`, what `select_pair_by_agreement` ranks by when it is given `split_cost`, prices a split through the ladder: the mid rung, then the last rung with
     probability 1 - `mid_settles` (the share of past splits in the class the mid rung settled); without a
     mid rung, the last rung. Both are expected caller charges, not the operator's upstream spend."""
     cost = {r.address: all_in(r.price, fee_bps) for r in records}
@@ -194,7 +201,7 @@ def score_pairs(
             continue
         pair = history.get(task_class, a.address, b.address)
         agreement = expected_agreement(pair, a, b, policy.prior_weight)
-        split_rungs = top_cost if mid_cost is None else mid_cost + (1 - mid_settles) * top_cost
+        split_rungs = split_cost(mid_cost, top_cost, mid_settles)
         rows.append(
             {
                 "a": "0x" + a.address.hex(), "b": "0x" + b.address.hex(), "jobs": pair.jobs, "agreed": pair.agreed,

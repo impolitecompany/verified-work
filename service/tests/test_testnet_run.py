@@ -33,7 +33,7 @@ ANSWER = {"all agree": "42", "middle decides": "7", "middle decides again": "6",
 
 
 def workload(prompts: tuple[str, ...]) -> Workload:
-    cost = dict(zip(MODELS, (100_000, 120_000, 110_000, 600_000, 5_000_000), strict=True))
+    cost = dict(zip(MODELS, (100_000, 90_000, 110_000, 600_000, 5_000_000), strict=True))
     return Workload(
         tasks=tuple(Task(prompt, "arith", ANSWER[prompt]) for prompt in prompts),
         answers={model: {prompt: (SCRIPT[prompt][i], cost[model]) for prompt in SCRIPT} for i, model in enumerate(MODELS)},
