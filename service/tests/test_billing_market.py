@@ -182,3 +182,15 @@ def test_a_settlement_refused_during_the_request_gives_the_price_back_once(world
     world.relayer.flush()
     refunds = [ref for _, _, ref in world.store.ledger_entries(key_id) if ref.startswith("refund:")]
     assert world.store.balance(key_id) == 1_000_000 and refunds == [f"refund:{row['receipt_id']}"]
+
+
+def test_a_retried_market_answer_is_one_settled_job(world: Market) -> None:
+    client: TestClient = world.extra["client"]
+    key_id, raw = world.store.create_key("retry")
+    world.store.credit(key_id, 5 * PRICE, "test", funding="paid")
+    headers = {"Authorization": f"Bearer {raw}", "Idempotency-Key": "order-1"}
+    sent = [client.post("/v1/answers", json={"prompt": AGREE}, headers=headers) for _ in range(3)]
+    assert [r.status_code for r in sent] == [200] * 3 and sent[0].json() == sent[1].json() == sent[2].json()
+    assert world.store.balance(key_id) == 4 * PRICE and len(costs(world)) == 1
+    other = client.post("/v1/answers", json={"prompt": AGREE, "providers": {"sizes": ["small"]}}, headers=headers)
+    assert other.status_code == 422, other.text

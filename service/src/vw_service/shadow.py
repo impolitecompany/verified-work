@@ -212,27 +212,37 @@ class ShadowStore:
         self, key_id: int, external_id: str | None, task_class: str, their_cost_nano: int | None, price: int,
         content: dict[str, Any], hold_reference: str | None = None,
     ) -> str:  # fmt: skip
+        with self._db.begin(True) as con:
+            return self.create_in(con, key_id, external_id, task_class, their_cost_nano, price, content, hold_reference)
+
+    def create_in(
+        self, con: Connection, key_id: int, external_id: str | None, task_class: str, their_cost_nano: int | None, price: int,
+        content: dict[str, Any], hold_reference: str | None = None,
+    ) -> str:  # fmt: skip
+        """`create` inside the transaction that takes the job's hold."""
         shadow_id = "shd_" + secrets.token_urlsafe(16)
         now = self._store.now()
-        with self._db.begin(True) as con:
-            con.execute(
-                "INSERT INTO shadow_jobs (id, key_id, external_id, status, task_class, created_at, expires_at,"
-                " their_cost_nano, price_micro, sealed, hold_reference, owner) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    shadow_id, key_id, external_id, task_class, now, now + self._retention * DAY, their_cost_nano,
-                    price, self._seal(shadow_id, content), hold_reference,
-                    None if self._instances is None else self._instances.id,
-                ),
-            )  # fmt: skip
+        con.execute(
+            "INSERT INTO shadow_jobs (id, key_id, external_id, status, task_class, created_at, expires_at,"
+            " their_cost_nano, price_micro, sealed, hold_reference, owner) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                shadow_id, key_id, external_id, task_class, now, now + self._retention * DAY, their_cost_nano,
+                price, self._seal(shadow_id, content), hold_reference,
+                None if self._instances is None else self._instances.id,
+            ),
+        )  # fmt: skip
         return shadow_id
 
     def external_taken(self, key_ids: list[int], external_id: str) -> bool:
-        marks = ",".join("?" for _ in key_ids)
         with self._db.begin(False) as con:
-            row = con.execute(
-                f"SELECT 1 FROM shadow_jobs WHERE external_id = ? AND key_id IN ({marks})", (external_id, *key_ids)
-            ).fetchone()
-        return row is not None
+            return self.external_taken_in(con, key_ids, external_id)
+
+    @staticmethod
+    def external_taken_in(con: Connection, key_ids: list[int], external_id: str) -> bool:
+        marks = ",".join("?" for _ in key_ids)
+        return con.execute(
+            f"SELECT 1 FROM shadow_jobs WHERE external_id = ? AND key_id IN ({marks})", (external_id, *key_ids)
+        ).fetchone() is not None  # fmt: skip
 
     def running(self, shadow_id: str) -> None:
         with self._db.begin(True) as con:
@@ -523,20 +533,22 @@ def add_shadow_routes(
                 429, "shadow_queue_full", "too many shadow jobs are waiting; this one was not accepted and nothing was charged",
                 retry_after=5,
             )  # fmt: skip
+        content = {"task": body.task, "their_answer": body.their_answer} | ({"scoring": scoring} if scoring else {})
+        siblings, opened = store.account_key_ids(key.id), []
+
+        def still_new(con: Connection) -> None:  # the same id sent twice at once is one job
+            if body.id is not None and shadows.external_taken_in(con, siblings, body.id):
+                raise ApiError(409, "duplicate_id", "this account already sent a shadow job with that id")
+
+        def open_job(con: Connection, hold: Hold) -> None:
+            opened.append(shadows.create_in(con, key.id, body.id, task_class, their_cost, hold.price, content, hold.reference))
+
         try:
-            hold = billing.hold(key, task_class, "shadow")
+            hold = billing.hold(key, task_class, "shadow", first=still_new, then=open_job)
         except BaseException:
             queue.unreserve()
             raise
-        try:
-            shadow_id = shadows.create(
-                key.id, body.id, task_class, their_cost, hold.price, {"task": body.task, "their_answer": body.their_answer} | ({"scoring": scoring} if scoring else {}),
-                hold.reference,
-            )
-        except BaseException:
-            queue.unreserve()
-            billing.release(hold)
-            raise
+        shadow_id = opened[0]
         queue.submit(lambda: work(shadow_id, prepared, body.task, body.their_answer, task_class, hold, key, scoring))
         log(logger, "shadow_queued", shadow_id=shadow_id, key_id=key.id)
         return {"id": shadow_id, "status": "queued", "status_url": f"/v1/shadow/{shadow_id}", "price": hold.price}

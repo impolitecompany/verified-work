@@ -111,11 +111,26 @@ class Billing:
 
     # ---- the hold ------------------------------------------------------------------------
 
-    def hold(self, key: KeyRow, task_class: str, kind: str) -> Hold:
+    def hold(
+        self, key: KeyRow, task_class: str, kind: str, *, first: Callable[[Connection], None] | None = None,
+        then: Callable[[Connection, Hold], None] | None = None,
+    ) -> Hold:  # fmt: skip
+        """`first` runs before the debit and `then` after it, in its transaction; what either raises takes nothing.
+        `then` writes the job the hold pays for: whoever later finds the job gone gives the hold back through that
+        row, so a hold without one would be lost if the process died here."""
         price = self.price(task_class, kind, key)
         reference = f"hold:{kind}:{secrets.token_urlsafe(9)}"
         daily_cap, total_cap = self.signup.daily_trial_spend_micro, self.signup.total_trial_spend_micro
-        if not self.store.debit(key.id, price, reference, trial_daily_cap_micro=daily_cap, trial_total_cap_micro=total_cap):
+        with self.store.database.begin(True) as con:
+            if first is not None:
+                first(con)
+            trial = self.store.debit_in(
+                con, key.id, price, reference, trial_daily_cap_micro=daily_cap, trial_total_cap_micro=total_cap
+            )
+            hold = None if trial is None else Hold(key.id, reference, price, trial, task_class, kind)
+            if hold is not None and then is not None:
+                then(con, hold)
+        if hold is None:
             current = self.store.get_key(key.id)
             assert current is not None
             daily_left, total_left = self.store.trial_spend_left(daily_cap, total_cap)
@@ -143,11 +158,7 @@ class Billing:
                 f"{micro_to_usd_str(current.balance_micro)} USD. To add more, {self.settings.topup_instructions}",
                 price=price, balance=current.balance_micro, add_credit=self.settings.topup_instructions,
             )  # fmt: skip
-        trial = -sum(entry["trial"] for entry in self._entries(key.id, reference))
-        return Hold(key.id, reference, price, trial, task_class, kind)
-
-    def _entries(self, key_id: int, reference: str) -> list[dict[str, Any]]:
-        return [entry for entry in self.store.ledger_detail(key_id) if entry["reference"] == reference]
+        return hold
 
     def release(self, hold: Hold) -> None:
         """The job ended with no answer or failed: the hold comes back in full."""
@@ -219,6 +230,32 @@ class Billing:
             con.execute("UPDATE job_costs SET refunded = 1 WHERE receipt_id = ?", (receipt_id,))
             self.store.credit_in(con, int(row[0]), int(row[1]), f"refund:{receipt_id}", source=str(row[2]))
         return True
+
+    def unresolved_holds(self, older_than: int = 3600) -> list[dict[str, Any]]:
+        """Reads only: per-job holds older than `older_than` seconds that were neither kept as a price nor given back,
+        and that no open job accounts for. `job` says what is left of the job that took the hold, if anything."""
+        jobs = [(table, status) for table, status in (("answer_jobs", "status"), ("shadow_jobs", "status")) if has_table(self.store.database, table)]
+        found = []
+        with self.store.database.begin(False) as con:
+            rows = con.execute(
+                "SELECT l.key_id, l.reference, -l.amount_micro, -l.trial_micro, l.created_at FROM ledger l"
+                " WHERE l.kind = 'debit' AND (l.reference LIKE 'hold:answer:%' OR l.reference LIKE 'hold:shadow:%')"
+                " AND l.created_at < ? AND NOT EXISTS (SELECT 1 FROM job_costs c WHERE c.hold_reference = l.reference)"
+                " AND NOT EXISTS (SELECT 1 FROM ledger g WHERE g.kind = 'credit' AND (g.source = l.reference"
+                " OR g.reference = 'release:' || l.reference)) ORDER BY l.id",
+                (self.store.now() - older_than,),
+            ).fetchall()
+            for wallet, reference, price, trial, created in rows:
+                states = [
+                    str(row[0]) for table, status in jobs
+                    for row in con.execute(f"SELECT {status} FROM {table} WHERE hold_reference = ?", (reference,)).fetchall()
+                ]  # fmt: skip
+                if not {"running", "queued"} & set(states):
+                    found.append({
+                        "wallet": int(wallet), "reference": str(reference), "price_micro": int(price),
+                        "trial_micro": int(trial), "created_at": int(created), "job": states[0] if states else None,
+                    })  # fmt: skip
+        return found
 
     # ---- notices ---------------------------------------------------------------------------
 

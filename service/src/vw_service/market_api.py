@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated, Any, Literal, Self
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from vw_client.caller import SETTLEMENT_LOOKBACK_BLOCKS, find_settlement
@@ -39,7 +39,7 @@ from vw_client.settlement_backend import (
 from vw_client.signers import SignerError, distinct_roles, signer_for
 
 from . import __version__
-from .answer_jobs import AnswerJobs, Outcome, outcome_of
+from .answer_jobs import AnswerJobs, Outcome, Retry, outcome_of
 from .config import TASK_CLASS_PATTERN, ConfigError, MarketConfig, Settings, public_pricing
 from .discovery import PaymentInfo
 from .errors import ApiError
@@ -673,7 +673,10 @@ def add_market_routes(
     pending_doc: dict[int | str, dict[str, Any]] = {202: {"description": "Still running at VW_ANSWER_WAIT_SECONDS: poll `poll_url`"}}
 
     @app.post("/v1/answers", responses={402: {"description": "Payment required"}, **pending_doc})
-    def answers(request: Request, body: MarketAnswerRequest, key: MaybeKey) -> Response:
+    def answers(
+        request: Request, body: MarketAnswerRequest, key: MaybeKey,
+        idempotency_key: Annotated[str | None, Header(description="keyed requests: send the same key with a retry and it is one job, charged once")] = None,
+    ) -> Response:  # fmt: skip
         """A verified answer. Three ways to pay: an `authorization` the caller signed itself (non-custodial:
         the contract charges the caller's own channel credit); an API key (custodial: the service signs the job
         from an account it holds and debits the key's credit); or neither, which gets a 402 with an MPP
@@ -716,8 +719,15 @@ def add_market_routes(
         custodial = runtime.custodial
         if custodial is None:
             raise ApiError(501, "custodial_path_off", "this service holds no caller account; sign the job yourself")
+        retry = Retry.of(idempotency_key, key.wallet_id, body)
+        return jobs.once(retry, lambda: keyed_answer(rid, body, key, custodial, task_class, only, retry))
+
+    def keyed_answer(
+        rid: str, body: MarketAnswerRequest, key: KeyRow, custodial: Signer, task_class: str, only: Subset | None,
+        retry: Retry | None,
+    ) -> Response:  # fmt: skip
         if billed is not None and metered is not None:
-            hold, run_job = billed(key, body.prompt, task_class, only=only, checks=checks_of(body.checks))
+            hold, run_job, job_id = billed(key, body.prompt, task_class, only=only, checks=checks_of(body.checks), retry=retry)
             shape = metered
 
             def billed_work() -> Outcome:
@@ -725,7 +735,7 @@ def add_market_routes(
                 log_job(rid, run.raw, key.id, run.origin)
                 return Outcome(200, shape(answer_body(run.raw, "custodial", True), run, hold), run=run)
 
-            return jobs.submit(route="answers", key_id=key.id, work=billed_work, hold=hold, request_id=rid)
+            return jobs.submit(route="answers", key_id=key.id, work=billed_work, hold=hold, request_id=rid, job_id=job_id)
         origin = "operator" if key.operator or key.id in config.operator_key_ids else "third_party"
 
         def work() -> Outcome:
@@ -737,7 +747,7 @@ def add_market_routes(
             log_job(rid, result, key.id, origin)
             return Outcome(200, answer_body(result, "custodial", True))
 
-        return jobs.submit(route="answers", key_id=key.id, work=work, request_id=rid)
+        return jobs.submit(route="answers", key_id=key.id, work=work, request_id=rid, retry=retry)
 
     @app.post("/v1/try", responses=pending_doc)
     def try_it(request: Request, body: MarketAnswerRequest, subject: IpSubject) -> Response:

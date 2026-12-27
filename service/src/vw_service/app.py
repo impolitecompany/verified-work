@@ -15,7 +15,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, TypeVar
 
 import httpx
-from fastapi import BackgroundTasks, Depends, FastAPI, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -27,7 +27,7 @@ from vw_client.canonical import canonical
 
 from . import __version__
 from .accounts import Accounts, add_account_routes
-from .answer_jobs import AnswerJobs, Outcome
+from .answer_jobs import AnswerJobs, Outcome, Retry
 from .benchmarks import ACCESS_TOKEN_PREFIX, BenchmarkSetup, add_benchmark_routes, data_cipher_from_env, setup_from_env
 from .billing import Billing, Hold
 from .checked import CheckedRun, MarketRunner, PipelineRunner, Runner
@@ -42,6 +42,7 @@ from .config import (
 )
 from .credit_lock import CreditLock
 from .dashboard import add_dashboard_routes
+from .db import Connection
 from .discovery import FULL_DOCUMENT, HOMEPAGE, PaymentInfo, install_discovery
 from .errors import ApiError, error_body
 from .evaluations import EvalItem, item_reservation, new_evaluation_id, run_evaluation
@@ -253,7 +254,7 @@ def create_app(
             allow_origins=list(settings.cors_origins),
             allow_credentials=True,
             allow_methods=["GET", "POST", "DELETE"],
-            allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
+            allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-CSRF-Token"],
         )
     edge_secret = os.environ.get(EDGE_KEY_ENV, "").strip()
     if settings.edge_required and len(edge_secret) < 32:
@@ -509,16 +510,21 @@ def create_app(
 
     def start_billed(
         key: KeyRow, prompt: str, task_class: str | None, kind: str = "answer", only: Subset | None = None,
-        checks: Checks | None = None,
-    ) -> tuple[Hold, Callable[[], CheckedRun]]:
-        """One job billed per job, before it runs: checked and held. Returns the hold and the job to run; the
-        answer job that runs it keeps the hold or gives it back with the result (answer_jobs.py)."""
+        checks: Checks | None = None, retry: Retry | None = None,
+    ) -> tuple[Hold, Callable[[], CheckedRun], str]:
+        """One answer billed per job, before it runs: checked, held and opened as an answer job in one step. Returns
+        the hold, the job to run and the answer job's id; that job keeps the hold or gives it back with the result
+        (answer_jobs.py)."""
         job_runner = runner_for()
         prepared, resolved = job_runner.prepare(prompt, task_class, key.id)
-        hold = billing.hold(key, resolved, kind)
-        if only is not None and hold.trial > 0:  # credit we gave away must not be steered to a chosen provider
-            billing.release(hold)
-            raise ApiError(402, "limits_need_paid_credit", "trial credit cannot choose its providers; add paid credit or pay per request")
+        opened: list[str] = []
+
+        def open_job(con: Connection, hold: Hold) -> None:
+            if only is not None and hold.trial > 0:  # credit we gave away must not be steered to a chosen provider
+                raise ApiError(402, "limits_need_paid_credit", "trial credit cannot choose its providers; add paid credit or pay per request")
+            opened.append(answer_jobs.open_in(con, route="answers", key_id=key.id, hold=hold, retry=retry))
+
+        hold = billing.hold(key, resolved, kind, first=lambda con: answer_jobs.check_in(con, retry), then=open_job)
 
         def run() -> CheckedRun:
             return job_runner.run(prepared, prompt, resolved, key.id, kind=kind,
@@ -528,7 +534,7 @@ def create_app(
                 pair_cap=hold.price if only is not None else None,
             )
 
-        return hold, run
+        return hold, run, opened[0]
 
     def metered(body: dict[str, Any], run: CheckedRun, hold: Hold) -> dict[str, Any]:
         """The customer's view of a job billed per job: what it was charged, never what it cost to run. Built
@@ -737,18 +743,25 @@ def create_app(
         return answer_jobs.response(row)
 
     @route("post", "/v1/answers", responses={202: {"description": "Still running: poll `poll_url`"}})
-    def answers(request: Request, body: AnswerRequest, key: Key) -> Response:
+    def answers(
+        request: Request, body: AnswerRequest, key: Key,
+        idempotency_key: Annotated[str | None, Header(description="keyed requests: send the same key with a retry and it is one job, charged once")] = None,
+    ) -> Response:  # fmt: skip
         check_prompt(body.prompt)
+        retry = Retry.of(idempotency_key, key.wallet_id, body)
+        return answer_jobs.once(retry, lambda: new_answer(request, body, key, retry))
+
+    def new_answer(request: Request, body: AnswerRequest, key: KeyRow, retry: Retry | None) -> Response:
         request_id = _request_id(request)
         if settings.billing.per_job:
-            hold, run_job = start_billed(key, body.prompt, body.task_class)
+            hold, run_job, job_id = start_billed(key, body.prompt, body.task_class, retry=retry)
 
             def billed_work() -> Outcome:
                 run = run_job()
                 log_job(request_id, run.raw, key.id)
                 return Outcome(200, metered(answer_body(run.raw), run, hold), run=run)
 
-            return answer_jobs.submit(route="answers", key_id=key.id, work=billed_work, hold=hold, request_id=request_id)
+            return answer_jobs.submit(route="answers", key_id=key.id, work=billed_work, hold=hold, request_id=request_id, job_id=job_id)
         pipeline.task_class_for(body.task_class)
         calls = pipeline.begin(body.prompt, key.id)
 
@@ -758,7 +771,7 @@ def create_app(
             log_job(request_id, report, key.id)
             return Outcome(200, answer_body(report))
 
-        return answer_jobs.submit(route="answers", key_id=key.id, work=work, request_id=request_id)
+        return answer_jobs.submit(route="answers", key_id=key.id, work=work, request_id=request_id, retry=retry)
 
     @route("post", "/v1/try", responses={202: {"description": "Still running: poll `poll_url`"}})
     def try_it(request: Request, body: AnswerRequest, subject: IpSubject) -> Response:

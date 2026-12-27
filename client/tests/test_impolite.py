@@ -136,3 +136,33 @@ def test_benchmark_models_default_to_mpp_access(monkeypatch: pytest.MonkeyPatch)
     assert {type(model.access).__name__ for model in models.values()} == {"MppAccess"}
     # Without posted token prices the ceiling counts each call at its per-call limit (20000 base units).
     assert all(model.live and model.per_call_nano == 20_000_000 for model in models.values())
+
+
+def test_a_lost_response_is_asked_for_again_with_the_same_key() -> None:
+    keys: list[str] = []
+    replies: list[object] = [OSError("reset"), (504, {}), (200, {"answer": "4"})]
+
+    def transport(method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float) -> tuple[int, bytes]:
+        keys.append(headers["Idempotency-Key"])
+        reply = replies.pop(0)
+        if isinstance(reply, OSError):
+            raise reply
+        assert isinstance(reply, tuple)
+        return reply[0], json.dumps(reply[1]).encode()
+
+    client = Impolite("vwk_x", "https://svc.test", transport=transport, sleep=lambda _: None)
+    assert client.answer("2+2") == {"answer": "4"}
+    assert len(keys) == 3 and len(set(keys)) == 1
+    replies += [(200, {"answer": "4"}), (200, {"answer": "4"})]
+    client.answer("2+2")  # another call is another job
+    client.answer("2+2", idempotency_key="order-7")
+    assert keys[3] != keys[0] and keys[4] == "order-7"
+    # It gives up after a few, and never repeats a request the service answered.
+    replies += [OSError("reset")] * 3
+    with pytest.raises(ServiceError) as caught:
+        client.answer("2+2")
+    assert caught.value.code == "unreachable" and not replies
+    replies.append((402, {"error": {"code": "credit_exhausted", "message": "m"}}))
+    with pytest.raises(ServiceError):
+        client.answer("2+2")
+    assert not replies
