@@ -33,6 +33,9 @@ class PairRecord:
     agreed: int  # those that passed by agreement
 
 
+NEAR_TIE_BPS = 500  # untried pairs this close to the cheapest expected charge count as equally cheap
+
+
 @dataclass(frozen=True)
 class PairingPolicy:
     explore_bps: int = 500  # share of jobs given to a uniformly random pair, in basis points
@@ -132,8 +135,9 @@ def select_pair_by_agreement(
     1. Candidates: every pair of eligible providers (eligibility as in SPEC section 5) whose two
        all-in costs fit `max_total_cost`.
     2. Minimum evidence: if a provider in some candidate pair has fewer than `min_jobs` jobs in the
-       class, take the candidate pair whose (fewer jobs, more jobs) is smallest, and of those the one with
-       the lowest `expected_charge`: finding out about a provider is no reason to overpay for it.
+       class, take the candidate pair whose (fewer jobs, more jobs) is smallest, and of those one
+       at random within NEAR_TIE_BPS of the lowest `expected_charge`: finding out about a provider is no
+       reason to overpay for it, and jobs that leave no record must not all go to the one cheapest pair.
     3. Exploration: otherwise, with probability `explore_bps / 10000`, take a candidate pair
        uniformly at random.
     4. Exploitation: otherwise take the candidate pair with the lowest `expected_charge`.
@@ -165,7 +169,10 @@ def select_pair_by_agreement(
         return expected_charge(agreement, cost[a.address], cost[b.address], trusted_cost)
 
     if any(r.jobs < policy.min_jobs for pair in pairs for r in pair):
-        return min(pairs, key=lambda pair: (*sorted((pair[0].jobs, pair[1].jobs)), charge(pair)))
+        fewest = min(sorted((a.jobs, b.jobs)) for a, b in pairs)
+        untried = [(charge(pair), pair) for pair in pairs if sorted((pair[0].jobs, pair[1].jobs)) == fewest]
+        limit = min(price for price, _ in untried) * (BPS + NEAR_TIE_BPS) / BPS
+        return next(pair for price, pair in untried if price <= limit)  # shuffled above
     if rng.randrange(BPS) < policy.explore_bps:
         return pairs[0]  # already uniformly shuffled
     return min(pairs, key=charge)

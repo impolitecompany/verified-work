@@ -157,8 +157,9 @@ class (exact `Fraction` arithmetic, defaults in `PairingPolicy`):
 1. Candidates: every pair of eligible providers (eligibility as in SPEC section 5) whose two all-in
    costs plus the trusted provider's all-in cost fit the budget.
 2. Minimum evidence (`min_jobs = 3`): if a provider in some candidate pair has fewer than 3 jobs in
-   the class, take the candidate pair with the fewest jobs, and of those the one with the lowest
-   expected charge: finding out about a provider is no reason to overpay for it.
+   the class, take the candidate pair with the fewest jobs, and of those one at random whose
+   expected charge is within 5% of the lowest: finding out about a provider is no reason to overpay for
+   it, and jobs that leave no record must not all go to the one cheapest pair.
 3. Exploration (`explore_bps = 500`): otherwise, with probability 5%, take a candidate pair uniformly
    at random.
 4. Exploitation: otherwise take the pair with the lowest expected charge

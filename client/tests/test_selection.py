@@ -427,3 +427,12 @@ def test_a_dear_last_rung_makes_agreement_worth_paying_for() -> None:
     assert split_cost(100, 2_000, Fraction(7, 10)) == 700 and split_cost(None, 2_000, Fraction(1)) == 2_000
     assert pick(100) == {C, D}  # the mid rung alone
     assert pick(split_cost(100, 2_000, Fraction(7, 10))) == {A, B}
+
+
+def test_untried_pairs_of_nearly_the_same_price_share_the_work() -> None:
+    records = [rec(A, price=10), rec(B, price=11), rec(C, price=12), rec(D, price=400)]
+    seen = Counter(
+        chosen(select_pair_by_agreement(records, PairHistory(), CLASS, 5_000, random.Random(s), trusted_cost=1_000)) for s in range(300)
+    )
+    assert set(seen) == {frozenset({A, B}), frozenset({A, C}), frozenset({B, C})}
+    assert min(seen.values()) > 60
