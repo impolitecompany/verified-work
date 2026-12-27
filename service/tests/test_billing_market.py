@@ -194,3 +194,32 @@ def test_a_retried_market_answer_is_one_settled_job(world: Market) -> None:
     assert world.store.balance(key_id) == 4 * PRICE and len(costs(world)) == 1
     other = client.post("/v1/answers", json={"prompt": AGREE, "providers": {"sizes": ["small"]}}, headers=headers)
     assert other.status_code == 422, other.text
+
+
+@pytest.mark.parametrize("path", ["answers", "shadow"])
+def test_a_prepaid_job_never_takes_a_pair_that_asks_more_than_its_price(tmp_path: Path, path: str) -> None:
+    much = 1_000 * (PRICE + 10_000)  # nano-dollars: more than a whole job brings in
+    dear = [
+        replace(s, initial_cost_nano=much, answers={p: (text, much) for p, (text, _) in s.answers.items()}) if s.name == "c" else s
+        for s in specs()
+    ]
+    with running_market(tmp_path, dear, task_classes=("arith",)) as market:
+        settings = replace(market.settings, billing=BillingSettings(mode="per_job", job_price_micro=PRICE, gas_nano_per_job=GAS))
+        app = create_app(
+            settings, market=MarketRuntime(market.relayer, market.caller), store=market.store,
+            data_cipher=TokenCipher(bytes(range(32))), benchmark=None,
+        )  # fmt: skip
+        client = TestClient(app)
+        key_id, raw = market.store.create_key("capped")
+        market.store.credit(key_id, 20 * PRICE, "test", funding="paid")
+        auth = {"Authorization": f"Bearer {raw}"}
+        body = {"prompt": AGREE} if path == "answers" else {"task": AGREE, "their_answer": "42"}
+        for _ in range(6):  # untried providers are taken at random: without the cap the dear one comes up
+            sent = client.post(f"/v1/{path}", json=body, headers=auth)
+            assert sent.status_code in (200, 202), sent.text
+        deadline = time.monotonic() + 20
+        while len(costs(market)) < 6 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        with market.store.database.begin(False) as con:
+            pairs = con.execute("SELECT provider_a, provider_b FROM market_jobs").fetchall()
+        assert len(pairs) == 6 and len({frozenset(p) for p in pairs}) == 1, pairs

@@ -484,7 +484,7 @@ def add_shadow_routes(
     ) -> None:  # fmt: skip
         shadows.running(shadow_id)
         try:
-            run = runner_for().run(prepared, task, task_class, key.id, kind="shadow", origin=origin_for(key, hold))
+            run = runner_for().run(prepared, task, task_class, key.id, kind="shadow", origin=origin_for(key, hold), pair_cap=hold.price)
         except Exception as error:  # noqa: BLE001 - a background job must always leave a final status
             code = error.code if isinstance(error, ApiError) else type(error).__name__
             shadows.finish(

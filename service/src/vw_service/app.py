@@ -529,9 +529,8 @@ def create_app(
         def run() -> CheckedRun:
             return job_runner.run(prepared, prompt, resolved, key.id, kind=kind,
                 origin=origin_for(key, hold), only=only, checks=checks,
-                # The price is flat and the bids are not: whoever steers the job to a pair must not make us pay more
-                # for it than the job brings in.
-                pair_cap=hold.price if only is not None else None,
+                # The price is flat and the bids are not: a pair that asks more than the job brings in is not taken.
+                pair_cap=hold.price,
             )
 
         return hold, run, opened[0]

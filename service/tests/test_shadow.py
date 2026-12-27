@@ -107,7 +107,7 @@ class BlockingRunner:
     def prepare(self, prompt: str, task_class: str | None, key_id: int | None) -> tuple[Any, str]:
         return None, task_class or "arith"
 
-    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str) -> CheckedRun:
+    def run(self, prepared: Any, prompt: str, task_class: str, key_id: int, *, kind: str, origin: str, pair_cap: int | None = None) -> CheckedRun:
         self.started.release()
         self.gate.wait(20)
         cost = ExecutionCost(model_nano=1_000, fee_micro=0, gas_nano=0)
