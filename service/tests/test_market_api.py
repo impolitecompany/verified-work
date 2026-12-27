@@ -42,7 +42,7 @@ def system_or(public: Any) -> Any:
 
 AGREE, SPLIT, SPLIT_MID_WRONG, NOBODY = "agree", "split", "split-mid-wrong", "nobody"
 HOLE = "hole"  # provider b has no usable answer for it
-COST = {"a": 100_000, "b": 120_000, "c": 110_000, "mid": 600_000, "top": 5_000_000}
+COST = {"a": 100_000, "b": 90_000, "c": 110_000, "mid": 600_000, "top": 5_000_000}
 
 
 def specs(**changes: dict[str, str]) -> list[ProviderSpec]:

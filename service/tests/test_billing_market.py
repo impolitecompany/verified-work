@@ -9,6 +9,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -223,3 +224,20 @@ def test_a_prepaid_job_never_takes_a_pair_that_asks_more_than_its_price(tmp_path
         with market.store.database.begin(False) as con:
             pairs = con.execute("SELECT provider_a, provider_b FROM market_jobs").fetchall()
         assert len(pairs) == 6 and len({frozenset(p) for p in pairs}) == 1, pairs
+
+
+def test_the_selector_prices_a_split_with_both_judges(world: Market, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vw_service import relayer as module
+
+    seen: list[Any] = []
+    real = module.select_pair_by_agreement
+    monkeypatch.setattr(module, "select_pair_by_agreement", lambda *a, **k: seen.append(k["trusted_cost"]) or real(*a, **k))
+    quotes = world.relayer.quotes("arith")
+    middle, top = world.relayer._rungs(quotes)
+    assert middle is not None
+    fee = world.relayer.backend.fee_bps()
+    world.relayer.propose(world.caller.address, AGREE, "arith", 1_000_000_000)
+    monkeypatch.setattr(world.relayer.db, "split_deciders", lambda _: (13, 7))
+    world.relayer.propose(world.caller.address, AGREE, "arith", 1_000_000_000)
+    mid_cost, top_cost = module.charge_for(middle.price, fee), module.charge_for(top.price, fee)
+    assert seen[0] == mid_cost + Fraction(1, 2) * top_cost and seen[-1] == mid_cost + Fraction(8, 22) * top_cost

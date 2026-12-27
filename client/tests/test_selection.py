@@ -22,6 +22,7 @@ from vw_client.selection import (
     expected_charge,
     score_pairs,
     select_pair_by_agreement,
+    split_cost,
 )
 
 OTHER = bytes([0x0C]) * 32
@@ -391,3 +392,38 @@ def test_score_pairs_prices_a_split_through_the_whole_ladder_and_chooses_nothing
     # Without a mid rung both prices send a split straight to the last rung.
     (bare,) = score_pairs([a, b], history, CLASS, 0, mid_cost=None, top_cost=1_000, mid_settles=Fraction(0))
     assert bare["full"] == bare["current"]
+
+
+def test_untried_pairs_are_tried_cheapest_first_and_never_above_the_cap() -> None:
+    records = [rec(A, price=900), rec(B, price=20), rec(C, price=10), rec(D, price=30)]
+    history = PairHistory()
+    for seed in range(20):
+
+        def pick(recs: list[ProviderRecord], cap: int | None = None, seed: int = seed) -> frozenset[bytes]:
+            return chosen(select_pair_by_agreement(recs, history, CLASS, 5_000, random.Random(seed), trusted_cost=100, max_total_cost=cap))
+
+        assert pick(records) == {B, C}
+        # Evidence still comes first: with those two tried once, the untried pair is next, dear or not.
+        tried = [rec(A, price=900), rec(B, 1, 1, 20), rec(C, 1, 1, 10), rec(D, price=30)]
+        assert pick(tried) == {A, D}
+        assert pick(tried, 100) != {A, D}
+
+
+def test_equal_untried_pairs_are_still_taken_at_random() -> None:
+    records = [rec(a) for a in (A, B, C, D)]
+    seen = {chosen(select_pair_by_agreement(records, PairHistory(), CLASS, 100, random.Random(s), trusted_cost=100)) for s in range(60)}
+    assert len(seen) == 6
+
+
+def test_a_dear_last_rung_makes_agreement_worth_paying_for() -> None:
+    policy = PairingPolicy(explore_bps=0, min_jobs=0)
+    records = [rec(A, 100, 95, 30), rec(B, 100, 95, 30), rec(C, 100, 80, 10), rec(D, 100, 80, 10)]
+    history = PairHistory([PairRecord(CLASS, A, B, 100, 95), PairRecord(CLASS, C, D, 100, 80)])
+
+    def pick(cost: int | Fraction) -> frozenset[bytes]:
+        rng = random.Random(0)
+        return chosen(select_pair_by_agreement(records, history, CLASS, 5_000, rng, trusted_cost=cost, policy=policy))
+
+    assert split_cost(100, 2_000, Fraction(7, 10)) == 700 and split_cost(None, 2_000, Fraction(1)) == 2_000
+    assert pick(100) == {C, D}  # the mid rung alone
+    assert pick(split_cost(100, 2_000, Fraction(7, 10))) == {A, B}
