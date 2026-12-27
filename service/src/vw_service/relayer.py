@@ -550,7 +550,7 @@ class Relayer:
     def propose(
         self, caller: Address, prompt: str, task_class: str, budget: int, nonce: int | None = None,
         exclude: Collection[Address] = (), prepare: bool = True, only: Subset | None = None,
-        pair_cap: int | None = None,
+        pair_cap: int | None = None, prior: tuple[bytes, ...] | None = None,
     ) -> Proposal:  # fmt: skip
         """Picks the pair and writes the authorization the caller is to sign. `nonce=None`: the relayer
         takes the caller's next consecutive nonce. With `prepare`, the pair is first asked whether it has
@@ -596,7 +596,7 @@ class Relayer:
                     policy=self.policy,
                     families={q.provider: row.family for row, q in low_cost.values()} if self.market.cross_family else None,
                     operators={q.provider: row.operator for row, q in low_cost.values() if row.operator},
-                    require=keep,
+                    require=keep, prior=prior,
                 )  # fmt: skip
 
         def is_ready(provider: Address) -> PrepareReport | None:
@@ -1215,7 +1215,7 @@ class Relayer:
     def answer_custodial(
         self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,
         train: bool = False, debit: bool = True, only: Subset | None = None,
-        pair_cap: int | None = None, checks: Checks | None = None,
+        pair_cap: int | None = None, checks: Checks | None = None, prior: tuple[bytes, ...] | None = None,
     ) -> MarketResult:  # fmt: skip
         """A request paid from an API key's credit. The service signs the job authorization with a
         caller key it holds: custodial. The key is debited `budget` before any provider works and gets
@@ -1225,7 +1225,7 @@ class Relayer:
                 trace.deadline = time.monotonic() + self.market.trial_seconds
             return self._answer_custodial(
                 signer, prompt, task_class, budget, key_id=key_id, origin=origin, train=train, debit=debit, only=only,
-                pair_cap=pair_cap, checks=checks,
+                pair_cap=pair_cap, checks=checks, prior=prior,
             )
 
     @contextmanager
@@ -1282,7 +1282,7 @@ class Relayer:
 
     def _answer_custodial(
         self, signer: Signer, prompt: str, task_class: str, budget: int, *, key_id: int | None, origin: str,
-        train: bool, debit: bool, only: Subset | None, pair_cap: int | None, checks: Checks | None,
+        train: bool, debit: bool, only: Subset | None, pair_cap: int | None, checks: Checks | None, prior: tuple[bytes, ...] | None = None,
     ) -> MarketResult:  # fmt: skip
         hold = f"hold:{secrets.token_urlsafe(9)}"
         if not debit:
@@ -1301,7 +1301,7 @@ class Relayer:
             # A job in which a provider did not commit cannot settle: propose again. A provider that declined
             # (no answer) is passed over, one that failed is left out; the customer sees none of this.
             for _ in range(3):
-                proposal = self.propose(signer.address, prompt, task_class, budget, exclude=failed, only=only, pair_cap=pair_cap)
+                proposal = self.propose(signer.address, prompt, task_class, budget, exclude=failed, only=only, pair_cap=pair_cap, prior=prior)
                 auth = proposal.authorization
                 signature = signer.sign_digest(self.domain.digest(auth.job_key()))
                 result = self.run(

@@ -436,3 +436,49 @@ def test_untried_pairs_of_nearly_the_same_price_share_the_work() -> None:
     )
     assert set(seen) == {frozenset({A, B}), frozenset({A, C}), frozenset({B, C})}
     assert min(seen.values()) > 60
+
+
+def test_agent_affinity_keeps_only_eligible_near_ties() -> None:
+    records = [rec(A, price=10), rec(B, price=11), rec(C, price=12), rec(D, price=400)]
+    for seed in range(20):
+
+        def pick(prior: tuple[bytes, ...], excluded: tuple[bytes, ...] = (), seed: int = seed) -> frozenset[bytes]:
+            pair = select_pair_by_agreement(
+                records,
+                PairHistory(),
+                CLASS,
+                5000,
+                random.Random(seed),
+                trusted_cost=1000,
+                prior=prior,
+                exclude=excluded,
+            )
+            return chosen(pair)
+
+        assert pick((B, C)) == {B, C}
+        assert pick((B, C), (B,)) == {A, C}
+        assert D not in pick((A, D))
+
+
+def test_agent_prices_both_preparations_even_when_only_one_wins() -> None:
+    records = [rec(A, 100, 100, 100), rec(B, 100, 100, 100), rec(C, 100, 100, 170)]
+    history = PairHistory([PairRecord(CLASS, A, B, 100, 50), PairRecord(CLASS, A, C, 100, 100)])
+    policy = PairingPolicy(explore_bps=0, prior_weight=1)
+
+    def pick(prior: tuple[bytes, ...] | None) -> frozenset[bytes]:
+        return chosen(
+            select_pair_by_agreement(
+                records,
+                history,
+                CLASS,
+                5000,
+                random.Random(1),
+                trusted_cost=200,
+                policy=policy,
+                require=(A,),
+                prior=prior,
+            )
+        )
+
+    assert pick(None) == {A, B}
+    assert pick(()) == pick((A, B)) == {A, C}

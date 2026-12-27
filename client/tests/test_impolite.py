@@ -166,3 +166,49 @@ def test_a_lost_response_is_asked_for_again_with_the_same_key() -> None:
     with pytest.raises(ServiceError):
         client.answer("2+2")
     assert not replies
+
+
+def test_agent_never_falls_back_to_ordinary_answer() -> None:
+    transport = Replies((404, {"error": {"code": "not_found", "message": "not available"}}))
+    client = Impolite("key", "https://svc.test", transport=transport)
+    with pytest.raises(ServiceError):
+        client.agent_step("draft", run_id="r", limit_micro=9000, max_step_micro=3000, idempotency_key="s-1")
+    with pytest.raises(ValueError):
+        client.agent_step("draft", run_id="r", limit_micro=9000, max_step_micro=3000, idempotency_key="")
+    with pytest.raises(ValueError):
+        client.agent_status("../other")
+
+
+def test_agent_retries_keep_the_same_budget_key_and_constraints() -> None:
+    sends: list[tuple[str, bytes | None]] = []
+
+    def send(
+        method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float
+    ) -> tuple[int, bytes]:
+        if method == "GET":
+            assert url == "https://svc.test/v1/agent-runs/r"
+            return 200, b'{"remaining_micro":6000}'
+        assert url == "https://svc.test/v1/agent-answers"
+        sends.append((headers["Idempotency-Key"], body))
+        return (504, b"{}") if len(sends) == 1 else (200, b'{"charged":3000}')
+
+    client = Impolite("key", "https://svc.test", transport=send, sleep=lambda _: None)
+    terms = {"providers": {"privacy": "no_retention"}, "checks": {"one_of": ["draft"]}}
+    result = client.agent_step(
+        "classify",
+        run_id="r",
+        limit_micro=9000,
+        max_step_micro=3000,
+        idempotency_key="s-1",
+        providers=terms["providers"],
+        checks=terms["checks"],
+    )
+    assert result["charged"] == 3000 and client.agent_status("r")["remaining_micro"] == 6000
+    assert sends[0] == sends[1] and sends[0][0] == "s-1"
+    assert json.loads(sends[0][1] or b"{}") == {
+        "prompt": "classify",
+        "run_id": "r",
+        "limit_micro": 9000,
+        "max_step_micro": 3000,
+        **terms,
+    }

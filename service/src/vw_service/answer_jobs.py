@@ -48,6 +48,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
+from . import agent_runs
 from .billing import Billing, Hold
 from .checked import CheckedRun
 from .db import Connection, add_missing_columns, has_table
@@ -89,6 +90,9 @@ MIGRATIONS = (
 )
 RETRY_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS answer_jobs_retry ON answer_jobs(retry_key)"
 RETRY_KEY = re.compile(r"[\x21-\x7e]{1,200}")
+AGENT_INTERRUPTED = error_body(
+    "run_paused", "the step was interrupted. Check the run balance and reconcile before continuing"
+)
 INTERRUPTED = error_body(
     "job_interrupted",
     "the job stopped before it finished because the service was restarted; nothing was charged for it on this "
@@ -157,7 +161,7 @@ class AnswerJobs:
         self._stop = threading.Event()
         self._hooks: list[Callable[[], object]] = []
         with self._db.begin(True) as con:
-            for statement in SCHEMA.split(";"):
+            for statement in (SCHEMA + ";" + agent_runs.SCHEMA).split(";"):
                 if statement.strip():
                     con.execute(statement)
         add_missing_columns(self._db, MIGRATIONS)
@@ -208,7 +212,8 @@ class AnswerJobs:
         retry: Retry | None = None,
     ) -> str:  # fmt: skip
         """Writes the job's row, in the transaction that takes its hold. Returns its id, for `submit`."""
-        job_id, now = "ans_" + secrets.token_urlsafe(16), self._store.now()
+        prefix = "ans_agent_" if route == "agent" else "ans_"
+        job_id, now = prefix + secrets.token_urlsafe(16), self._store.now()
         con.execute(
             "INSERT INTO answer_jobs (id, key_id, route, status, owner, beat_at, hold_reference, hold_micro,"
             " payment_id, created_at, retry_key, request_hash) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -292,9 +297,19 @@ class AnswerJobs:
                     self._billing.record_in(con, hold, run.receipt_id, run.decided_by, run.cost)
                 elif hold is not None:
                     self._billing.release_in(con, hold)
-        except Exception as error:  # noqa: BLE001 - the job stays running; the sweep gives its hold back
+                if claimed == 1 and job_id.startswith("ans_agent_"):
+                    event = run.raw.event if kept and run is not None else None
+                    agent_runs.finish_in(
+                        con, job_id, paid=kept, uncertain=outcome.status_code >= 500,
+                        pair=(event.provider_a, event.provider_b) if event else (), task=run.task_class if run else "",
+                    )
+        except Exception as error:
             log(logger, "answer_job_not_stored", job_id=job_id, error_type=type(error).__name__)
+            if job_id.startswith("ans_agent_"):
+                raise ApiError(503, "run_uncertain", "could not confirm the step. Reconcile before continuing") from error
             return
+        if claimed != 1 and job_id.startswith("ans_agent_"):
+            raise ApiError(503, "run_paused", "the step was interrupted. Reconcile before continuing")
         if kept:
             assert hold is not None and run is not None
             self._billing.recorded(hold, run.receipt_id, run.cost)
@@ -352,10 +367,13 @@ class AnswerJobs:
                 ).fetchone() is not None  # fmt: skip
                 if reference is not None and key_id is not None and int(price) > 0 and not billed:
                     self._store.credit_in(con, int(key_id), int(price), f"release:{reference}", source=str(reference))
+                agent = str(job_id).startswith("ans_agent_")
+                if agent:
+                    agent_runs.finish_in(con, str(job_id), paid=billed, uncertain=True)
                 con.execute(
                     "UPDATE answer_jobs SET status = 'failed', status_code = 503, body = ?, headers = '{}', finished_at = ?, retry_key = NULL"
                     " WHERE id = ? AND status = 'running'",
-                    (json.dumps(INTERRUPTED), now, job_id),
+                    (json.dumps(AGENT_INTERRUPTED if agent else INTERRUPTED), now, job_id),
                 )
             con.execute("DELETE FROM answer_jobs WHERE status <> 'running' AND finished_at < ?", (now - KEEP_SECONDS,))
         if rows:
