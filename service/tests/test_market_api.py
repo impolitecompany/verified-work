@@ -6,6 +6,8 @@ in-memory mirror of the contract; no payment and no transaction happens anywhere
 from __future__ import annotations
 
 import json
+import threading
+import time
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -726,7 +728,7 @@ def test_the_flat_fee_is_in_the_price_the_budget_the_authorization_and_the_recei
 
 
 def test_deposit_caps_are_published_and_a_voucher_over_them_gets_a_clear_refusal(world: Market, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(market_api, "INFO_CACHE_SECONDS", 0)  # the contract changes within the test
+    monkeypatch.setattr(market_api, "INFO_STALE_SECONDS", 0)  # the contract changes within the test
     held = world.backend.total_credit(TOKEN)
     assert api(world).get("/v1/info").json()["deposit_caps"] == {
         "max_credit_per_account": None, "max_total_per_token": None, "total_credit": held, "room": None,
@@ -1543,7 +1545,7 @@ def test_with_the_chain_backend_unsent_answers_become_unsigned_posts_for_the_ope
 
 
 def test_a_benchmark_in_market_mode_takes_its_fee_terms_from_the_contract(world: Market, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(market_api, "INFO_CACHE_SECONDS", 0)  # the contract changes within the test
+    monkeypatch.setattr(market_api, "INFO_STALE_SECONDS", 0)  # the contract changes within the test
     """Fee and flat fee are read from the settlement backend when the benchmark is queued, never from a constant."""
     from test_benchmarks import setup_for
     from vw_client.benchmark_demo import demo_set
@@ -1670,3 +1672,35 @@ def test_info_is_built_once_per_cache_window(world: Market, monkeypatch: pytest.
     for _ in range(5):
         assert client.get("/v1/info").json() == first
     assert len(built) == 1
+
+
+def test_nobody_waits_for_info_to_be_built_again(world: Market, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = api(world)
+    assert client.get("/v1/info").json()["flat_fee"] == 0
+    world.backend.set_flat_fee(2_500)
+    assert client.get("/v1/info").json()["flat_fee"] == 0  # fresh enough: the same body
+    entered, gate = threading.Event(), threading.Event()
+    real = world.backend.flat_fee
+
+    def slow() -> int:
+        entered.set()
+        assert gate.wait(20)
+        return real()
+
+    monkeypatch.setattr(world.backend, "flat_fee", slow)
+    monkeypatch.setattr(market_api, "INFO_CACHE_SECONDS", 0)
+    for _ in range(3):  # the build hangs and every visitor still gets the last body
+        assert client.get("/v1/info").json()["flat_fee"] == 0
+    assert entered.wait(10)
+    gate.set()
+    deadline = time.monotonic() + 10
+    while client.get("/v1/info").json()["flat_fee"] != 2_500 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert client.get("/v1/info").json()["flat_fee"] == 2_500
+
+
+def test_the_timer_builds_info_before_the_first_visitor(world: Market, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = api(world)
+    client.app.state.answer_jobs.tick()  # type: ignore[attr-defined]
+    monkeypatch.setattr(world.backend, "flat_fee", lambda: pytest.fail("built while a visitor waits"))
+    assert client.get("/v1/info").status_code == 200

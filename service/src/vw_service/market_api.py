@@ -56,6 +56,8 @@ from .token_vault import TokenCipher, TokenKeyError
 logger = logging.getLogger("vw_service")
 TRIAL_BUCKET = "market_trial"
 INFO_CACHE_SECONDS = 30  # how long a built /v1/info body is served before it is built again
+INFO_STALE_SECONDS = 600  # an older body is still served this long, while a new one is built behind it
+INFO_WARM_SECONDS = 300  # the timer renews a body nobody asked for lately, so that no visitor waits for one
 HEX_ADDRESS = r"^0x[0-9a-fA-F]{40}$"
 HEX = r"^0x[0-9a-fA-F]*$"
 
@@ -517,11 +519,33 @@ def add_market_routes(
     def info(_: IpSubject) -> dict[str, Any]:
         # Built at most once per INFO_CACHE_SECONDS: each build reads the chain several times, and the node it
         # reads is the one settlement depends on, so a burst of page loads must not become a burst of RPC calls.
-        with info_lock:
-            now = time.monotonic()
-            if info_cache.get("body") is None or now - info_cache["at"] >= INFO_CACHE_SECONDS:
-                info_cache["body"], info_cache["at"] = build_info(), now
-            return dict(info_cache["body"])
+        # A build can wait seconds for a quote, so a visitor gets the last body and the build runs behind it.
+        body, age = info_cache.get("body"), time.monotonic() - info_cache.get("at", 0.0)
+        if body is None or age >= INFO_STALE_SECONDS:
+            with info_lock:
+                if info_cache.get("body") is None or time.monotonic() - info_cache["at"] >= INFO_STALE_SECONDS:
+                    info_cache.update(body=build_info(), at=time.monotonic())
+                body = info_cache["body"]
+        elif age >= INFO_CACHE_SECONDS:
+            threading.Thread(target=renew_info, daemon=True, name="info").start()
+        return dict(body)
+
+    def renew_info(older_than: float | None = None) -> None:
+        if not info_lock.acquire(blocking=False):
+            return  # somebody is building it
+        try:
+            limit = INFO_CACHE_SECONDS if older_than is None else older_than
+            if "at" not in info_cache or time.monotonic() - info_cache["at"] >= limit:
+                info_cache.update(body=build_info(), at=time.monotonic())
+        except Exception as error:  # noqa: BLE001 - the last body stands until INFO_STALE_SECONDS
+            log(logger, "info_not_renewed", error_type=type(error).__name__)
+        finally:
+            info_lock.release()
+
+    def keep_info_warm() -> None:
+        renew_info(INFO_WARM_SECONDS)
+
+    jobs.every_sweep(keep_info_warm)
 
     def build_info() -> dict[str, Any]:
         providers = relayer.db.providers("approved")
