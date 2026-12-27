@@ -445,44 +445,55 @@ class Store:
         cap today (all wallets together) may be spent, with `trial_total_cap_micro` only as much as is left of
         that cap over the deployment's life, and the rest must be paid credit. Both count a hold as spent from
         the moment it is taken until it is given back, so jobs running together cannot pass either cap."""
+        with self._db.begin(True) as con:
+            return self.debit_in(
+                con, key_id, amount_micro, reference, trial_daily_cap_micro=trial_daily_cap_micro,
+                trial_total_cap_micro=trial_total_cap_micro,
+            ) is not None  # fmt: skip
+
+    def debit_in(
+        self, con: Connection, key_id: int, amount_micro: int, reference: str, *, trial_daily_cap_micro: int | None = None,
+        trial_total_cap_micro: int | None = None,
+    ) -> int | None:  # fmt: skip
+        """`debit` inside a transaction the caller holds, so that the debit and the job it pays for are written
+        together or not at all. Returns the part taken from trial credit, or None when it is not covered."""
         if amount_micro <= 0:
             raise ValueError("debit must be a positive integer of micro-dollars")
-        with self._db.begin(True) as con:
-            wallet = self.wallet_in(con, key_id)
-            balance, trial = (int(v) for v in con.execute(
-                "SELECT balance_micro, trial_micro FROM keys WHERE id = ?", (wallet,)
-            ).fetchone())  # fmt: skip
-            usable_trial = trial
-            if trial_daily_cap_micro is not None:
-                spent = con.execute(
-                    "SELECT nano FROM spend WHERE day = ? AND bucket = ?", (self.today(), TRIAL_SPEND_BUCKET)
-                ).fetchone()
-                left = trial_daily_cap_micro - (0 if spent is None else int(spent[0]) // 1000)
-                usable_trial = max(0, min(usable_trial, left))
-            # Read (and seeded) before this debit is in the ledger, so the seed does not count it.
-            spent_total = self.trial_spent_total_in(con) if trial > 0 else 0
-            if trial_total_cap_micro is not None:
-                usable_trial = max(0, min(usable_trial, trial_total_cap_micro - spent_total))
-            from_trial = min(usable_trial, amount_micro)
-            if balance - trial < amount_micro - from_trial:
-                return False
-            con.execute(
-                "UPDATE keys SET balance_micro = balance_micro - ?, trial_micro = trial_micro - ? WHERE id = ?",
-                (amount_micro, from_trial, wallet),
-            )
-            con.execute(
-                "INSERT INTO ledger (key_id, kind, amount_micro, reference, created_at, trial_micro)"
-                " VALUES (?, 'debit', ?, ?, ?, ?)",
-                (wallet, -amount_micro, reference, self.now(), -from_trial),
-            )
-            if from_trial:
-                for day in (self.today(), LIFETIME_DAY):
-                    con.execute(
-                        "INSERT INTO spend (day, bucket, nano) VALUES (?, ?, ?)"
-                        " ON CONFLICT (day, bucket) DO UPDATE SET nano = spend.nano + excluded.nano",
-                        (day, TRIAL_SPEND_BUCKET, from_trial * 1000),
-                    )
-        return True
+        wallet = self.wallet_in(con, key_id)
+        balance, trial = (int(v) for v in con.execute(
+            "SELECT balance_micro, trial_micro FROM keys WHERE id = ?", (wallet,)
+        ).fetchone())  # fmt: skip
+        usable_trial = trial
+        if trial_daily_cap_micro is not None:
+            spent = con.execute(
+                "SELECT nano FROM spend WHERE day = ? AND bucket = ?", (self.today(), TRIAL_SPEND_BUCKET)
+            ).fetchone()
+            left = trial_daily_cap_micro - (0 if spent is None else int(spent[0]) // 1000)
+            usable_trial = max(0, min(usable_trial, left))
+        # Read (and seeded) before this debit is in the ledger, so the seed does not count it.
+        spent_total = self.trial_spent_total_in(con) if trial > 0 else 0
+        if trial_total_cap_micro is not None:
+            usable_trial = max(0, min(usable_trial, trial_total_cap_micro - spent_total))
+        from_trial = min(usable_trial, amount_micro)
+        if balance - trial < amount_micro - from_trial:
+            return None
+        con.execute(
+            "UPDATE keys SET balance_micro = balance_micro - ?, trial_micro = trial_micro - ? WHERE id = ?",
+            (amount_micro, from_trial, wallet),
+        )
+        con.execute(
+            "INSERT INTO ledger (key_id, kind, amount_micro, reference, created_at, trial_micro)"
+            " VALUES (?, 'debit', ?, ?, ?, ?)",
+            (wallet, -amount_micro, reference, self.now(), -from_trial),
+        )
+        if from_trial:
+            for day in (self.today(), LIFETIME_DAY):
+                con.execute(
+                    "INSERT INTO spend (day, bucket, nano) VALUES (?, ?, ?)"
+                    " ON CONFLICT (day, bucket) DO UPDATE SET nano = spend.nano + excluded.nano",
+                    (day, TRIAL_SPEND_BUCKET, from_trial * 1000),
+                )
+        return from_trial
 
     def balance(self, key_id: int) -> int:
         row = self.get_key(key_id)

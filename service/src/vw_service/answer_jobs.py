@@ -12,6 +12,11 @@ Billing per job: the price is held before the job starts (billing.py) and the ho
 the job. The job's result and the decision on the hold (kept as the price when the job completed with an
 answer, given back otherwise) are written in one transaction, and only while the job is still `running`, so a
 job is charged at most once however often it is polled, and never charged when its result could not be kept.
+The hold and the job's row are written in one transaction too (`open_in`), so no hold is ever without a row.
+
+Retries: a request with an `Idempotency-Key` is one job per account and key. Sent again it gets the same job: `202`
+while that runs, then its stored result, with nothing held or run again. A key sent with another request is refused.
+A job that ended in an error was not charged and gives its key up, so the same request may be sent again with it.
 
 Restarts: every process marks the jobs it runs with its own id and renews a heartbeat on them. A job whose
 heartbeat stopped (its process died: a restart, a crash, a deployment that did not wait) is marked failed by
@@ -27,8 +32,10 @@ Results are kept for `KEEP_SECONDS` after the job finished. Log lines carry ids 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
 import secrets
 import threading
 from collections.abc import Callable
@@ -43,7 +50,7 @@ from starlette.responses import Response
 
 from .billing import Billing, Hold
 from .checked import CheckedRun
-from .db import add_missing_columns, has_table
+from .db import Connection, add_missing_columns, has_table
 from .errors import ApiError, error_body
 from .logs import log
 from .store import DAY, Store
@@ -75,12 +82,39 @@ CREATE TABLE IF NOT EXISTS answer_jobs (
 );
 CREATE INDEX IF NOT EXISTS answer_jobs_status ON answer_jobs(status, beat_at)
 """
-MIGRATIONS = (("answer_jobs", "payment_id", "TEXT"),)  # the MPP payment that bought the job, when one did
+MIGRATIONS = (
+    ("answer_jobs", "payment_id", "TEXT"),  # the MPP payment that bought the job, when one did
+    ("answer_jobs", "retry_key", "TEXT"),  # hash of the account and its Idempotency-Key, while the key is taken
+    ("answer_jobs", "request_hash", "TEXT"),
+)
+RETRY_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS answer_jobs_retry ON answer_jobs(retry_key)"
+RETRY_KEY = re.compile(r"[\x21-\x7e]{1,200}")
 INTERRUPTED = error_body(
     "job_interrupted",
     "the job stopped before it finished because the service was restarted; nothing was charged for it on this "
     "service and any credit held for it was given back. Send the request again",
 )
+
+
+@dataclass(frozen=True)
+class Retry:
+    """A request that may be sent more than once and must be one job."""
+
+    key: str
+    request_hash: str
+
+    @classmethod
+    def of(cls, header: str | None, wallet_id: int, body: Any) -> Retry | None:
+        if header is None:
+            return None
+        if not RETRY_KEY.fullmatch(header):
+            raise ApiError(400, "bad_idempotency_key", "Idempotency-Key must be 1 to 200 printable characters without spaces")
+        request = json.dumps(jsonable_encoder(body), sort_keys=True)
+        return cls(hashlib.sha256(f"{wallet_id}:{header}".encode()).hexdigest(), hashlib.sha256(request.encode()).hexdigest())
+
+
+class Repeated(Exception):
+    """Another request with the same key opened its job first."""
 
 
 @dataclass
@@ -127,40 +161,88 @@ class AnswerJobs:
                 if statement.strip():
                     con.execute(statement)
         add_missing_columns(self._db, MIGRATIONS)
+        with self._db.begin(True) as con:
+            con.execute(RETRY_INDEX)
         self.sweep()
         if watch:
             threading.Thread(target=self._watch, daemon=True, name="answer-jobs").start()
 
     # ---- running a job ----------------------------------------------------------------------
 
+    def once(self, retry: Retry | None, start: Callable[[], Response]) -> Response:
+        """`start()`, unless this request was already sent: then the job it started the first time."""
+        if retry is None:
+            return start()
+        try:
+            return self._repeat(retry) or start()
+        except Repeated:
+            seen = self._repeat(retry)
+        if seen is None:  # the other one has just ended in an error and gave the key up
+            raise ApiError(409, "request_in_progress", "the same request was being handled; send it again", retry_after=1)
+        return seen
+
+    def _repeat(self, retry: Retry) -> Response | None:
+        with self._db.begin(False) as con:
+            row = con.execute("SELECT id, request_hash FROM answer_jobs WHERE retry_key = ?", (retry.key,)).fetchone()
+        if row is None:
+            return None
+        if str(row[1]) != retry.request_hash:
+            raise ApiError(422, "idempotency_key_reused", "this Idempotency-Key was already used for a different request")
+        job = self.get(str(row[0]))
+        if job is None:
+            return None
+        log(logger, "answer_repeated", job_id=job.id, key_id=job.key_id, status=job.status)
+        response = self.response(job)
+        response.headers["Idempotency-Replayed"] = "true"
+        return response
+
+    @staticmethod
+    def check_in(con: Connection, retry: Retry | None) -> None:
+        """Raises `Repeated` when the key is taken. Before the debit, so that a repeat is never told that the
+        credit the first request holds is missing."""
+        if retry is not None and con.execute("SELECT 1 FROM answer_jobs WHERE retry_key = ?", (retry.key,)).fetchone():
+            raise Repeated
+
+    def open_in(
+        self, con: Connection, *, route: str, key_id: int | None, hold: Hold | None = None, payment_id: str | None = None,
+        retry: Retry | None = None,
+    ) -> str:  # fmt: skip
+        """Writes the job's row, in the transaction that takes its hold. Returns its id, for `submit`."""
+        job_id, now = "ans_" + secrets.token_urlsafe(16), self._store.now()
+        con.execute(
+            "INSERT INTO answer_jobs (id, key_id, route, status, owner, beat_at, hold_reference, hold_micro,"
+            " payment_id, created_at, retry_key, request_hash) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                job_id, key_id, route, self._owner, now, hold.reference if hold else None, hold.price if hold else 0,
+                payment_id, now, retry.key if retry else None, retry.request_hash if retry else None,
+            ),
+        )  # fmt: skip
+        return job_id
+
     def submit(
         self, *, route: str, key_id: int | None, work: Callable[[], Outcome], hold: Hold | None = None,
         request_id: str = "", pending: Callable[[Response], Response] | None = None,
-        pending_extra: dict[str, Any] | None = None, payment_id: str | None = None,
+        pending_extra: dict[str, Any] | None = None, payment_id: str | None = None, retry: Retry | None = None,
+        job_id: str | None = None,
     ) -> Response:  # fmt: skip
         """Starts `work` and waits for it up to the deadline. Its exceptions are raised here when it ends in
-        time, so the app's handlers shape them as before; either way they are stored as its result. A hold is
-        given back if the job cannot even be stored. `pending` wraps the 202 (an MPP receipt header);
-        `payment_id` names the MPP payment that bought the job, so that it is reconciled once the job is dead."""
-        job_id = "ans_" + secrets.token_urlsafe(16)
-        try:
-            now = self._store.now()
+        time, so the app's handlers shape them as before; either way they are stored as its result. A job with a
+        hold was opened with it (`open_in`) and is named by `job_id`; any other is opened here. `pending` wraps
+        the 202 (an MPP receipt header); `payment_id` names the MPP payment that bought the job, so that it is reconciled once the job is dead."""
+        assert hold is None or job_id is not None, "a hold is taken together with its job"
+        if job_id is None:
             with self._db.begin(True) as con:
-                con.execute(
-                    "INSERT INTO answer_jobs (id, key_id, route, status, owner, beat_at, hold_reference, hold_micro,"
-                    " payment_id, created_at) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)",
-                    (
-                        job_id, key_id, route, self._owner, now, hold.reference if hold else None,
-                        hold.price if hold else 0, payment_id, now,
-                    ),
-                )  # fmt: skip
-        except BaseException:
-            if hold is not None:
-                self._billing.release(hold)
-            raise
+                self.check_in(con, retry)
+                job_id = self.open_in(con, route=route, key_id=key_id, payment_id=payment_id, retry=retry)
         with self._lock:
             self._running += 1
-        future: Future[Outcome] = self._pool.submit(self._execute, job_id, work, hold, request_id)
+        try:
+            future: Future[Outcome] = self._pool.submit(self._execute, job_id, work, hold, request_id)
+        except BaseException:  # the pool is shut: the job never started
+            with self._lock:
+                self._running -= 1
+            self._finish(job_id, Outcome(503, INTERRUPTED), hold)
+            raise
         try:
             outcome = future.result(timeout=self._wait)
         except FutureTimeout:
@@ -195,11 +277,11 @@ class AnswerJobs:
         try:
             with self._db.begin(True) as con:
                 claimed = con.execute(
-                    "UPDATE answer_jobs SET status = 'done', status_code = ?, body = ?, headers = ?, finished_at = ?"
-                    " WHERE id = ? AND status = 'running'",
+                    "UPDATE answer_jobs SET status = 'done', status_code = ?, body = ?, headers = ?, finished_at = ?,"
+                    " retry_key = CASE WHEN ? THEN NULL ELSE retry_key END WHERE id = ? AND status = 'running'",
                     (
                         outcome.status_code, json.dumps(jsonable_encoder(outcome.body)), json.dumps(outcome.headers),
-                        self._store.now(), job_id,
+                        self._store.now(), outcome.status_code >= 400, job_id,
                     ),
                 ).rowcount  # fmt: skip
                 if claimed != 1:
@@ -271,7 +353,7 @@ class AnswerJobs:
                 if reference is not None and key_id is not None and int(price) > 0 and not billed:
                     self._store.credit_in(con, int(key_id), int(price), f"release:{reference}", source=str(reference))
                 con.execute(
-                    "UPDATE answer_jobs SET status = 'failed', status_code = 503, body = ?, headers = '{}', finished_at = ?"
+                    "UPDATE answer_jobs SET status = 'failed', status_code = 503, body = ?, headers = '{}', finished_at = ?, retry_key = NULL"
                     " WHERE id = ? AND status = 'running'",
                     (json.dumps(INTERRUPTED), now, job_id),
                 )
@@ -307,4 +389,4 @@ class AnswerJobs:
         self._stop.set()
 
 
-__all__ = ["AnswerJobRow", "AnswerJobs", "Outcome", "outcome_of"]
+__all__ = ["AnswerJobRow", "AnswerJobs", "Outcome", "Retry", "outcome_of"]

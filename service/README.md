@@ -258,6 +258,26 @@ returns `503 job_interrupted`; if the old job finishes after that, nothing is ch
 `vw_client.Impolite.answer()` follows a `202` by polling, up to `answer_timeout` seconds in all (default
 600), and returns the answer as before.
 
+### Sending a request again: Idempotency-Key
+
+A response can be lost after the job was done. Send `POST /v1/answers` with an `Idempotency-Key` header (1 to 200
+printable characters, new for every job) and send the same key again after a timeout or a dropped connection: it is
+one job, charged once. The repeat gets `202` while the job runs and its stored result after that, with
+`Idempotency-Replayed: true`. This holds for requests with an API key; a caller-signed job has its nonce and an
+MPP-paid one its payment, and the header is ignored there.
+
+- A key belongs to the account. The same key with a different body is refused (`422 idempotency_key_reused`).
+- A result, `no_answer` included, is replayed for a day after the job finished. After that the key starts a new job.
+- A job that ended in an error (`job_interrupted`, for one) was not charged and frees its key, so the same request
+  sent again runs again. `409 request_in_progress` means the same: send it again.
+
+`vw_client.Impolite.answer()` does this by itself: it sends one key per call and repeats a request whose response did
+not arrive. Pass `idempotency_key` to keep the key across a restart of your own process.
+
+The price is held in the same transaction that writes the job, for answers and shadow jobs, so a process that stops at
+any point leaves either both or neither. `python -m vw_service.admin unresolved-holds` lists holds older than an hour
+that were neither kept nor given back and that no open job accounts for. It reads only.
+
 ### POST /v1/evaluations and GET /v1/evaluations/{id}
 
 "See it on your own data." Upload a JSON list of `{"prompt", "expected"}` (1..50 items with a key,

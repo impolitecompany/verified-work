@@ -75,6 +75,7 @@ def main(argv: list[str]) -> int:
     commands.add_parser("list-accounts")
     report = commands.add_parser("billing-report", help="price against execution cost per kind and class, and over-price jobs")
     report.add_argument("--days", type=int, default=30)
+    commands.add_parser("unresolved-holds", help="holds older than an hour that were neither kept nor given back (reads only)")
     board = commands.add_parser("dashboard", help="an account's dashboard as JSON, with our execution cost")
     board.add_argument("--account-id", type=int, required=True)
     board.add_argument("--days", type=int, default=30, choices=(7, 30))
@@ -172,13 +173,17 @@ def main(argv: list[str]) -> int:
             balance = f"{micro_to_usd_str(current.balance_micro)}\ttrial={micro_to_usd_str(current.trial_micro)}" if current else "-"
             wallet_terms = terms_text(current) if current else "-"
             print(f"{account_id}\tkeys={active}/{len(keys)}\t{balance}\t{wallet_terms}\tlast_grant={micro_to_usd_str(int(last_grant))}\tcreated_at={created}")
-    elif args.command == "billing-report":
+    elif args.command in ("billing-report", "unresolved-holds"):
         from .billing import Billing
         from .config import SignupSettings
         from .mailer import NullMailer
 
         billing = Billing(Settings.from_env({}).billing, SignupSettings(), store, NullMailer())
-        print(json.dumps(billing.report(store.now() - args.days * 86_400), indent=1))
+        if args.command == "billing-report":
+            print(json.dumps(billing.report(store.now() - args.days * 86_400), indent=1))
+        else:
+            holds = billing.unresolved_holds()
+            print(json.dumps({"count": len(holds), "price_micro": sum(h["price_micro"] for h in holds), "holds": holds}, indent=1))
     elif args.command == "dashboard":
         from .benchmarks import data_cipher_from_env
         from .dashboard import dashboard_data

@@ -9,7 +9,8 @@
 
 `answer` waits for the answer however long the job takes, up to `answer_timeout` seconds: when the service
 answers 202 (a job still running at its deadline, which it keeps under a gateway's request limit) the SDK
-polls the job's `poll_url` until the answer is there.
+polls the job's `poll_url` until the answer is there. Every call sends one `Idempotency-Key`; when a response does
+not arrive the SDK sends the same request with the same key again, and the service runs and charges it once.
 
 `shadow` is fire and forget: it puts the item on a bounded queue that one background thread sends, and
 returns at once with the reference it gave the item. When the queue is full the item is dropped and counted
@@ -28,6 +29,8 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
+
+SENDS = 3  # of one answer request whose response did not arrive
 
 Transport = Callable[[str, str, Mapping[str, str], bytes | None, float], tuple[int, bytes]]
 
@@ -79,9 +82,9 @@ class Impolite:
     def _call(self, method: str, path: str, body: Any = None) -> Any:
         return self._request(method, path, body)[1]
 
-    def _request(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
+    def _request(self, method: str, path: str, body: Any = None, extra: Mapping[str, str] | None = None) -> tuple[int, Any]:
         data = None if body is None else json.dumps(body).encode()
-        headers = {"Authorization": f"Bearer {self._key}", "Accept": "application/json"}
+        headers = {"Authorization": f"Bearer {self._key}", "Accept": "application/json", **(extra or {})}
         if data is not None:
             headers["Content-Type"] = "application/json"
         try:
@@ -97,16 +100,28 @@ class Impolite:
             raise ServiceError(status, str(problem.get("code", "http_error")), str(problem.get("message", "")))
         return status, parsed
 
-    def answer(self, prompt: str, task_class: str | None = None, *, timeout: float | None = None) -> dict[str, Any]:
+    def answer(
+        self, prompt: str, task_class: str | None = None, *, timeout: float | None = None, idempotency_key: str | None = None,
+    ) -> dict[str, Any]:  # fmt: skip
         """One verified answer (`POST /v1/answers`). A job the service is still running when it answers (202)
         is polled until it is done, for at most `timeout` seconds in all (default: `answer_timeout`). Raises
         `ServiceError`: 402 `credit_exhausted` when the credit is used up; `answer_pending` (status 202, with the
-        URL to poll in the message) when the answer is not there in time; the job's own error otherwise."""
+        URL to poll in the message) when the answer is not there in time; the job's own error otherwise. After `unreachable`, a 502
+        or a 504 the job may still have run: call again with the same `idempotency_key` to get that job."""
         body: dict[str, Any] = {"prompt": prompt}
         if task_class is not None:
             body["task_class"] = task_class
         deadline = time.monotonic() + (self._answer_timeout if timeout is None else timeout)
-        status, result = self._request("POST", "/v1/answers", body)
+        key = {"Idempotency-Key": idempotency_key or uuid.uuid4().hex}
+        for sent in range(1, SENDS + 1):
+            try:
+                status, result = self._request("POST", "/v1/answers", body, key)
+                break
+            except ServiceError as error:
+                lost = error.status in (0, 502, 504) or error.code == "request_in_progress"
+                if not lost or sent == SENDS or time.monotonic() + self._poll_seconds > deadline:
+                    raise
+                self._sleep(self._poll_seconds)
         while status == 202 and isinstance(result, dict) and result.get("poll_url"):
             url = str(result["poll_url"])
             wait = self._poll_wait(result)
