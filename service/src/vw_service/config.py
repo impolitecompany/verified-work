@@ -466,6 +466,7 @@ class Settings:
     # How long POST /v1/answers and /v1/try wait for their job before answering 202 with a URL to poll. A
     # proxy in front of the service cuts requests off (AWS API Gateway at 30 seconds), so this stays below.
     answer_wait_seconds: float = 25.0
+    agent_runs_enabled: bool = False
     eval_max_items: int = 50
     trial_eval_max_items: int = 5  # an unkeyed upload uses one trial run per item
     # The task classes callers may name. The operator sets them; the first is the default.
@@ -590,6 +591,7 @@ class Settings:
             trial_daily_spend_cap_nano=usd_to_nano(env.get("VW_TRIAL_DAILY_SPEND_CAP_USD", "1.00")),
             max_prompt_chars=_int(env, "VW_MAX_PROMPT_CHARS", cls.max_prompt_chars),
             max_body_bytes=_int(env, "VW_MAX_BODY_BYTES", cls.max_body_bytes),
+            agent_runs_enabled=_flag(env, "VW_AGENT_RUNS"),
             answer_wait_seconds=_seconds(env, "VW_ANSWER_WAIT_SECONDS", cls.answer_wait_seconds),
             eval_max_items=_int(env, "VW_EVAL_MAX_ITEMS", cls.eval_max_items),
             trial_eval_max_items=_int(env, "VW_TRIAL_EVAL_MAX_ITEMS", cls.trial_eval_max_items),

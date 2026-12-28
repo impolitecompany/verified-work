@@ -39,6 +39,7 @@ from vw_client.settlement_backend import (
 from vw_client.signers import SignerError, distinct_roles, signer_for
 
 from . import __version__
+from .agent_runs import RunTerms, Status, resume_in, scope_of, status_in
 from .answer_jobs import AnswerJobs, Outcome, Retry, outcome_of
 from .config import TASK_CLASS_PATTERN, ConfigError, MarketConfig, Settings, public_pricing
 from .discovery import PaymentInfo
@@ -245,6 +246,22 @@ class MarketAnswerRequest(BaseModel):
     checks: AnswerChecks | None = Field(
         default=None, description="rules to check the final answer against; the result is recorded in `evidence` and changes no payment"
     )
+
+
+class AgentAnswerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    prompt: str = Field(min_length=1)
+    task_class: str | None = Field(default=None, pattern=TASK_CLASS_PATTERN)
+    providers: ProviderLimits | None = None
+    checks: AnswerChecks | None = None
+    run_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,96}$")
+    limit_micro: int = Field(strict=True, gt=0, le=2**63 - 1)
+    max_step_micro: int = Field(strict=True, gt=0, le=2**63 - 1)
+
+
+class AgentResumeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pause_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,96}$", description="the interruption that was checked, from the run's status")
 
 
 class SignedRequest(BaseModel):
@@ -746,12 +763,65 @@ def add_market_routes(
         retry = Retry.of(idempotency_key, key.wallet_id, body)
         return jobs.once(retry, lambda: keyed_answer(rid, body, key, custodial, task_class, only, retry))
 
+    @app.post("/v1/agent-answers", responses=pending_doc)
+    def agent_answer(
+        request: Request, body: AgentAnswerRequest, key: MaybeKey,
+        idempotency_key: Annotated[str, Header()],
+    ) -> Response:
+        """A serial, prepaid checked step. Both limits use micro-USD. No external actions or transcript storage."""
+        if key is None:
+            raise ApiError(401, "missing_key", "agent steps require an API key")
+        custodial = runtime.custodial
+        if not settings.agent_runs_enabled or billed is None or metered is None or custodial is None:
+            raise ApiError(501, "agent_runs_off", "agent steps require enabled runs and per-job billing")
+        check_prompt(body.prompt)
+        task_class = task_class_of(body.task_class)
+        only = subset_of(body.providers)
+        retry = Retry.of(idempotency_key, key.wallet_id, body)
+        assert retry is not None
+        terms = RunTerms(body.run_id, body.limit_micro, body.max_step_micro)
+
+        def start() -> Response:
+            relayer.check_subset(task_class, only)
+            return keyed_answer(request_id(request), body, key, custodial, task_class, only, retry, terms)
+
+        return jobs.once(retry, start)
+
+    @app.get("/v1/agent-runs/{run_id}")
+    def agent_status(run_id: str, key: MaybeKey) -> dict[str, Status]:
+        """The wallet's current limit, charges, pending hold and remaining room, in micro-USD, and the pause if any."""
+        if key is None:
+            raise ApiError(401, "missing_key", "agent runs require an API key")
+        with store.database.begin(False) as con:
+            return status_in(con, key.wallet_id, run_id)
+
+    @app.post("/v1/agent-runs/{run_id}/resume")
+    def agent_resume(run_id: str, body: AgentResumeRequest, key: MaybeKey) -> dict[str, Status]:
+        """Lifts the pause an interrupted step left, named by the `pause_id` of the run's status. The limit and what
+        was spent do not change; the interrupted step's own key stays closed, so send that step again with a new one."""
+        if key is None:
+            raise ApiError(401, "missing_key", "agent runs require an API key")
+        outcome = "failed"
+        try:
+            with store.database.begin(True) as con:
+                state, lifted = resume_in(con, key.wallet_id, run_id, body.pause_id)
+            outcome = "resumed" if lifted else "not_paused"
+        except ApiError as error:
+            outcome = error.code
+            raise
+        finally:
+            log(
+                logger, "agent_run_resume", key_id=key.id, scope=scope_of(key.wallet_id, run_id), pause_id=body.pause_id,
+                at=store.now(), outcome=outcome,
+            )  # fmt: skip
+        return state
+
     def keyed_answer(
-        rid: str, body: MarketAnswerRequest, key: KeyRow, custodial: Signer, task_class: str, only: Subset | None,
-        retry: Retry | None,
+        rid: str, body: MarketAnswerRequest | AgentAnswerRequest, key: KeyRow, custodial: Signer, task_class: str, only: Subset | None,
+        retry: Retry | None, agent: RunTerms | None = None,
     ) -> Response:  # fmt: skip
         if billed is not None and metered is not None:
-            hold, run_job, job_id = billed(key, body.prompt, task_class, only=only, checks=checks_of(body.checks), retry=retry)
+            hold, run_job, job_id = billed(key, body.prompt, task_class, only=only, checks=checks_of(body.checks), retry=retry, agent=agent)
             shape = metered
 
             def billed_work() -> Outcome:
@@ -760,6 +830,7 @@ def add_market_routes(
                 return Outcome(200, shape(answer_body(run.raw, "custodial", True), run, hold), run=run)
 
             return jobs.submit(route="answers", key_id=key.id, work=billed_work, hold=hold, request_id=rid, job_id=job_id)
+        assert isinstance(body, MarketAnswerRequest)
         origin = "operator" if key.operator or key.id in config.operator_key_ids else "third_party"
 
         def work() -> Outcome:

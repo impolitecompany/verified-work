@@ -13,6 +13,8 @@ the payment rules are exactly the ones in `../SPEC.md` section 2. The pair of lo
 chosen by expected agreement (`vw_client.selection`, described in `../client/README.md`), per task
 class, from statistics that billed `/v1/answers` jobs build up in the database.
 
+For opt-in prepaid workflows see [Capped agent steps](AGENT_RUNS.md).
+
 ## Measured on the recorded tasks (synthetic tasks, n = 180)
 
 Default pool of five low-cost models, one task class per task type, tasks in id order, five runs with

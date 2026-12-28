@@ -48,6 +48,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
+from . import agent_runs
 from .billing import Billing, Hold
 from .checked import CheckedRun
 from .db import Connection, add_missing_columns, has_table
@@ -89,6 +90,9 @@ MIGRATIONS = (
 )
 RETRY_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS answer_jobs_retry ON answer_jobs(retry_key)"
 RETRY_KEY = re.compile(r"[\x21-\x7e]{1,200}")
+AGENT_INTERRUPTED = error_body(
+    "run_paused", "the step was interrupted and not charged. Check the run, then send its pause_id to POST /v1/agent-runs/{run_id}/resume"
+)
 INTERRUPTED = error_body(
     "job_interrupted",
     "the job stopped before it finished because the service was restarted; nothing was charged for it on this "
@@ -153,11 +157,11 @@ class AnswerJobs:
         self._owner = secrets.token_hex(8)
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="answers")
         self._lock = threading.Lock()
-        self._running = 0
+        self._running: set[str] = set()  # the jobs this process is working on now: only their heartbeats are renewed
         self._stop = threading.Event()
         self._hooks: list[Callable[[], object]] = []
         with self._db.begin(True) as con:
-            for statement in SCHEMA.split(";"):
+            for statement in (SCHEMA + ";" + agent_runs.SCHEMA).split(";"):
                 if statement.strip():
                     con.execute(statement)
         add_missing_columns(self._db, MIGRATIONS)
@@ -208,7 +212,8 @@ class AnswerJobs:
         retry: Retry | None = None,
     ) -> str:  # fmt: skip
         """Writes the job's row, in the transaction that takes its hold. Returns its id, for `submit`."""
-        job_id, now = "ans_" + secrets.token_urlsafe(16), self._store.now()
+        prefix = "ans_agent_" if route == "agent" else "ans_"
+        job_id, now = prefix + secrets.token_urlsafe(16), self._store.now()
         con.execute(
             "INSERT INTO answer_jobs (id, key_id, route, status, owner, beat_at, hold_reference, hold_micro,"
             " payment_id, created_at, retry_key, request_hash) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -235,12 +240,12 @@ class AnswerJobs:
                 self.check_in(con, retry)
                 job_id = self.open_in(con, route=route, key_id=key_id, payment_id=payment_id, retry=retry)
         with self._lock:
-            self._running += 1
+            self._running.add(job_id)
         try:
             future: Future[Outcome] = self._pool.submit(self._execute, job_id, work, hold, request_id)
         except BaseException:  # the pool is shut: the job never started
             with self._lock:
-                self._running -= 1
+                self._running.discard(job_id)
             self._finish(job_id, Outcome(503, INTERRUPTED), hold)
             raise
         try:
@@ -256,23 +261,31 @@ class AnswerJobs:
             try:
                 outcome = work()
             except ApiError as error:
-                self._finish(job_id, Outcome(error.status, error.body(), error.headers()), hold)
+                self._finish(job_id, Outcome(error.status, error.body(), error.headers()), hold, worked=not error.nothing_started)
                 raise
             except BaseException as error:
                 log(logger, "answer_job_error", job_id=job_id, request_id=request_id, error_type=type(error).__name__)
                 failed = error_body("internal_error", "internal error", request_id=request_id)
-                self._finish(job_id, Outcome(500, failed), hold)
+                self._finish(job_id, Outcome(500, failed), hold, uncertain=True)
                 raise
             self._finish(job_id, outcome, hold)
             return outcome
         finally:
             with self._lock:
-                self._running -= 1
+                self._running.discard(job_id)
 
-    def _finish(self, job_id: str, outcome: Outcome, hold: Hold | None) -> None:
+    def _finish(self, job_id: str, outcome: Outcome, hold: Hold | None, *, uncertain: bool = False, worked: bool = False) -> None:
         """Stores the result and, for a held price, keeps or gives back the hold: one transaction, and only
-        while the job is still running (a job a sweep already marked failed had its hold given back then)."""
+        while the job is still running (a job a sweep already marked failed had its hold given back then).
+        `uncertain`: the job died of something unforeseen. `worked`: it ended in an error the service names, but
+        after a provider may have been asked to work. Both pause an agent's run, because sending the step again
+        would buy that work again; after the second, the step's own request keeps returning its stored error. Any
+        other error came before all work: the run stays open and the step may be sent again."""
         run = outcome.run
+        agent = job_id.startswith("ans_agent_")
+        failed = outcome.status_code >= 400
+        if agent and failed and worked:
+            log(logger, "agent_step_unresolved", job_id=job_id, status_code=outcome.status_code)
         kept = hold is not None and run is not None and run.completed
         try:
             with self._db.begin(True) as con:
@@ -281,7 +294,7 @@ class AnswerJobs:
                     " retry_key = CASE WHEN ? THEN NULL ELSE retry_key END WHERE id = ? AND status = 'running'",
                     (
                         outcome.status_code, json.dumps(jsonable_encoder(outcome.body)), json.dumps(outcome.headers),
-                        self._store.now(), outcome.status_code >= 400, job_id,
+                        self._store.now(), failed and not (agent and worked), job_id,
                     ),
                 ).rowcount  # fmt: skip
                 if claimed != 1:
@@ -292,9 +305,19 @@ class AnswerJobs:
                     self._billing.record_in(con, hold, run.receipt_id, run.decided_by, run.cost)
                 elif hold is not None:
                     self._billing.release_in(con, hold)
-        except Exception as error:  # noqa: BLE001 - the job stays running; the sweep gives its hold back
+                if claimed == 1 and agent:
+                    event = run.raw.event if kept and run is not None else None
+                    agent_runs.finish_in(
+                        con, job_id, paid=kept, uncertain=uncertain or (failed and worked), reopen=failed and not (uncertain or worked),
+                        pair=(event.provider_a, event.provider_b) if event else (), task=run.task_class if run else "",
+                    )
+        except Exception as error:
             log(logger, "answer_job_not_stored", job_id=job_id, error_type=type(error).__name__)
+            if agent:
+                raise ApiError(503, "run_uncertain", "could not confirm the step. Reconcile before continuing") from error
             return
+        if claimed != 1 and agent:
+            raise ApiError(503, "run_paused", "the step was interrupted. Reconcile before continuing")
         if kept:
             assert hold is not None and run is not None
             self._billing.recorded(hold, run.receipt_id, run.cost)
@@ -328,12 +351,16 @@ class AnswerJobs:
     # ---- heartbeats and the jobs of dead processes ---------------------------------------------
 
     def beat(self) -> None:
+        """Only the jobs under way here. One whose result could not be stored is no longer under way: its heartbeat
+        stops, and a sweep gives its hold back however busy this process is."""
         with self._lock:
-            if not self._running:
-                return
+            running = sorted(self._running)
+        if not running:
+            return
         with self._db.begin(True) as con:
             con.execute(
-                "UPDATE answer_jobs SET beat_at = ? WHERE owner = ? AND status = 'running'", (self._store.now(), self._owner)
+                f"UPDATE answer_jobs SET beat_at = ? WHERE owner = ? AND status = 'running' AND id IN ({', '.join('?' * len(running))})",
+                (self._store.now(), self._owner, *running),
             )
 
     def sweep(self) -> int:
@@ -352,10 +379,13 @@ class AnswerJobs:
                 ).fetchone() is not None  # fmt: skip
                 if reference is not None and key_id is not None and int(price) > 0 and not billed:
                     self._store.credit_in(con, int(key_id), int(price), f"release:{reference}", source=str(reference))
+                agent = str(job_id).startswith("ans_agent_")
+                if agent:
+                    agent_runs.finish_in(con, str(job_id), paid=billed, uncertain=True)
                 con.execute(
                     "UPDATE answer_jobs SET status = 'failed', status_code = 503, body = ?, headers = '{}', finished_at = ?, retry_key = NULL"
                     " WHERE id = ? AND status = 'running'",
-                    (json.dumps(INTERRUPTED), now, job_id),
+                    (json.dumps(AGENT_INTERRUPTED if agent else INTERRUPTED), now, job_id),
                 )
             con.execute("DELETE FROM answer_jobs WHERE status <> 'running' AND finished_at < ?", (now - KEEP_SECONDS,))
         if rows:

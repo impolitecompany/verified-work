@@ -93,7 +93,23 @@ def summarise(world: Market, data: Any, results: list[tuple[int, Any]], key_id: 
             "final_bids": {c: provider.node.bid.price(c) for c in provider.node.task_classes},
             "pass_rate": {c: float(provider.node.bid.pass_rate(c)) for c in provider.node.task_classes},
         }
+    # A failed preparation can be missing from the relayer's records. Check each
+    # usable purchase and every reported reference against the simulated upstream.
+    purchases = {
+        (provider.hex, ref): item
+        for provider in world.providers.values()
+        for ref, item in provider.access.purchases.items()
+    }
+    with world.store.database.begin(False) as con:
+        rows = con.execute("SELECT provider, reference, amount FROM market_upstream WHERE confirmed = 1").fetchall()
+    reported = {(provider, ref) for provider, ref, _ in rows}
+    assert all(purchases[provider, ref][0] == int(amount) for provider, ref, amount in rows)
+    assert all(key in reported for key, (_, usable) in purchases.items() if usable)
     stats = world.market_store.stats()["all"]["third_party"]
+    assert stats["upstream_mpp_payments_total"] == {
+        "payments": len(reported),
+        "value": sum(purchases[key][0] for key in reported),
+    }
     return {
         "jobs": jobs,
         "status": {s: sum(r.status == s for _, r in results) for s in ("agreed", "resolved", "no_answer")},
@@ -137,10 +153,6 @@ def test_180_recorded_tasks_through_the_signed_protocol(tmp_path: Path) -> None:
     assert stats["jobs_settled"] == 180
     assert stats["jobs_agreed"] == report["status"]["agreed"]
     assert stats["distinct_callers"] == 1 and stats["distinct_providers_paid"] == {"wrapped": 5, "independent": 0}
-    # Every upstream purchase a provider reported is counted once. A provider whose purchase gave no usable
-    # answer says so before the job is written and takes no part in it, so those purchases go unreported.
-    calls = sum(p["upstream_calls"] for p in report["providers"].values())
-    assert calls - 40 <= stats["upstream_mpp_payments_total"]["payments"] <= calls
 
     # The ladder was used, and the result is at least as good as the trusted model alone (97.2% on these tasks).
     assert report["ladder"]["middle_decided"] > 0 and report["ladder"]["went_to_trusted"] > 0

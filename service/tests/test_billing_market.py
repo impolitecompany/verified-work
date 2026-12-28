@@ -6,6 +6,7 @@ its price; the admin report counts settlements. Offline: providers run on localh
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Iterator
 from dataclasses import replace
@@ -20,6 +21,7 @@ from test_market_api import AGREE, NOBODY, SPLIT_MID_WRONG, specs
 
 from vw_service.app import create_app
 from vw_service.config import BillingSettings
+from vw_service.errors import ApiError
 from vw_service.market_api import MarketRuntime
 from vw_service.token_vault import TokenCipher
 
@@ -29,7 +31,7 @@ PRICE, GAS = 50_000, 2_000_000  # 0.05 USD per job; 0.002 USD of gas per settlem
 @pytest.fixture
 def world(tmp_path: Path) -> Iterator[Market]:
     with running_market(tmp_path, specs(), task_classes=("arith", "trace")) as market:
-        settings = replace(market.settings, billing=BillingSettings(mode="per_job", job_price_micro=PRICE, gas_nano_per_job=GAS))
+        settings = replace(market.settings, agent_runs_enabled=True, billing=BillingSettings(mode="per_job", job_price_micro=PRICE, gas_nano_per_job=GAS))
         app = create_app(
             settings, market=MarketRuntime(market.relayer, market.caller), store=market.store,
             data_cipher=TokenCipher(bytes(range(32))), benchmark=None,
@@ -205,7 +207,7 @@ def test_a_prepaid_job_never_takes_a_pair_that_asks_more_than_its_price(tmp_path
         for s in specs()
     ]
     with running_market(tmp_path, dear, task_classes=("arith",)) as market:
-        settings = replace(market.settings, billing=BillingSettings(mode="per_job", job_price_micro=PRICE, gas_nano_per_job=GAS))
+        settings = replace(market.settings, agent_runs_enabled=True, billing=BillingSettings(mode="per_job", job_price_micro=PRICE, gas_nano_per_job=GAS))
         app = create_app(
             settings, market=MarketRuntime(market.relayer, market.caller), store=market.store,
             data_cipher=TokenCipher(bytes(range(32))), benchmark=None,
@@ -241,3 +243,211 @@ def test_the_selector_prices_a_split_with_both_judges(world: Market, monkeypatch
     world.relayer.propose(world.caller.address, AGREE, "arith", 1_000_000_000)
     mid_cost, top_cost = module.charge_for(middle.price, fee), module.charge_for(top.price, fee)
     assert seen[0] == mid_cost + Fraction(1, 2) * top_cost and seen[-1] == mid_cost + Fraction(8, 22) * top_cost
+
+
+def test_agent_caps_actual_prepaid_jobs_and_persists_after_answer_purge(world: Market) -> None:
+    client: TestClient = world.extra["client"]
+    key, raw = world.store.create_key("agent")
+    world.store.credit(key, 6 * PRICE, "test", funding="paid")
+    request = {"prompt": AGREE, "run_id": "work", "limit_micro": PRICE * 2, "max_step_micro": PRICE}
+    headers = {"Authorization": f"Bearer {raw}", "Idempotency-Key": "work-1"}
+    path = "/v1/agent-answers"
+    status = "/v1/agent-runs/work"
+    assert client.post(path, json=request, headers={"Authorization": headers["Authorization"]}).status_code == 422
+    assert client.post(path, json=request, headers={"Idempotency-Key": "no"}).status_code == 401
+    assert client.post(path, json=request | {"max_step_micro": PRICE - 1}, headers=headers).status_code == 409
+    assert client.get(status, headers=headers).status_code == 404
+    assert client.post(path, json=request | {"limit_micro": True}, headers=headers).status_code == 422
+    first = client.post(path, json=request, headers=headers)
+    assert first.status_code == 200, first.text
+    assert first.json()["charged"] == PRICE
+    assert client.post(path, json=request, headers=headers).json() == first.json()
+    assert client.post(path, json=request | {"prompt": NOBODY}, headers=headers).status_code == 422
+    assert client.get(status, headers=headers).json() == {
+        "limit_micro": 2 * PRICE,
+        "spent_micro": PRICE,
+        "held_micro": 0,
+        "remaining_micro": PRICE,
+        "paused": False,
+        "pause_id": None,
+    }
+    headers["Idempotency-Key"] = "work-2"
+    assert client.post(path, json=request | {"limit_micro": 3 * PRICE}, headers=headers).status_code == 409
+    second = client.post(path, json=request, headers=headers)
+    assert second.status_code == 200, second.text
+    headers["Idempotency-Key"] = "work-3"
+    assert client.post(path, json=request, headers=headers).json()["error"]["code"] == "run_limit"
+    assert len(costs(world)) == 2
+    assert world.store.balance(key) == 4 * PRICE
+    _, other = world.store.create_key("other")
+    assert client.get(status, headers={"Authorization": f"Bearer {other}"}).status_code == 404
+    world.clock.advance(86410)
+    world.extra["app"].state.answer_jobs.sweep()
+    headers["Idempotency-Key"] = "work-1"
+    assert client.post(path, json=request, headers=headers).json()["error"]["code"] == "agent_step_closed"
+    assert client.get(status, headers=headers).json()["remaining_micro"] == 0
+
+
+def test_agent_unresolved_costs_zero(world: Market) -> None:
+    client: TestClient = world.extra["client"]
+    key, raw = world.store.create_key("agent")
+    world.store.credit(key, PRICE, "test", funding="paid")
+    headers = {"Authorization": f"Bearer {raw}", "Idempotency-Key": "a1"}
+    request = {"prompt": NOBODY, "run_id": "r", "limit_micro": PRICE, "max_step_micro": PRICE}
+    result = client.post("/v1/agent-answers", json=request, headers=headers)
+    assert result.status_code == 200 and result.json()["charged"] == 0
+    assert client.get("/v1/agent-runs/r", headers=headers).json()["remaining_micro"] == PRICE
+    assert world.store.balance(key) == PRICE
+
+
+def test_agent_never_returns_an_uncommitted_success(world: Market, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vw_service import agent_runs
+    from vw_service.answer_jobs import STALE_SECONDS
+
+    client: TestClient = world.extra["client"]
+    key, raw = world.store.create_key("agent")
+    world.store.credit(key, PRICE, "test", funding="paid")
+    headers = {"Authorization": f"Bearer {raw}", "Idempotency-Key": "step-1"}
+    request = {"prompt": AGREE, "run_id": "r", "limit_micro": PRICE, "max_step_micro": PRICE}
+
+    def interrupted(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("simulated storage interruption")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_runs, "finish_in", interrupted)
+        result = client.post("/v1/agent-answers", json=request, headers=headers)
+    assert result.status_code == 503 and result.json()["error"]["code"] == "run_uncertain"
+    assert not costs(world)
+    assert client.get("/v1/agent-runs/r", headers=headers).json()["held_micro"] == PRICE
+    world.clock.advance(STALE_SECONDS + 1)
+    assert world.extra["app"].state.answer_jobs.sweep() == 1
+    assert world.store.balance(key) == PRICE
+    assert client.get("/v1/agent-runs/r", headers=headers).json()["paused"]
+    assert client.post("/v1/agent-answers", json=request, headers=headers).status_code == 409
+
+
+def test_agent_hundred_steps_refresh_eligibility_and_stop_at_limit(world: Market) -> None:
+    client: TestClient = world.extra["client"]
+    key, raw = world.store.create_key("long-run")
+    world.store.credit(key, 101 * PRICE, "test", funding="paid")
+    path = "/v1/agent-answers"
+    headers = {"Authorization": f"Bearer {raw}"}
+    base = {"run_id": "long", "limit_micro": PRICE * 100, "max_step_micro": PRICE}
+    for index in range(100):
+        prompt = f"task-{index}"
+        for provider in world.providers.values():
+            provider.access.answers[prompt] = ("42", 100_000)
+        vendors = ["openai", "google"] if index < 50 else ["openai", "mistral"]
+        step = {**base, "prompt": prompt, "providers": {"vendors": vendors}}
+        headers["Idempotency-Key"] = f"long-{index}"
+        answer = client.post(path, json=step, headers=headers)
+        assert answer.status_code == 200, answer.text
+        assert answer.json()["charged"] == PRICE
+        if index % 10 == 0:
+            assert client.post(path, json=step, headers=headers).json() == answer.json()
+        world.clock.advance(400)
+    headers["Idempotency-Key"] = "long-100"
+    assert client.post(path, json=step, headers=headers).json()["error"]["code"] == "run_limit"
+    assert len(costs(world)) == 100 and world.store.balance(key) == PRICE
+    assert [world.providers[name].access.calls for name in ("a", "b", "c")] == [100, 50, 50]
+    assert client.get("/v1/agent-runs/long", headers=headers).json()["remaining_micro"] == 0
+
+
+def test_an_agent_step_the_service_cannot_fund_asks_no_provider(world: Market, monkeypatch: pytest.MonkeyPatch) -> None:
+    client: TestClient = world.extra["client"]
+    key, raw = world.store.create_key("agent")
+    world.store.credit(key, PRICE, "test", funding="paid")
+    headers = {"Authorization": f"Bearer {raw}", "Idempotency-Key": "s-1"}
+    request = {"prompt": AGREE, "run_id": "r", "limit_micro": PRICE, "max_step_micro": PRICE}
+    for lacking in ("credit_of", "locked_until"):
+        with monkeypatch.context() as patch:
+            patch.setattr(world.relayer.backend, lacking, lambda *_: 1)
+            refused = client.post("/v1/agent-answers", json=request, headers=headers)
+        assert refused.status_code == 503 and refused.json()["error"]["code"] == "market_funds_short"
+        assert not client.get("/v1/agent-runs/r", headers=headers).json()["paused"] and world.store.balance(key) == PRICE
+    assert sum(p.access.calls for p in world.providers.values()) == 0
+    assert client.post("/v1/agent-answers", json=request, headers=headers).json()["charged"] == PRICE
+
+
+def test_an_agent_step_that_fails_after_providers_worked_buys_no_more_work(world: Market, monkeypatch: pytest.MonkeyPatch) -> None:
+    client: TestClient = world.extra["client"]
+    key, raw = world.store.create_key("agent")
+    world.store.credit(key, 2 * PRICE, "test", funding="paid")
+    auth = {"Authorization": f"Bearer {raw}"}
+    request = {"prompt": AGREE, "run_id": "r", "limit_micro": 2 * PRICE, "max_step_micro": PRICE}
+
+    def step(name: str) -> Any:
+        return client.post("/v1/agent-answers", json=request, headers=auth | {"Idempotency-Key": name})
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise ApiError(402, "insufficient_credit", "gone meanwhile")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(world.relayer, "admit", refuse)
+        failed = step("s-1")
+    calls = sum(p.access.calls for p in world.providers.values())
+    assert failed.status_code == 402 and calls > 0 and world.store.balance(key) == 2 * PRICE
+    for _ in range(2):
+        again = step("s-1")
+        assert again.json() == failed.json() and again.headers["idempotency-replayed"] == "true"
+    assert step("s-2").json()["error"]["code"] == "run_paused"
+    assert sum(p.access.calls for p in world.providers.values()) == calls and not costs(world)
+    paused = client.get("/v1/agent-runs/r", headers=auth).json()
+    assert client.post("/v1/agent-runs/r/resume", json={"pause_id": paused["pause_id"]}, headers=auth).status_code == 200
+    assert step("s-2").json()["charged"] == PRICE and step("s-1").json() == failed.json()
+
+
+def test_a_temporary_error_leaves_the_agent_run_open_and_a_crash_can_be_resumed(
+    world: Market, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client: TestClient = world.extra["client"]
+    key, raw = world.store.create_key("agent")
+    world.store.credit(key, 2 * PRICE, "test", funding="paid")
+    auth = {"Authorization": f"Bearer {raw}"}
+    request = {"prompt": AGREE, "run_id": "r", "limit_micro": 2 * PRICE, "max_step_micro": PRICE}
+
+    def step(name: str) -> Any:
+        return client.post("/v1/agent-answers", json=request, headers=auth | {"Idempotency-Key": name})
+
+    def state() -> Any:
+        return client.get("/v1/agent-runs/r", headers=auth).json()
+
+    def broken(error: Exception) -> Any:
+        def propose(*args: Any, **kwargs: Any) -> None:
+            raise error
+
+        return propose
+
+    with monkeypatch.context() as patch:
+        patch.setattr(world.relayer, "propose", broken(ApiError(503, "no_provider_pair", "none now")))
+        refused = step("s-1")
+    assert refused.status_code == 503 and refused.json()["error"]["code"] == "no_provider_pair"
+    assert not state()["paused"] and state()["remaining_micro"] == world.store.balance(key) == 2 * PRICE
+    assert step("s-1").json()["charged"] == PRICE  # the same request, once the providers are back
+
+    quiet = TestClient(world.extra["app"], raise_server_exceptions=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(world.relayer, "propose", broken(RuntimeError("unforeseen")))
+        crashed = quiet.post("/v1/agent-answers", json=request, headers=auth | {"Idempotency-Key": "s-2"})
+    assert crashed.status_code == 500 and state()["paused"] and world.store.balance(key) == PRICE
+    assert step("s-3").json()["error"]["code"] == "run_paused"
+    resume = "/v1/agent-runs/r/resume"
+    _, other = world.store.create_key("other")
+    named = {"pause_id": state()["pause_id"]}
+    assert client.post(resume, json=named).status_code == 401
+    assert client.post(resume, json=named, headers={"Authorization": f"Bearer {other}"}).status_code == 404 and state()["paused"]
+    assert client.post(resume, headers=auth).status_code == 422
+    assert client.post(resume, json={"pause_id": "another"}, headers=auth).json()["error"]["code"] == "stale_resume" and state()["paused"]
+    caplog.clear()
+    for _ in range(2):
+        assert client.post(resume, json=named, headers=auth).json() == {
+            "limit_micro": 2 * PRICE, "spent_micro": PRICE, "held_micro": 0, "remaining_micro": PRICE, "paused": False, "pause_id": None,
+        }  # fmt: skip
+    written = [json.loads(r.getMessage()) for r in caplog.records if "agent_run_resume" in r.getMessage()]
+    assert [w["outcome"] for w in written] == ["resumed", "not_paused"]
+    assert written[0]["key_id"] == key and written[0]["pause_id"] == named["pause_id"] and '"r"' not in json.dumps(written)
+    assert step("s-2").json()["error"]["code"] == "agent_step_closed"
+    assert step("s-3").json()["charged"] == PRICE and world.store.balance(key) == 0
+    # With nothing left in the wallet a closed step still says so, instead of asking for credit.
+    assert step("s-2").json()["error"]["code"] == "agent_step_closed"
+    assert len(costs(world)) == 2
