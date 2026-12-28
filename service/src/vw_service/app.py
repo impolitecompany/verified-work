@@ -30,6 +30,7 @@ from .accounts import Accounts, add_account_routes
 from .answer_jobs import AnswerJobs, Outcome, Retry
 from .benchmarks import ACCESS_TOKEN_PREFIX, BenchmarkSetup, add_benchmark_routes, data_cipher_from_env, setup_from_env
 from .billing import Billing, Hold
+from .card_payments import CardPayments, add_card_routes
 from .checked import CheckedRun, MarketRunner, PipelineRunner, Runner
 from .config import (
     EDGE_KEY_ENV,
@@ -215,9 +216,10 @@ def create_app(
     runner: Runner | None = None,
     refunds: Refunder | None = _DEFAULT,
     oauth_transport: httpx.BaseTransport | None = None,
+    stripe_transport: httpx.BaseTransport | None = None,
 ) -> FastAPI:
-    """`providers`, `rng`, `market`, `store`, `benchmark`, `payments`, `mailer`, `data_cipher`, `runner` and
-    `oauth_transport` are injection points for tests; by default all follow `settings`."""
+    """`providers`, `rng`, `market`, `store`, `benchmark`, `payments`, `mailer`, `data_cipher`, `runner`,
+    `oauth_transport` and `stripe_transport` are injection points for tests; by default all follow `settings`."""
     configure()
     settings = settings or Settings.from_env(os.environ)
     store = store or Store(settings.database)
@@ -565,6 +567,15 @@ def create_app(
             app, providers=providers_from(settings.signup), sessions=sessions, accounts=accounts, store=store, limit_ip=limit_ip,
             transport=oauth_transport,
         )  # fmt: skip
+    cards: CardPayments | None = None
+    if settings.cards.mode != "off":
+        frontend = settings.signup.frontend_url
+        cards = CardPayments(settings.cards, store, mailer, f"{frontend}/app/credit", transport=stripe_transport)
+        billing.refills = cards.refills
+        if settings.cards.watch_seconds > 0:
+            cards.watch_in_thread(settings.cards.watch_seconds)
+    app.state.cards = cards
+    add_card_routes(app, cards=cards, require_account=require_account, settings=settings.cards)
     add_shadow_routes(
         app, settings=settings.shadow, store=store, shadows=shadows, queue=shadow_queue, runner_for=runner_for,
         billing=billing, require_key=require_key, require_account=require_account, check_prompt=check_prompt,

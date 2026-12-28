@@ -422,7 +422,7 @@ every billed answer and shadow job is a custodial market job like any other (the
 the providers answer, the relayer settles it).
 
 One email when the balance first falls below `VW_LOW_BALANCE_BPS` of the last grant and one when it can no
-longer pay the cheapest job; a new grant starts both over. Paid credit is added by the operator:
+longer pay the cheapest job; a new grant starts both over. Paid credit is bought by card (below) or added by the operator:
 
 ```
 python -m vw_service.admin add-credit --account-id N --usd 25     # a paid ledger entry
@@ -432,6 +432,31 @@ python -m vw_service.admin dashboard --account-id N --days 30   # the customer's
 ```
 
 `VW_BILLING=contract` keeps the earlier behaviour: the caller is charged what the job charged.
+
+## Card payments (`/v1/credit`)
+
+Off by default. With `VW_CARD_PAYMENTS` a customer buys credit on a Stripe page; this service never sees a card number.
+Credit is added when Stripe confirms the payment (a signed webhook, or this service asking Stripe), once per payment.
+Amounts are micro-dollars and whole dollars.
+
+| Request | Auth | What it does |
+|---|---|---|
+| `GET /v1/credit` | key or session | whether this account can pay by card, the saved card, the rule for automatic charges, recent payments |
+| `POST /v1/credit/checkout` | key or session | `{"amount", "auto"?}`. Returns `payment_id` and the `url` of the payment page. An agent can open one and hand it to a person. `auto` needs a session |
+| `GET /v1/credit/payments/{id}` | key or session | one payment; `paid` means its credit is on the account |
+| `POST /v1/credit/auto` | session | `{"below", "topup", "monthly", "monthly_max"}`: top up when paid credit falls below an amount, buy a fixed credit every month, or both |
+| `DELETE /v1/credit/auto`, `DELETE /v1/credit/card` | session | stops automatic charges; also removes the card |
+| `POST /v1/stripe/webhook` | Stripe's signature | `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.expired`, `payment_intent.succeeded`, `charge.refunded`, `refund.failed`, `charge.dispute.created`, `charge.dispute.closed` |
+
+All automatic charges of one calendar month (UTC) stay within `monthly_max`. A declined charge pauses the rule until the
+customer saves it again. A refund or dispute takes back the credit that is still unspent.
+
+| Variable | Default | |
+|---|---|---|
+| `VW_CARD_PAYMENTS` | `off` | `test` or `live`; the key must be of the same kind |
+| `VW_CARD_TEST_ACCOUNTS` | empty | account ids that may pay in `test` mode, where a payment costs nothing |
+| `VW_STRIPE_SECRET_KEY`, `VW_STRIPE_WEBHOOK_SECRET` | none | needed unless `off`; so is `VW_FRONTEND_URL` |
+| `VW_CARD_MINIMUM_USD`, `VW_CARD_MAXIMUM_USD` | `10`, `500` | limits of one payment |
 
 ## Shadow jobs (`/v1/shadow`)
 
@@ -670,16 +695,13 @@ Placeholder:
 - Prices and the fee. `VW_PRICE_*` and `VW_FEE_BPS` are made-up numbers; with the defaults a job costs
   0.0202 USD on agreement and 0.1010 to 0.1111 USD when the trusted model settles it, far above the
   model cost. Do not read margins off them.
-- Payments. `payments.py` defines `PaymentProvider` and one implementation, `ManualPayments`, which is
-  what `admin add-credit` uses. There is no checkout and no payment processor.
-- Card or invoice checkout. Paid credit is added with `admin add-credit`.
 - "Providers" are model names inside one process, not independent parties. Commit and reveal happen
   inside the in-memory backend; nothing is on a chain.
 - Live mode. Implemented and tested against a mocked HTTP transport only. It has never made a real call.
 
 ## Not done
 
-- No checkout, no refunds of paid credit, no invoices.
+- No invoices. Refunds of paid credit are made by the operator at Stripe.
 - Recorded mode answers 180 fixed prompts and nothing else.
 - The pairing rule's parameters were chosen on the same 180 synthetic tasks they are measured on.
   Selection statistics are read from the database and recomputed for every job, which is fine at this

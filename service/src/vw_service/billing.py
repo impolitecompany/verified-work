@@ -96,6 +96,8 @@ class Billing:
         self.settings, self.signup, self.store, self.mailer = settings, signup, store, mailer
         # Set by the app in market mode: whether the receipt's job was already rejected (MarketStore.price_due_in).
         self.already_rejected: Callable[[Connection, str], bool] | None = None
+        # Set by the app with card payments: whether an account's credit refills itself (CardPayments.refills).
+        self.refills: Callable[[int], bool] | None = None
         with store.database.begin(True) as con:
             con.execute(SCHEMA)
 
@@ -266,7 +268,8 @@ class Billing:
         with self.store.database.begin(False) as con:
             grant = con.execute("SELECT last_grant_micro FROM accounts WHERE id = ?", (current.account_id,)).fetchone()
         last_grant = int(grant[0]) if grant else 0
-        if last_grant and current.balance_micro * 10_000 < last_grant * self.settings.low_balance_bps:
+        low = last_grant and current.balance_micro * 10_000 < last_grant * self.settings.low_balance_bps
+        if low and not (self.refills is not None and self.refills(current.account_id)):
             self._notify_once(current, "low_notified_at", "low_balance")
         if current.balance_micro < self.settings.lowest_price:
             self._notify_exhausted(current)

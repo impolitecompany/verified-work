@@ -317,6 +317,28 @@ class BillingSettings:
         return min(candidates)
 
 
+CARD_MODES = ("off", "test", "live")
+
+
+@dataclass(frozen=True)
+class CardSettings:
+    """Card payments through Stripe (card_payments.py). The secrets are read from VW_STRIPE_SECRET_KEY and
+    VW_STRIPE_WEBHOOK_SECRET. In `test` mode a payment costs nothing, so only `test_accounts` can make one."""
+
+    mode: str = "off"
+    test_accounts: tuple[int, ...] = ()
+    minimum_micro: int = 10 * MICRO  # of one payment; a smaller one loses too much to the card fee
+    maximum_micro: int = 500 * MICRO
+    maximum_monthly_micro: int = 2_000 * MICRO  # the highest monthly maximum a customer may set for automatic charges
+    watch_seconds: float = 5.0  # how often automatic charges are looked for; 0: never (tests)
+
+    def __post_init__(self) -> None:
+        if self.mode not in CARD_MODES:
+            raise ConfigError(f"VW_CARD_PAYMENTS must be one of {CARD_MODES}")
+        if not MICRO <= self.minimum_micro <= self.maximum_micro <= self.maximum_monthly_micro:
+            raise ConfigError("the card payment limits must rise from the smallest payment to the monthly maximum")
+
+
 @dataclass(frozen=True)
 class SignupSettings:
     """Self-service signup (`POST /v1/signup`) and the trial credit a verified address gets."""
@@ -486,6 +508,7 @@ class Settings:
     billing: BillingSettings = field(default_factory=BillingSettings)
     signup: SignupSettings = field(default_factory=SignupSettings)
     shadow: ShadowSettings = field(default_factory=ShadowSettings)
+    cards: CardSettings = field(default_factory=CardSettings)
 
     def __post_init__(self) -> None:
         if self.mode not in MODES:
@@ -651,7 +674,20 @@ class Settings:
                 queue_max=_int(env, "VW_SHADOW_QUEUE_MAX", ShadowSettings.queue_max),
                 retention_days=_int(env, "VW_SHADOW_RETENTION_DAYS", ShadowSettings.retention_days),
             ),
+            cards=_cards_from_env(env),
         )
+
+
+def _cards_from_env(env: Mapping[str, str]) -> CardSettings:
+    accounts = _list(env.get("VW_CARD_TEST_ACCOUNTS", ""))
+    if not all(account.isascii() and account.isdigit() for account in accounts):
+        raise ConfigError("VW_CARD_TEST_ACCOUNTS must be account ids separated by commas")
+    return CardSettings(
+        mode=env.get("VW_CARD_PAYMENTS", "off").strip().lower() or "off",
+        test_accounts=tuple(int(account) for account in accounts),
+        minimum_micro=usd_to_micro(env.get("VW_CARD_MINIMUM_USD", "10")),
+        maximum_micro=usd_to_micro(env.get("VW_CARD_MAXIMUM_USD", "500")),
+    )
 
 
 def _billing_from_env(env: Mapping[str, str]) -> BillingSettings:

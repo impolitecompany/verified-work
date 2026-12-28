@@ -533,7 +533,8 @@ class Store:
             wallet = self.wallet_in(con, key_id)
             row = con.execute(
                 "SELECT COALESCE(-SUM(amount_micro), 0), COALESCE(-SUM(trial_micro), 0) FROM ledger"
-                " WHERE key_id = ? AND created_at >= ? AND (kind = 'debit' OR funding IS NULL)",
+                " WHERE key_id = ? AND created_at >= ? AND (kind = 'debit' OR funding IS NULL)"
+                " AND reference NOT LIKE 'card_%'",  # money returned to a card is not spending
                 (wallet, since),
             ).fetchone()
         return max(0, int(row[0])), max(0, int(row[1]))
