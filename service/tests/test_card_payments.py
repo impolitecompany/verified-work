@@ -378,6 +378,53 @@ def test_a_dispute_takes_the_credit_and_a_won_one_returns_it(shop: Shop) -> None
     assert shop.event("charge.dispute.closed", dispute | {"id": "dp_2", "status": "lost"}) == 200 and shop.paid == 0
 
 
+def test_refunds_and_disputes_never_take_more_than_the_payment_added(shop: Shop) -> None:
+    first = shop.buy(20)
+    shop.buy(30)
+    refund = {"payment_intent": "pi_0", "metadata": {"payment_id": first}}
+    dispute = {"id": "dp_1", "payment_intent": "pi_0", "amount": 2000, "status": "needs_response"}
+    assert shop.event("charge.refunded", refund | {"amount_refunded": 500}) == 200 and shop.paid == 45 * MICRO
+    assert shop.event("charge.dispute.created", dispute) == 200 and shop.paid == 30 * MICRO
+    assert shop.event("charge.dispute.created", dispute | {"id": "dp_2"}) == 200 and shop.paid == 30 * MICRO
+    # Refunded in full while disputed: nothing more to take, and winning the dispute gives nothing back.
+    assert shop.event("charge.refunded", refund | {"amount_refunded": 2000}) == 200 and shop.paid == 30 * MICRO
+    assert shop.event("charge.dispute.closed", dispute | {"status": "won"}) == 200 and shop.paid == 30 * MICRO
+
+
+def test_a_full_refund_then_a_dispute_takes_the_credit_once(shop: Shop) -> None:
+    first = shop.buy(20)
+    shop.buy(30)
+    charge = {"payment_intent": "pi_0", "metadata": {"payment_id": first}, "amount_refunded": 2000}
+    assert shop.event("charge.refunded", charge) == 200 and shop.paid == 30 * MICRO
+    dispute = {"id": "dp_1", "payment_intent": "pi_0", "amount": 2000, "status": "needs_response"}
+    assert shop.event("charge.dispute.created", dispute) == 200 and shop.paid == 30 * MICRO
+    assert shop.event("charge.dispute.closed", dispute | {"status": "won"}) == 200 and shop.paid == 30 * MICRO
+
+
+def test_a_refund_of_spent_credit_takes_what_is_left_of_the_balance(shop: Shop) -> None:
+    first = shop.buy(20)
+    shop.spend(20)
+    shop.buy(30)
+    charge = {"payment_intent": "pi_0", "metadata": {"payment_id": first}, "amount_refunded": 2000}
+    assert shop.event("charge.refunded", charge) == 200 and shop.paid == 10 * MICRO
+
+
+def test_a_dispute_before_its_payment_is_confirmed_is_asked_for_again(shop: Shop) -> None:
+    opened = shop.checkout().json()["payment_id"]
+    session = shop.stripe.pay("cs_0")
+    dispute = {"id": "dp_1", "payment_intent": session["payment_intent"], "amount": 2000, "status": "needs_response"}
+    shop.stripe.down = True
+    assert shop.event("charge.dispute.created", dispute) == 503
+    shop.stripe.down = False
+    assert shop.event("charge.dispute.created", dispute) == 409
+    assert shop.event("checkout.session.completed", session) == 200 and shop.paid == 20 * MICRO
+    assert shop.event("charge.dispute.created", dispute) == 200 and shop.paid == 0
+    # Somebody else's payment on the same Stripe account is acknowledged and changes nothing.
+    other = shop.stripe.intent(500, "cus_9", "pay_unknown")["id"]
+    assert shop.event("charge.dispute.created", dispute | {"id": "dp_2", "payment_intent": other}) == 200
+    assert shop.credit()["payments"][0]["payment_id"] == opened
+
+
 def test_stripe_being_down_says_so_and_leaves_nothing_open(shop: Shop) -> None:
     shop.stripe.down = True
     assert shop.checkout().json()["error"]["code"] == "card_payments_unavailable"

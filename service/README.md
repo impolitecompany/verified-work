@@ -451,7 +451,9 @@ Amounts are micro-dollars and whole dollars.
 | `POST /v1/stripe/webhook` | Stripe's signature | `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.expired`, `payment_intent.succeeded`, `charge.refunded`, `refund.failed`, `charge.dispute.created`, `charge.dispute.closed` |
 
 All automatic charges of one calendar month (UTC) stay within `monthly_max`. A declined charge pauses the rule until the
-customer saves it again. A refund or dispute takes back the credit that is still unspent.
+customer saves it again. Refunds and disputes take paid credit back, together
+never more than the payment added, and never trial credit. Paid credit is one balance: if some of it is already spent,
+what is left is taken whichever payment it came from.
 
 | Variable | Default | |
 |---|---|---|

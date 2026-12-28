@@ -7,7 +7,8 @@
   amount, a fixed credit every month, or both, never more than `monthly_max` in one calendar month (UTC).
 - An automatic charge is written down before Stripe is asked, and asked again under the same idempotency key,
   so a process that dies in between charges nobody twice. A declined charge pauses the rule and tells the customer.
-- A refund or a dispute at Stripe takes the credit back, as far as it is still there.
+- A refund or a dispute at Stripe takes paid credit back, together never more than the payment added. Paid credit is
+  one balance: when some of it is spent, what is left is taken whichever payment it came from.
 - `VW_CARD_PAYMENTS=test` uses Stripe's test cards, which cost nothing, so there only the accounts in
   `VW_CARD_TEST_ACCOUNTS` can pay. Test and live customers and payments are kept apart.
 
@@ -87,6 +88,7 @@ CREATE INDEX IF NOT EXISTS card_payments_intent ON card_payments(intent);
 CREATE TABLE IF NOT EXISTS card_disputes (
     id TEXT PRIMARY KEY,
     payment_id TEXT NOT NULL,
+    claimed_micro BIGINT NOT NULL,
     taken_micro BIGINT NOT NULL,
     status TEXT NOT NULL
 )
@@ -476,24 +478,50 @@ class CardPayments:
                 return
             if total <= payment.refunded:
                 return
-            taken = self._take_back_in(con, payment, total - payment.refunded, f"{payment.id}:{total}")
+            due = min(total - payment.refunded, self._unclaimed_in(con, payment))
+            taken = self._take_back_in(con, payment, due, f"{payment.id}:{total}")
             con.execute("UPDATE card_payments SET refunded_micro = ? WHERE id = ?", (total, payment.id))
         log(logger, "card_refunded", payment_id=payment.id, total=total, credit_taken=taken)
+
+    def _unclaimed_in(self, con: Connection, payment: Payment, besides: str = "") -> int:
+        """What refunds and disputes have not claimed of a payment yet, leaving the dispute `besides` out."""
+        row = con.execute(
+            "SELECT COALESCE(SUM(claimed_micro), 0) FROM card_disputes WHERE payment_id = ? AND id <> ?", (payment.id, besides)
+        ).fetchone()
+        return max(0, payment.amount - payment.refunded - int(row[0] if row else 0))
+
+    def _is_ours(self, intent: Any) -> bool:
+        """Asks Stripe whether a payment belongs to one we opened: a dispute does not carry our payment id."""
+        try:
+            found = self.stripe.get(f"/v1/payment_intents/{intent}")
+        except StripeRefused:
+            return False
+        except StripeUnclear:
+            raise ApiError(503, "card_payments_unavailable", "send this event again later") from None
+        with self.store.database.begin(False) as con:
+            return con.execute("SELECT 1 FROM card_payments WHERE id = ?", (_payment_id(found),)).fetchone() is not None
 
     def _disputed(self, dispute: Mapping[str, Any], closed: bool) -> None:
         """An open dispute takes the credit back and stops automatic charges; one we win returns the credit."""
         dispute_id, won = str(dispute.get("id")), dispute.get("status") in ("won", "warning_closed")
+        intent = dispute.get("payment_intent")
+        with self.store.database.begin(False) as con:
+            confirmed = self._by_intent_in(con, intent) is not None
+        if not confirmed:
+            if intent and self._is_ours(intent):
+                raise ApiError(409, "payment_not_confirmed_yet", "send this event again after the payment's own")
+            log(logger, "card_dispute_unmatched", dispute=dispute_id)
+            return
         with self.store.database.begin(True) as con:
-            payment = self._by_intent_in(con, dispute.get("payment_intent"))
-            if payment is None:
-                log(logger, "card_dispute_unmatched", dispute=dispute_id)
-                return
+            payment = self._by_intent_in(con, intent)
+            assert payment is not None  # a paid payment stays paid
             row = con.execute("SELECT taken_micro, status FROM card_disputes WHERE id = ?", (dispute_id,)).fetchone()
             if row is None:
-                taken = 0 if closed and won else self._take_back_in(con, payment, int(dispute.get("amount") or 0) * CENT, dispute_id)
+                due = 0 if closed and won else min(int(dispute.get("amount") or 0) * CENT, self._unclaimed_in(con, payment))
+                taken = self._take_back_in(con, payment, due, dispute_id)
                 con.execute(
-                    "INSERT INTO card_disputes (id, payment_id, taken_micro, status) VALUES (?, ?, ?, ?)",
-                    (dispute_id, payment.id, taken, "closed" if closed else "open"),
+                    "INSERT INTO card_disputes (id, payment_id, claimed_micro, taken_micro, status) VALUES (?, ?, ?, ?, ?)",
+                    (dispute_id, payment.id, due, taken, "closed" if closed else "open"),
                 )
                 if not (closed and won):
                     con.execute(
@@ -501,9 +529,14 @@ class CardPayments:
                         (payment.account_id, self.live),
                     )
             elif closed and str(row[1]) == "open":
-                con.execute("UPDATE card_disputes SET status = 'closed' WHERE id = ?", (dispute_id,))
-                if won and int(row[0]):
-                    self.store.credit_in(con, payment.wallet_id, int(row[0]), f"card_dispute_won:{dispute_id}", source=TAKEN + dispute_id)
+                con.execute(
+                    "UPDATE card_disputes SET status = 'closed', claimed_micro = CASE WHEN ? THEN 0 ELSE claimed_micro END WHERE id = ?",
+                    (won, dispute_id),
+                )
+                # What was refunded while the dispute was open is not given back.
+                back = min(int(row[0]), self._unclaimed_in(con, payment, besides=dispute_id)) if won else 0
+                if back:
+                    self.store.credit_in(con, payment.wallet_id, back, f"card_dispute_won:{dispute_id}", source=TAKEN + dispute_id)
         log(logger, "card_dispute", payment_id=payment.id, dispute=dispute_id, closed=closed, won=won)
 
     # ---- automatic charges ----------------------------------------------------------------
