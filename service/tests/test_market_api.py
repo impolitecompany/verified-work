@@ -1704,3 +1704,15 @@ def test_the_timer_builds_info_before_the_first_visitor(world: Market, monkeypat
     client.app.state.answer_jobs.tick()  # type: ignore[attr-defined]
     monkeypatch.setattr(world.backend, "flat_fee", lambda: pytest.fail("built while a visitor waits"))
     assert client.get("/v1/info").status_code == 200
+
+
+def test_agent_route_disabled_by_default(world: Market) -> None:
+    key, auth = new_key(world)
+    response = api(world).post(
+        "/v1/agent-answers",
+        headers={**auth, "Idempotency-Key": "one"},
+        json={"prompt": AGREE, "run_id": "demo", "limit_micro": 3000, "max_step_micro": 3000},
+    )
+    assert response.status_code == 501 and response.json()["error"]["code"] == "agent_runs_off"
+    assert world.store.balance(key) == 1_000_000
+    assert all(p.access.calls == 0 for p in world.providers.values())

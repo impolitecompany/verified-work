@@ -27,6 +27,7 @@ from vw_client.canonical import canonical
 
 from . import __version__
 from .accounts import Accounts, add_account_routes
+from .agent_runs import RunTerms, check_step_in, reserve_in
 from .answer_jobs import AnswerJobs, Outcome, Retry
 from .benchmarks import ACCESS_TOKEN_PREFIX, BenchmarkSetup, add_benchmark_routes, data_cipher_from_env, setup_from_env
 from .billing import Billing, Hold
@@ -510,7 +511,7 @@ def create_app(
 
     def start_billed(
         key: KeyRow, prompt: str, task_class: str | None, kind: str = "answer", only: Subset | None = None,
-        checks: Checks | None = None, retry: Retry | None = None,
+        checks: Checks | None = None, retry: Retry | None = None, agent: RunTerms | None = None,
     ) -> tuple[Hold, Callable[[], CheckedRun], str]:
         """One answer billed per job, before it runs: checked, held and opened as an answer job in one step. Returns
         the hold, the job to run and the answer job's id; that job keeps the hold or gives it back with the result
@@ -518,19 +519,31 @@ def create_app(
         job_runner = runner_for()
         prepared, resolved = job_runner.prepare(prompt, task_class, key.id)
         opened: list[str] = []
+        prior: tuple[bytes, ...] | None = None
 
         def open_job(con: Connection, hold: Hold) -> None:
+            nonlocal prior
             if only is not None and hold.trial > 0:  # credit we gave away must not be steered to a chosen provider
                 raise ApiError(402, "limits_need_paid_credit", "trial credit cannot choose its providers; add paid credit or pay per request")
-            opened.append(answer_jobs.open_in(con, route="answers", key_id=key.id, hold=hold, retry=retry))
+            route = "agent" if agent else "answers"
+            job = answer_jobs.open_in(con, route=route, key_id=key.id, hold=hold, retry=retry)
+            if agent is not None:
+                assert retry is not None
+                prior = reserve_in(con, key.wallet_id, agent, job, retry.key, hold.price, resolved)
+            opened.append(job)
 
-        hold = billing.hold(key, resolved, kind, first=lambda con: answer_jobs.check_in(con, retry), then=open_job)
+        def check_job(con: Connection) -> None:
+            answer_jobs.check_in(con, retry)
+            if agent is not None and retry is not None:
+                check_step_in(con, retry.key)
+
+        hold = billing.hold(key, resolved, kind, first=check_job, then=open_job)
 
         def run() -> CheckedRun:
             return job_runner.run(prepared, prompt, resolved, key.id, kind=kind,
                 origin=origin_for(key, hold), only=only, checks=checks,
                 # The price is flat and the bids are not: a pair that asks more than the job brings in is not taken.
-                pair_cap=hold.price,
+                pair_cap=hold.price, prior=prior,
             )
 
         return hold, run, opened[0]

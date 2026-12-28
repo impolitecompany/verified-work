@@ -111,11 +111,72 @@ class Impolite:
         body: dict[str, Any] = {"prompt": prompt}
         if task_class is not None:
             body["task_class"] = task_class
+        return self._answer("/v1/answers", body, timeout, idempotency_key)
+
+    def agent_step(
+        self,
+        prompt: str,
+        *,
+        run_id: str,
+        limit_micro: int,
+        max_step_micro: int,
+        idempotency_key: str,
+        task_class: str | None = None,
+        timeout: float | None = None,
+        providers: Mapping[str, Any] | None = None,
+        checks: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """One prepaid step. Reuse the same key and exact payload on transport retries.
+
+        Run IDs are opaque, wallet-scoped and fixed to the first admitted limit. Prices are micro-USD.
+        An older server must refuse this route. There is no fallback to an unbounded answer.
+        """
+        if not idempotency_key:
+            raise ValueError("an agent step needs a stable idempotency key")
+        body: dict[str, Any] = {
+            "prompt": prompt,
+            "run_id": run_id,
+            "limit_micro": limit_micro,
+            "max_step_micro": max_step_micro,
+        }
+        if task_class is not None:
+            body["task_class"] = task_class
+        if providers is not None:
+            body["providers"] = dict(providers)
+        if checks is not None:
+            body["checks"] = dict(checks)
+        return self._answer("/v1/agent-answers", body, timeout, idempotency_key)
+
+    def agent_status(self, run_id: str) -> dict[str, Any]:
+        """Inspect the current prepaid run limit, held balance, spend, remaining room and pause."""
+        result: dict[str, Any] = self._call("GET", self._run_path(run_id))
+        return result
+
+    def agent_resume(self, run_id: str, pause_id: str) -> dict[str, Any]:
+        """Lift the pause an interrupted step left, after checking the run. `pause_id` comes from `agent_status`:
+        a late request cannot lift a newer pause. The limit and spend do not change.
+        The interrupted step's key stays closed: send that step again with a new one."""
+        result: dict[str, Any] = self._call("POST", self._run_path(run_id) + "/resume", {"pause_id": pause_id})
+        return result
+
+    @staticmethod
+    def _run_path(run_id: str) -> str:
+        if not 1 <= len(run_id) <= 96 or not run_id.isascii() or not all(c.isalnum() or c in "-_" for c in run_id):
+            raise ValueError("invalid run id")
+        return f"/v1/agent-runs/{run_id}"
+
+    def _answer(
+        self,
+        path: str,
+        body: dict[str, Any],
+        timeout: float | None,
+        idempotency_key: str | None,
+    ) -> dict[str, Any]:
         deadline = time.monotonic() + (self._answer_timeout if timeout is None else timeout)
         key = {"Idempotency-Key": idempotency_key or uuid.uuid4().hex}
         for sent in range(1, SENDS + 1):
             try:
-                status, result = self._request("POST", "/v1/answers", body, key)
+                status, result = self._request("POST", path, body, key)
                 break
             except ServiceError as error:
                 lost = error.status in (0, 502, 504) or error.code == "request_in_progress"

@@ -57,6 +57,7 @@ class TableAccess:
         self.answers = dict(answers)
         self.service = service
         self.calls = 0
+        self.purchases: dict[str, tuple[int, bool]] = {}
         self.fail = False
 
     def answer(self, prompt: str, task_class: str) -> ModelReply:
@@ -67,6 +68,7 @@ class TableAccess:
         upstream: tuple[tuple[str, str], ...] = ()
         if self.service:
             reference = "0x" + keccak256(f"{self.service}:{prompt}".encode()).hex()
+            self.purchases[reference] = (-(-cost // 1000), bool(text))
             upstream = tuple(sorted({
                 "service": self.service, "intent": "charge", "amount": str(-(-cost // 1000)), "currency": "0x" + TOKEN.hex(),
                 "recipient": "0x" + "00" * 20, "reference": reference, "confirmed": "true",

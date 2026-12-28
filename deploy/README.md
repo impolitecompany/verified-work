@@ -60,6 +60,7 @@ given here on purpose. "Secret" means: inject it from a secret store, never from
 | `VW_CORS_ORIGINS` | no | comma-separated origins allowed to call from a browser |
 | `VW_TASK_CLASSES` | no | comma-separated task classes; the first is the default class |
 | `VW_MAX_PROMPT_CHARS`, `VW_MAX_BODY_BYTES` | no (4000, 524288) | request limits |
+| `VW_AGENT_RUNS` | no (off) | enable [capped prepaid steps](../service/AGENT_RUNS.md) after all market workers have upgraded |
 | `VW_ANSWER_WAIT_SECONDS` | no (25) | answers still running after this are `202` with a URL to poll; keep it below API Gateway's 30 seconds |
 | `VW_RATE_PER_KEY_PER_MINUTE`, `VW_RATE_PER_IP_PER_MINUTE` | no (120, 60) | rate limits |
 | `AGENT_ECONOMY_DIR` | recorded mode only | checkout holding the recorded model calls |

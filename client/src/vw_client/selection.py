@@ -123,6 +123,7 @@ def select_pair_by_agreement(
     families: Mapping[Address, str] | None = None,
     operators: Mapping[Address, str] | None = None,
     require: Collection[Address] = (),
+    prior: Collection[Address] | None = None,
 ) -> tuple[ProviderRecord, ProviderRecord]:
     """The pair for one job. Raises NotEnoughProviders if no pair of eligible providers fits the cost cap.
 
@@ -141,7 +142,12 @@ def select_pair_by_agreement(
     3. Exploration: otherwise, with probability `explore_bps / 10000`, take a candidate pair
        uniformly at random.
     4. Exploitation: otherwise take the candidate pair with the lowest `expected_charge`.
-    Ties in 2 and 4 are broken uniformly at random.
+    With prior supplied (empty for a first agent step), count both preparations
+    even on a split. This estimates attempted work from bids. It does not change
+    the settlement rule, assume any cache discount or establish independent quality.
+    For a continuing run prefer the greatest overlap with the previous pair on
+    ties in 2 and 4. Never relax evidence, eligibility, exploration or the cost band.
+    Remaining ties are broken uniformly at random.
 
     `families` names each provider's vendor family. When given, only pairs from two different
     families are candidates: two models from one vendor tend to make the same mistake, and their
@@ -166,16 +172,21 @@ def select_pair_by_agreement(
     def charge(pair: tuple[ProviderRecord, ProviderRecord]) -> Fraction:
         a, b = pair
         agreement = expected_agreement(history.get(task_class, a.address, b.address), a, b, policy.prior_weight)
+        if prior is not None:
+            return cost[a.address] + cost[b.address] + (1 - agreement) * trusted_cost
         return expected_charge(agreement, cost[a.address], cost[b.address], trusted_cost)
+
+    def changes(pair: tuple[ProviderRecord, ProviderRecord]) -> int:
+        return sum(r.address not in (prior or ()) for r in pair)
 
     if any(r.jobs < policy.min_jobs for pair in pairs for r in pair):
         fewest = min(sorted((a.jobs, b.jobs)) for a, b in pairs)
         untried = [(charge(pair), pair) for pair in pairs if sorted((pair[0].jobs, pair[1].jobs)) == fewest]
         limit = min(price for price, _ in untried) * (BPS + NEAR_TIE_BPS) / BPS
-        return next(pair for price, pair in untried if price <= limit)  # shuffled above
+        return min((pair for price, pair in untried if price <= limit), key=changes)
     if rng.randrange(BPS) < policy.explore_bps:
         return pairs[0]  # already uniformly shuffled
-    return min(pairs, key=charge)
+    return min(pairs, key=lambda pair: (charge(pair), changes(pair)))
 
 
 def score_pairs(

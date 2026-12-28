@@ -566,7 +566,7 @@ def test_a_paid_answer_whose_job_lost_its_process_is_a_refund_owed_on_the_timer(
             gate.set()
         # The old job finishing afterwards delivers nothing over the refund already recorded.
         for _ in range(500):
-            if jobs._running == 0:
+            if not jobs._running:
                 break
             await asyncio.sleep(0.02)
         row = shop.gateway.ledger.get(payment_id)
