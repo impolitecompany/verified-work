@@ -215,16 +215,17 @@ def test_agent_retries_keep_the_same_budget_key_and_constraints() -> None:
 
 
 def test_agent_resume_names_the_run_and_checks_its_id() -> None:
-    seen: list[tuple[str, str]] = []
+    seen: list[tuple[str, str, bytes | None]] = []
 
     def send(
         method: str, url: str, headers: Mapping[str, str], body: bytes | None, timeout: float
     ) -> tuple[int, bytes]:
-        seen.append((method, url))
+        seen.append((method, url, body))
         return 200, b'{"paused":false}'
 
     client = Impolite("key", "https://svc.test", transport=send)
-    assert client.agent_resume("r-1") == {"paused": False}
-    assert seen == [("POST", "https://svc.test/v1/agent-runs/r-1/resume")]
+    assert client.agent_resume("r-1", "ans_agent_1") == {"paused": False}
+    assert [s[:2] for s in seen] == [("POST", "https://svc.test/v1/agent-runs/r-1/resume")]
+    assert json.loads(seen[0][2] or b"") == {"pause_id": "ans_agent_1"}
     with pytest.raises(ValueError):
-        client.agent_resume("../other")
+        client.agent_resume("../other", "ans_agent_1")

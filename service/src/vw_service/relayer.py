@@ -128,6 +128,7 @@ class _Trace:
     early: dict[Address, Future[PrepareReport | None]] = field(default_factory=dict)
     early_cost: int = 0
     judges: set[Address] = field(default_factory=set)
+    started: bool = False  # a provider was asked to work, or a job was signed: somebody may be owed for it
 
     def left(self) -> float | None:
         """Seconds until the time limit, never below zero; None without one."""
@@ -380,6 +381,7 @@ class Relayer:
             except ProtocolError:
                 return None
 
+        trace.started = True
         trace.early[quote.provider] = self._early_pool.submit(ask)
         trace.early_cost += quote.price
 
@@ -639,9 +641,11 @@ class Relayer:
                 break
             unknown = [record.address for record in pair if record.address not in asked]
             asked.update(unknown)
+            trace = _trace()
+            if trace is not None:
+                trace.started = True
             with _timed("prepare"):
                 reports = dict(zip(unknown, self._pool.map(is_ready, unknown), strict=True))
-            trace = _trace()
             if trace is not None:
                 trace.prepares.extend(reports.items())
             answers = {address: None if report is None else report.ready for address, report in reports.items()}
@@ -833,6 +837,18 @@ class Relayer:
             if self._unsigned.get(auth.caller):
                 self._unsigned[auth.caller].pop(0)  # a proposal came back signed
         return rows
+
+    def check_backing(self, caller: Address, budget: int) -> None:
+        """Raises when `caller`, an account this service holds, could not have a job of `budget` admitted now. Run
+        before any provider is asked to work, whose answer would then be paid for and thrown away. `admit` decides."""
+        expiry = self.now() + self.market.reveal_window + self.backend.trusted_window() + self.market.settle_grace
+        with self._lock:
+            held = self.db.open_budget(to_hex(caller)) + self._admitted_budget.get(caller, 0)
+        covered = self.backend.credit_of(self.market.token, caller) >= held + budget
+        if not covered or self.backend.locked_until(self.market.token, caller) < expiry:
+            log(_LOG, "custodial_backing_short", budget=budget, held=held, covered=covered)
+            # Not the customer's credit: a 402 would tell them to add some.
+            raise ApiError(503, "market_funds_short", "the service cannot fund this job at the moment; send the same request again later", retry_after=60)
 
     def _without_answer(self, topic: tuple[Address, bytes]) -> set[Address]:
         with self._lock:
@@ -1303,6 +1319,9 @@ class Relayer:
             for _ in range(3):
                 proposal = self.propose(signer.address, prompt, task_class, budget, exclude=failed, only=only, pair_cap=pair_cap, prior=prior)
                 auth = proposal.authorization
+                current = _trace()
+                if current is not None:
+                    current.started = True
                 signature = signer.sign_digest(self.domain.digest(auth.job_key()))
                 result = self.run(
                     prompt, task_class, auth, signature, origin=origin, custody="custodial", key_id=key_id, key_debited=debit

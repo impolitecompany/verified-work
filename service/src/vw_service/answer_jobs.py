@@ -91,7 +91,7 @@ MIGRATIONS = (
 RETRY_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS answer_jobs_retry ON answer_jobs(retry_key)"
 RETRY_KEY = re.compile(r"[\x21-\x7e]{1,200}")
 AGENT_INTERRUPTED = error_body(
-    "run_paused", "the step was interrupted and not charged. Check the run, then resume it with POST /v1/agent-runs/{run_id}/resume"
+    "run_paused", "the step was interrupted and not charged. Check the run, then send its pause_id to POST /v1/agent-runs/{run_id}/resume"
 )
 INTERRUPTED = error_body(
     "job_interrupted",
@@ -261,7 +261,7 @@ class AnswerJobs:
             try:
                 outcome = work()
             except ApiError as error:
-                self._finish(job_id, Outcome(error.status, error.body(), error.headers()), hold)
+                self._finish(job_id, Outcome(error.status, error.body(), error.headers()), hold, worked=not error.nothing_started)
                 raise
             except BaseException as error:
                 log(logger, "answer_job_error", job_id=job_id, request_id=request_id, error_type=type(error).__name__)
@@ -274,12 +274,18 @@ class AnswerJobs:
             with self._lock:
                 self._running.discard(job_id)
 
-    def _finish(self, job_id: str, outcome: Outcome, hold: Hold | None, *, uncertain: bool = False) -> None:
+    def _finish(self, job_id: str, outcome: Outcome, hold: Hold | None, *, uncertain: bool = False, worked: bool = False) -> None:
         """Stores the result and, for a held price, keeps or gives back the hold: one transaction, and only
         while the job is still running (a job a sweep already marked failed had its hold given back then).
-        `uncertain`: the job died of something unforeseen, which pauses an agent's run. An error the service
-        names (no pair of providers, say) does not: nothing was charged and the step may be sent again."""
+        `uncertain`: the job died of something unforeseen. `worked`: it ended in an error the service names, but
+        after a provider may have been asked to work. Both pause an agent's run, because sending the step again
+        would buy that work again; after the second, the step's own request keeps returning its stored error. Any
+        other error came before all work: the run stays open and the step may be sent again."""
         run = outcome.run
+        agent = job_id.startswith("ans_agent_")
+        failed = outcome.status_code >= 400
+        if agent and failed and worked:
+            log(logger, "agent_step_unresolved", job_id=job_id, status_code=outcome.status_code)
         kept = hold is not None and run is not None and run.completed
         try:
             with self._db.begin(True) as con:
@@ -288,7 +294,7 @@ class AnswerJobs:
                     " retry_key = CASE WHEN ? THEN NULL ELSE retry_key END WHERE id = ? AND status = 'running'",
                     (
                         outcome.status_code, json.dumps(jsonable_encoder(outcome.body)), json.dumps(outcome.headers),
-                        self._store.now(), outcome.status_code >= 400, job_id,
+                        self._store.now(), failed and not (agent and worked), job_id,
                     ),
                 ).rowcount  # fmt: skip
                 if claimed != 1:
@@ -299,18 +305,18 @@ class AnswerJobs:
                     self._billing.record_in(con, hold, run.receipt_id, run.decided_by, run.cost)
                 elif hold is not None:
                     self._billing.release_in(con, hold)
-                if claimed == 1 and job_id.startswith("ans_agent_"):
+                if claimed == 1 and agent:
                     event = run.raw.event if kept and run is not None else None
                     agent_runs.finish_in(
-                        con, job_id, paid=kept, uncertain=uncertain, reopen=outcome.status_code >= 400 and not uncertain,
+                        con, job_id, paid=kept, uncertain=uncertain or (failed and worked), reopen=failed and not (uncertain or worked),
                         pair=(event.provider_a, event.provider_b) if event else (), task=run.task_class if run else "",
                     )
         except Exception as error:
             log(logger, "answer_job_not_stored", job_id=job_id, error_type=type(error).__name__)
-            if job_id.startswith("ans_agent_"):
+            if agent:
                 raise ApiError(503, "run_uncertain", "could not confirm the step. Reconcile before continuing") from error
             return
-        if claimed != 1 and job_id.startswith("ans_agent_"):
+        if claimed != 1 and agent:
             raise ApiError(503, "run_paused", "the step was interrupted. Reconcile before continuing")
         if kept:
             assert hold is not None and run is not None

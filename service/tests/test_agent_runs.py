@@ -133,13 +133,20 @@ def test_only_an_idle_run_can_be_resumed_and_only_by_its_wallet(tmp_path: Path) 
     with store.database.begin(True) as con:
         reserve_in(con, 1, terms, "job-1", "s-1", 3000, "draft")
         with pytest.raises(ApiError, match="run_busy"):
-            resume_in(con, 1, "run")
+            resume_in(con, 1, "run", "job-1")
         finish_in(con, "job-1", paid=False, uncertain=True)
         with pytest.raises(ApiError, match="unknown_run"):
-            resume_in(con, 2, "run")
-        assert status_in(con, 1, "run")["paused"]
-        state = resume_in(con, 1, "run")
+            resume_in(con, 2, "run", "job-1")
+        assert status_in(con, 1, "run")["pause_id"] == "job-1"
+        state, lifted = resume_in(con, 1, "run", "job-1")
+        assert lifted and state["pause_id"] is None
         assert not state["paused"] and state["limit_micro"] == state["remaining_micro"] == 6000
         with pytest.raises(ApiError, match="agent_step_closed"):
             reserve_in(con, 1, terms, "job-2", "s-1", 3000, "draft")
         reserve_in(con, 1, terms, "job-3", "s-2", 3000, "draft")
+        finish_in(con, "job-3", paid=False, uncertain=True)
+        # The first request again, late: it was about another interruption.
+        with pytest.raises(ApiError, match="stale_resume"):
+            resume_in(con, 1, "run", "job-1")
+        assert status_in(con, 1, "run")["pause_id"] == "job-3"
+        assert resume_in(con, 1, "run", "job-3")[1] and not resume_in(con, 1, "run", "job-3")[1]

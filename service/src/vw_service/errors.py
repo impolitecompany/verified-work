@@ -13,6 +13,7 @@ class ApiError(Exception):
         self.message = message
         self.retry_after = retry_after
         self.details = details
+        self.nothing_started = False  # True: raised before any provider was asked to work (checked.py)
 
     def body(self) -> dict[str, Any]:
         return error_body(self.code, self.message, **self.details)

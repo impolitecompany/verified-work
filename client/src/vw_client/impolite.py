@@ -148,14 +148,15 @@ class Impolite:
         return self._answer("/v1/agent-answers", body, timeout, idempotency_key)
 
     def agent_status(self, run_id: str) -> dict[str, Any]:
-        """Inspect the current prepaid run limit, held balance, spend and remaining room."""
+        """Inspect the current prepaid run limit, held balance, spend, remaining room and pause."""
         result: dict[str, Any] = self._call("GET", self._run_path(run_id))
         return result
 
-    def agent_resume(self, run_id: str) -> dict[str, Any]:
-        """Lift the pause an interrupted step left, after checking the run. The limit and spend do not change.
+    def agent_resume(self, run_id: str, pause_id: str) -> dict[str, Any]:
+        """Lift the pause an interrupted step left, after checking the run. `pause_id` comes from `agent_status`:
+        a late request cannot lift a newer pause. The limit and spend do not change.
         The interrupted step's key stays closed: send that step again with a new one."""
-        result: dict[str, Any] = self._call("POST", self._run_path(run_id) + "/resume", {})
+        result: dict[str, Any] = self._call("POST", self._run_path(run_id) + "/resume", {"pause_id": pause_id})
         return result
 
     @staticmethod

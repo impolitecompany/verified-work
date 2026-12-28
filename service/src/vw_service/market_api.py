@@ -39,7 +39,7 @@ from vw_client.settlement_backend import (
 from vw_client.signers import SignerError, distinct_roles, signer_for
 
 from . import __version__
-from .agent_runs import RunTerms, resume_in, status_in
+from .agent_runs import RunTerms, Status, resume_in, scope_of, status_in
 from .answer_jobs import AnswerJobs, Outcome, Retry, outcome_of
 from .config import TASK_CLASS_PATTERN, ConfigError, MarketConfig, Settings, public_pricing
 from .discovery import PaymentInfo
@@ -257,6 +257,11 @@ class AgentAnswerRequest(BaseModel):
     run_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,96}$")
     limit_micro: int = Field(strict=True, gt=0, le=2**63 - 1)
     max_step_micro: int = Field(strict=True, gt=0, le=2**63 - 1)
+
+
+class AgentResumeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pause_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,96}$", description="the interruption that was checked, from the run's status")
 
 
 class SignedRequest(BaseModel):
@@ -783,21 +788,33 @@ def add_market_routes(
         return jobs.once(retry, start)
 
     @app.get("/v1/agent-runs/{run_id}")
-    def agent_status(run_id: str, key: MaybeKey) -> dict[str, int | bool]:
-        """The wallet's current limit, charges, pending hold and remaining room, in micro-USD."""
+    def agent_status(run_id: str, key: MaybeKey) -> dict[str, Status]:
+        """The wallet's current limit, charges, pending hold and remaining room, in micro-USD, and the pause if any."""
         if key is None:
             raise ApiError(401, "missing_key", "agent runs require an API key")
         with store.database.begin(False) as con:
             return status_in(con, key.wallet_id, run_id)
 
     @app.post("/v1/agent-runs/{run_id}/resume")
-    def agent_resume(run_id: str, key: MaybeKey) -> dict[str, int | bool]:
-        """Lifts the pause an interrupted step left. The limit and what was spent do not change; the interrupted
-        step's own key stays closed, so send that step again with a new one."""
+    def agent_resume(run_id: str, body: AgentResumeRequest, key: MaybeKey) -> dict[str, Status]:
+        """Lifts the pause an interrupted step left, named by the `pause_id` of the run's status. The limit and what
+        was spent do not change; the interrupted step's own key stays closed, so send that step again with a new one."""
         if key is None:
             raise ApiError(401, "missing_key", "agent runs require an API key")
-        with store.database.begin(True) as con:
-            return resume_in(con, key.wallet_id, run_id)
+        outcome = "failed"
+        try:
+            with store.database.begin(True) as con:
+                state, lifted = resume_in(con, key.wallet_id, run_id, body.pause_id)
+            outcome = "resumed" if lifted else "not_paused"
+        except ApiError as error:
+            outcome = error.code
+            raise
+        finally:
+            log(
+                logger, "agent_run_resume", key_id=key.id, scope=scope_of(key.wallet_id, run_id), pause_id=body.pause_id,
+                at=store.now(), outcome=outcome,
+            )  # fmt: skip
+        return state
 
     def keyed_answer(
         rid: str, body: MarketAnswerRequest | AgentAnswerRequest, key: KeyRow, custodial: Signer, task_class: str, only: Subset | None,

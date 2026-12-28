@@ -6,6 +6,7 @@ its price; the admin report counts settlements. Offline: providers run on localh
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Iterator
 from dataclasses import replace
@@ -268,6 +269,7 @@ def test_agent_caps_actual_prepaid_jobs_and_persists_after_answer_purge(world: M
         "held_micro": 0,
         "remaining_micro": PRICE,
         "paused": False,
+        "pause_id": None,
     }
     headers["Idempotency-Key"] = "work-2"
     assert client.post(path, json=request | {"limit_micro": 3 * PRICE}, headers=headers).status_code == 409
@@ -351,8 +353,52 @@ def test_agent_hundred_steps_refresh_eligibility_and_stop_at_limit(world: Market
     assert client.get("/v1/agent-runs/long", headers=headers).json()["remaining_micro"] == 0
 
 
+def test_an_agent_step_the_service_cannot_fund_asks_no_provider(world: Market, monkeypatch: pytest.MonkeyPatch) -> None:
+    client: TestClient = world.extra["client"]
+    key, raw = world.store.create_key("agent")
+    world.store.credit(key, PRICE, "test", funding="paid")
+    headers = {"Authorization": f"Bearer {raw}", "Idempotency-Key": "s-1"}
+    request = {"prompt": AGREE, "run_id": "r", "limit_micro": PRICE, "max_step_micro": PRICE}
+    for lacking in ("credit_of", "locked_until"):
+        with monkeypatch.context() as patch:
+            patch.setattr(world.relayer.backend, lacking, lambda *_: 1)
+            refused = client.post("/v1/agent-answers", json=request, headers=headers)
+        assert refused.status_code == 503 and refused.json()["error"]["code"] == "market_funds_short"
+        assert not client.get("/v1/agent-runs/r", headers=headers).json()["paused"] and world.store.balance(key) == PRICE
+    assert sum(p.access.calls for p in world.providers.values()) == 0
+    assert client.post("/v1/agent-answers", json=request, headers=headers).json()["charged"] == PRICE
+
+
+def test_an_agent_step_that_fails_after_providers_worked_buys_no_more_work(world: Market, monkeypatch: pytest.MonkeyPatch) -> None:
+    client: TestClient = world.extra["client"]
+    key, raw = world.store.create_key("agent")
+    world.store.credit(key, 2 * PRICE, "test", funding="paid")
+    auth = {"Authorization": f"Bearer {raw}"}
+    request = {"prompt": AGREE, "run_id": "r", "limit_micro": 2 * PRICE, "max_step_micro": PRICE}
+
+    def step(name: str) -> Any:
+        return client.post("/v1/agent-answers", json=request, headers=auth | {"Idempotency-Key": name})
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise ApiError(402, "insufficient_credit", "gone meanwhile")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(world.relayer, "admit", refuse)
+        failed = step("s-1")
+    calls = sum(p.access.calls for p in world.providers.values())
+    assert failed.status_code == 402 and calls > 0 and world.store.balance(key) == 2 * PRICE
+    for _ in range(2):
+        again = step("s-1")
+        assert again.json() == failed.json() and again.headers["idempotency-replayed"] == "true"
+    assert step("s-2").json()["error"]["code"] == "run_paused"
+    assert sum(p.access.calls for p in world.providers.values()) == calls and not costs(world)
+    paused = client.get("/v1/agent-runs/r", headers=auth).json()
+    assert client.post("/v1/agent-runs/r/resume", json={"pause_id": paused["pause_id"]}, headers=auth).status_code == 200
+    assert step("s-2").json()["charged"] == PRICE and step("s-1").json() == failed.json()
+
+
 def test_a_temporary_error_leaves_the_agent_run_open_and_a_crash_can_be_resumed(
-    world: Market, monkeypatch: pytest.MonkeyPatch
+    world: Market, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     client: TestClient = world.extra["client"]
     key, raw = world.store.create_key("agent")
@@ -387,11 +433,19 @@ def test_a_temporary_error_leaves_the_agent_run_open_and_a_crash_can_be_resumed(
     assert step("s-3").json()["error"]["code"] == "run_paused"
     resume = "/v1/agent-runs/r/resume"
     _, other = world.store.create_key("other")
-    assert client.post(resume).status_code == 401
-    assert client.post(resume, headers={"Authorization": f"Bearer {other}"}).status_code == 404 and state()["paused"]
-    assert client.post(resume, headers=auth).json() == {
-        "limit_micro": 2 * PRICE, "spent_micro": PRICE, "held_micro": 0, "remaining_micro": PRICE, "paused": False,
-    }  # fmt: skip
+    named = {"pause_id": state()["pause_id"]}
+    assert client.post(resume, json=named).status_code == 401
+    assert client.post(resume, json=named, headers={"Authorization": f"Bearer {other}"}).status_code == 404 and state()["paused"]
+    assert client.post(resume, headers=auth).status_code == 422
+    assert client.post(resume, json={"pause_id": "another"}, headers=auth).json()["error"]["code"] == "stale_resume" and state()["paused"]
+    caplog.clear()
+    for _ in range(2):
+        assert client.post(resume, json=named, headers=auth).json() == {
+            "limit_micro": 2 * PRICE, "spent_micro": PRICE, "held_micro": 0, "remaining_micro": PRICE, "paused": False, "pause_id": None,
+        }  # fmt: skip
+    written = [json.loads(r.getMessage()) for r in caplog.records if "agent_run_resume" in r.getMessage()]
+    assert [w["outcome"] for w in written] == ["resumed", "not_paused"]
+    assert written[0]["key_id"] == key and written[0]["pause_id"] == named["pause_id"] and '"r"' not in json.dumps(written)
     assert step("s-2").json()["error"]["code"] == "agent_step_closed"
     assert step("s-3").json()["charged"] == PRICE and world.store.balance(key) == 0
     # With nothing left in the wallet a closed step still says so, instead of asking for credit.

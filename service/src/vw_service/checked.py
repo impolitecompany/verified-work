@@ -86,10 +86,18 @@ class MarketRunner:
         relayer = self.runtime.relayer
         if pair_cap is not None:  # what the job brings in also pays for settling it
             pair_cap = max(0, pair_cap - relayer.backend.flat_fee() - -(-self.gas_nano // 1_000))
-        result = relayer.answer_custodial(
-            self.runtime.custodial, prompt, task_class, relayer.worst_case(task_class, only), key_id=key_id, origin=origin,
-            train=kind == "answer", debit=False, only=only, pair_cap=pair_cap, checks=checks, prior=prior,
-        )  # fmt: skip
+        with relayer.traced("custodial", origin, task_class) as trace:
+            try:
+                budget = relayer.worst_case(task_class, only)
+                if prior is not None:  # an agent's step
+                    relayer.check_backing(self.runtime.custodial.address, budget)
+                result = relayer.answer_custodial(
+                    self.runtime.custodial, prompt, task_class, budget, key_id=key_id, origin=origin,
+                    train=kind == "answer", debit=False, only=only, pair_cap=pair_cap, checks=checks, prior=prior,
+                )  # fmt: skip
+            except ApiError as error:
+                error.nothing_started = not trace.started
+                raise
         spent_units = 0
         settlement_ref = None
         for receipt in result.attempts or [result.receipt_id]:
