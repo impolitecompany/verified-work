@@ -7,10 +7,25 @@ provider decides, and if it cannot, a trusted provider does. Callers fund their 
 payment channel (MPP), every job message is an EIP-712 signature made off-chain, and a relayer settles
 jobs on-chain in batches through the `WorkSettlement` contract.
 
+## Two ways to use it
+
+**The hosted API** is the service Impolite runs from this code at `https://api.impolite.io`, settling on Tempo
+mainnet. You call it over HTTPS with an account key: no wallet, no signature and no testnet tokens are needed,
+because the service signs and funds each job from its own account at the contract. Start at
+[impolite.io/agents.html](https://impolite.io/agents.html) (written for coding agents) or the
+[quickstart](https://impolite.io/docs/quickstart.html). Paying per request from a wallet over MPP is optional
+and described there.
+
+**This repository** is the reference implementation: the contracts, the caller and provider SDKs and the
+service itself. Running it yourself, as described below and in each component's README, uses a wallet and the
+testnet deployment recorded here.
+
 ## Status
 
-Prototype. The contract is unaudited, deployed to a testnet only, and upgradeable by a throwaway owner key.
-Do not send anything of value.
+Prototype. The contracts are unaudited wherever they are deployed, the hosted API included, and are
+upgradeable by their owner. The deployment recorded in this repository is on a testnet only, with a throwaway
+owner key: do not send anything of value to it. The hosted API is an early service with small limits; agreement
+between models does not make an answer right, so check an answer before acting on it.
 
 ## Layout
 
