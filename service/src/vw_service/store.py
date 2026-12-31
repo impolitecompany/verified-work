@@ -264,6 +264,16 @@ class Store:
         ).fetchone()
         return int(row[0]), raw_key
 
+    def paid_credit_outstanding(self) -> int:
+        """The paid credit that can still be spent, micro-dollars: every wallet's balance less its trial credit.
+        The wallet of a revoked key that no account owns is left out, since nothing can spend it."""
+        with self._db.begin(False) as con:
+            row = con.execute(
+                "SELECT COALESCE(SUM(w.balance_micro - w.trial_micro), 0) FROM keys w WHERE w.revoked_at IS NULL"
+                " OR EXISTS (SELECT 1 FROM accounts a WHERE a.wallet_key_id = w.id)"
+            ).fetchone()
+        return int(row[0])
+
     _KEY_COLUMNS = (
         "SELECT k.id, k.label, k.created_at, w.balance_micro, k.account_id, w.trial_micro, w.id, k.key_hash, k.revoked_at,"
         " w.price_micro, w.operator, w.source"

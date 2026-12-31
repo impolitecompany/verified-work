@@ -24,11 +24,13 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from vw_client.canonical import canonical
+from vw_client.settlement import to_hex
 
 from . import __version__
 from .accounts import Accounts, add_account_routes
 from .agent_runs import RunTerms, check_step_in, reserve_in
 from .answer_jobs import AnswerJobs, Outcome, Retry
+from .backing import BackingWatch
 from .benchmarks import ACCESS_TOKEN_PREFIX, BenchmarkSetup, add_benchmark_routes, data_cipher_from_env, setup_from_env
 from .billing import Billing, Hold
 from .checked import CheckedRun, MarketRunner, PipelineRunner, Runner
@@ -645,6 +647,11 @@ def create_app(
             settings.market, custodial, refunder, market.rpc, lambda: backend.locked_until(token, custodial.address)
         )  # fmt: skip
         answer_jobs.every_sweep(credit_lock.run_once)
+    if market is not None and market.custodial is not None and settings.billing.per_job:
+        # Paid credit is spent on the custodial caller's jobs: say so when more is held than it can fund (backing.py).
+        caller, jobs, chain, market_token = market.custodial.address, market.relayer.db, market.relayer.backend, market.relayer.market.token
+        backing = BackingWatch(store, lambda: chain.credit_of(market_token, caller), lambda: jobs.open_budget(to_hex(caller)))
+        answer_jobs.every_sweep(backing.run_once)
     if benchmark is _DEFAULT and settings.benchmark.purge_seconds > 0:
         # Retention must hold on an idle service too: expired reports go on a timer, like the market's watcher.
         app.state.benchmarks.watch_in_thread(settings.benchmark.purge_seconds)

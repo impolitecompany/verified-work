@@ -1174,6 +1174,7 @@ recorded and its `JobSettled` event was read back from the chain. With the in-me
 | `VW_MPP_*` | see "Paying with a stock MPP client" |
 | `VW_MPP_AUTO_REFUND` | `1`: the service sends MPP refunds itself, signed by the custodial key, which must own `VW_MPP_RECIPIENT` |
 | `VW_MARKET_RENEW_LOCK` | `1`: the service renews the custodial caller's credit lock at the contract when it has less than 15 days left, and raises the alarm below 7. Needs `VW_MPP_AUTO_REFUND=1` (same key) |
+| (no setting) | With a custodial caller and `VW_BILLING=per_job`, the service compares hourly the paid credit accounts hold with the custodial caller's credit at the contract less its open jobs, logs both (`backing`), and raises the alarm once a day while the paid credit is the larger (`backing.py`) |
 | `VW_MPP_MIN_REFUND` | `100` base units: a smaller refund is kept as dust |
 | `VW_MPP_REFUND_DAILY_USD` | `50`: refunds sent per UTC day at most |
 | `VW_MARKET_TOKEN` | settlement token, default OUSD `0x20c0000000000000000000006a37da5c996874be` |
