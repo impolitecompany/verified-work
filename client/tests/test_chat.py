@@ -21,6 +21,7 @@ from vw_client.provider_server import (
     ProviderError,
     ProviderNode,
     RecordedAccess,
+    TurnBusy,
     TurnOverLimit,
     TurnTooLate,
     create_provider_app,
@@ -98,6 +99,38 @@ def test_a_request_a_models_service_would_refuse_after_payment_is_refused_before
         "stop": ["\n"], "seed": 7, "parallel_tool_calls": False, "response_format": {"type": "json_object"},
     }  # fmt: skip
     assert chat_body(good, model="m", max_tokens=100)["seed"] == 7
+
+
+def test_only_what_was_checked_reaches_the_models_service() -> None:
+    call = {"id": "c", "type": "function", "function": {"name": "queue", "arguments": "{}", "extra": 1}, "index": 0}
+    request = {
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "hi", "image_url": {"url": "https://example.com"}}], "attachments": ["x"]},
+            {"role": "assistant", "content": None, "tool_calls": [call], "audio": {"id": "a"}},
+            {"role": "tool", "content": "done", "tool_call_id": "c", "cache_control": {"type": "ephemeral"}},
+        ],
+        "tools": [{"type": "function", "function": {"name": "queue", "parameters": {"type": "object"}, "hidden": True}, "cache": 1}],
+        "tool_choice": {"type": "function", "function": {"name": "queue", "x": 1}, "y": 2},
+        "response_format": {"type": "json_schema", "json_schema": {"name": "out", "schema": {"type": "object"}, "z": 1}},
+    }  # fmt: skip
+    body = chat_body(request, model="m", max_tokens=100)
+    assert body["messages"] == [
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c", "type": "function", "function": {"name": "queue", "arguments": "{}"}}]},
+        {"role": "tool", "content": "done", "tool_call_id": "c"},
+    ]  # fmt: skip
+    assert body["tools"] == [{"type": "function", "function": {"name": "queue", "parameters": {"type": "object"}}}]
+    assert body["tool_choice"] == {"type": "function", "function": {"name": "queue"}}
+    assert body["response_format"] == {"type": "json_schema", "json_schema": {"name": "out", "schema": {"type": "object"}}}
+    for bad in (
+        {"messages": [{"role": "assistant", "content": None, "tool_calls": [{"id": "c", "function": {"name": "q", "arguments": {}}}]}]},
+        {"messages": [{"role": "user", "content": "x", "tool_calls": [call]}]},
+        {"messages": [{"role": "user", "content": "x", "name": "n" * 201}]},
+        {"response_format": {"type": "json_schema", "json_schema": {"name": "out"}}},
+        {"tools": [{"type": "function", "function": {"name": "q", "strict": "yes"}}]},
+    ):  # fmt: skip
+        with pytest.raises(ChatRefused):
+            chat_body(ASK | bad, model="m", max_tokens=100)
 
 
 def test_a_turn_is_rebuilt_from_text_and_tool_calls_only() -> None:
@@ -203,6 +236,10 @@ def test_a_turn_that_was_paid_for_and_came_to_nothing_is_told_apart_and_so_is_on
     with pytest.raises(ProviderError) as missed:
         late.chat(ASK, 1_000, 1.0)
     assert missed.value.code == "too_late" and missed.value.status == 504 and late.spent_nano == 0
+    busy = chat_node({}, chat_access=FailingAccess(TurnBusy("this provider is busy with another turn")))
+    with pytest.raises(ProviderError) as taken:
+        busy.chat(ASK, 1_000, 10.0)
+    assert taken.value.code == "busy" and taken.value.status == 503 and busy.spent_nano == 0
     # Without a chat access of its own, chat is bought through the answers' access.
     plain = chat_node({"what is next?": ("Ship it.", 1_000)})
     assert plain.chat_access is plain.access and chat_node({}, None).chat_access is None
@@ -334,6 +371,36 @@ def test_a_chat_turn_never_opens_the_breaker_jobs_go_by() -> None:
         assert access.answer("2+2", "arith").text == "4"
     finally:
         access.close()
+
+
+def test_a_turn_does_not_queue_behind_another_and_a_provider_that_cannot_buy_chat_stops_offering_it() -> None:
+    import threading
+
+    service = ChatService({"content": "hello"}, amount=450)
+    service.hold = threading.Event()  # the paid request waits here
+    access = access_for(service, SpendLimits(daily_cap=5_000, per_call_max=500, session_deposit_cap=1_000, chat_daily_cap=1_000))
+    try:
+        first = threading.Thread(target=lambda: access.chat(ASK, 700, most_cost_nano=10**9, seconds=20))
+        first.start()
+        while service.credentials == 0:
+            threading.Event().wait(0.01)
+        with pytest.raises(TurnBusy):
+            access.chat(ASK, 700, most_cost_nano=10**9, seconds=0.2)
+        service.hold.set()
+        first.join(10)
+        assert len(service.paid) == 1 and access.chat_unavailable() is None
+        service.hold = None
+        access.chat(ASK, 700, most_cost_nano=10**9)
+        assert access.chat_unavailable() == "today's chat spend is within one call of its cap"
+        assert access.unavailable() is None  # jobs go on
+    finally:
+        access.close()
+    market = Market({})
+    node = ProviderNode(
+        signer=KEYS["a"], domain=market.domain, token=TOKEN, task_classes=("arith",), roles=("low_cost",), family="a",
+        access=RecordedAccess({}), bid=StandingBid(200, 1), allow_unfunded_jobs=True, chat=ChatTerms(), chat_access=access,
+    )  # fmt: skip
+    assert node.info().chat is None and node.chat_unavailable() is not None
 
 
 def test_a_chat_turn_is_not_paid_for_once_its_time_has_run_out() -> None:

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import re
@@ -40,6 +41,7 @@ from .provider_server import (
     ANSWER_SYSTEM_PROMPT,
     ModelFailure,
     ModelReply,
+    TurnBusy,
     TurnOverLimit,
     TurnTooLate,
     bare_answer,
@@ -56,6 +58,7 @@ NANO_PER_UNIT = 1_000  # 6-decimal dollar tokens
 INTENTS = ("charge", "session")
 CHAT_BREAKER = "#chat"  # added to a service's name: the breaker chat turns go by
 MIN_CHAT_SECONDS = 2.0  # with less time left than this, a chat turn is not paid for
+CHAT_LOCK_SECONDS = 2.0  # how long a chat turn waits for a connection another turn is using
 
 
 class SpendRefused(Exception):
@@ -389,6 +392,8 @@ class MppAccess:
         self._most: int | None = None  # the most this call may pay, in base units, when its caller set one
         self._over: int | None = None  # an offer turned down only for being over `_most`
         self._chat = False  # the call being made is a chat turn: it is held to the chat ceiling as well
+        self._deadline: float | None = None  # a chat turn: when its relayer stops waiting (monotonic)
+        self._late = False  # an offer was turned down only because that time had all but run out
         self._call_lock = threading.Lock()
         parts = urlsplit(service.url)
         self._transport = PaymentTransport(
@@ -425,6 +430,9 @@ class MppAccess:
                 if self._most is not None and amount > self._most:
                     self._over = amount
                     continue
+                if self._deadline is not None and self._deadline - time.monotonic() < MIN_CHAT_SECONDS:
+                    self._late = True  # the unpaid request took the time there was: nothing is paid now
+                    continue
                 self.ledger.reserve(amount, self._chat)
             except SpendRefused as error:
                 refusal = error
@@ -442,7 +450,10 @@ class MppAccess:
         # One value per call: the unpaid request and its paid retry carry the same.
         headers = {self.service.nonce_header: secrets.token_hex(16)} if self.service.nonce_header else {}
         async with httpx.AsyncClient(transport=self._transport) as client:
-            return await client.post(self.service.url, json=body, headers=headers, timeout=timeout or self._timeout)
+            send = client.post(self.service.url, json=body, headers=headers, timeout=timeout or self._timeout)
+            # With a time limit of its own the whole exchange ends by then, unpaid request and paid retry
+            # together: the per-request timeout alone would allow each of them that long.
+            return await (send if timeout is None else asyncio.wait_for(send, timeout))
 
     async def _send_unpaid(self, request: Any) -> Any:
         """Sends a request without payment handling: a 402 is returned, never answered."""
@@ -500,10 +511,15 @@ class MppAccess:
         caller's, so a caller could otherwise shut the service off for everybody."""
         body = self.service.chat_body(request, max_tokens)
         deadline = None if seconds is None else time.monotonic() + seconds
-        with self._call_lock:
+        # Turns through one connection go one at a time. One that finds it taken does not wait long: its
+        # relayer has other providers, and its time is short.
+        if not self._call_lock.acquire(timeout=CHAT_LOCK_SECONDS if seconds is None else min(CHAT_LOCK_SECONDS, max(0.0, seconds))):
+            raise TurnBusy("this provider is busy with another turn")
+        try:
             left = None if deadline is None else deadline - time.monotonic()
             if left is not None and left < MIN_CHAT_SECONDS:
                 raise TurnTooLate("too little time is left for this turn")
+            self._deadline = deadline
             breaker = self.service.service + CHAT_BREAKER
             data, cost_nano, payment = self._paid(body, "chat", most_cost_nano // NANO_PER_UNIT, breaker, left)
             read = read_chat(unwrapped(data))
@@ -513,6 +529,17 @@ class MppAccess:
             self.ledger.delivered(breaker)
             message, finish, tokens_in, tokens_out = read
             return ChatResult(message, finish, tokens_in, tokens_out, cost_nano, payment.as_upstream())
+        finally:
+            self._deadline = None
+            self._call_lock.release()
+
+    def chat_unavailable(self) -> str | None:
+        """Why no chat turn can be bought now, or None: the chat breaker is open, or the chat ceiling is reached."""
+        reason = self.ledger.unavailable(self.service.service + CHAT_BREAKER)
+        limits = self.ledger.limits
+        if reason is None and self.ledger.chat_spent_today + limits.per_call_max > limits.chat_daily_cap:
+            reason = "today's chat spend is within one call of its cap"
+        return reason
 
     def _paid(
         self, body: dict[str, Any], label: str, most: int | None = None, breaker: str | None = None,
@@ -526,7 +553,7 @@ class MppAccess:
         self._chat = chat
         self._selected = None
         self._refusal = None
-        self._most, self._over = most, None
+        self._most, self._over, self._late = most, None, False
         name = breaker or self.service.service
         self._replace_spent_channels(body)
         try:
@@ -534,13 +561,19 @@ class MppAccess:
         except SpendRefused as error:
             raise ModelFailure(f"upstream not paid: {error}") from None
         began = time.monotonic()
+        future = asyncio.run_coroutine_threadsafe(self._fetch(body, timeout), self._loop)
         try:
-            future = asyncio.run_coroutine_threadsafe(self._fetch(body, timeout), self._loop)
             response = future.result((timeout or self._timeout) + (5 if chat else 60))
         except Exception as error:  # noqa: BLE001 - whatever went wrong, the question is what was paid
+            # The exchange must not go on after this call gave up on it: it would pay later, when the state it
+            # reads belongs to the next call. Cancelled, and waited for, before the lock is let go.
+            future.cancel()
+            self._stopped(future)
             selected = self._selected
             if selected is None:
                 self.ledger.abandoned(name)
+                if self._late and self._refusal is None:
+                    raise TurnTooLate("too little time was left to pay for this turn") from None
                 if self._over is not None and self._refusal is None:
                     raise TurnOverLimit(f"the service asks {self._over} for this turn, the limit allows {most}") from None
                 reason = str(self._refusal) if self._refusal else type(error).__name__
@@ -588,6 +621,14 @@ class MppAccess:
             flush=True,
         )
         return data, cost_nano, payment
+
+    def _stopped(self, future: Any) -> None:
+        """Waits, briefly, until a cancelled exchange has really ended."""
+        if future.done() and not future.cancelled():
+            return
+        # The cancellation is delivered on the loop; whatever is queued behind it there runs after it.
+        with contextlib.suppress(Exception):
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), self._loop).result(5)
 
     def _record(self, selected: tuple[int, str, str], reference: str, confirmed: bool) -> Payment:
         amount, currency, recipient = selected

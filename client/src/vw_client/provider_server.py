@@ -147,6 +147,10 @@ class TurnTooLate(ModelFailure):
     """A chat turn was not bought because the relayer's time for it had run out. Nothing was paid."""
 
 
+class TurnBusy(ModelFailure):
+    """A chat turn was not bought because the connection was taken by another turn. Nothing was paid."""
+
+
 class ModelAccess(Protocol):
     def answer(self, prompt: str, task_class: str) -> ModelReply: ...
 
@@ -500,8 +504,21 @@ class ProviderNode:
     def info(self) -> ProviderInfo:
         return ProviderInfo(
             self.address, self.roles, self.task_classes, self.family, self.domain.chain_id,
-            self.domain.verifying_contract, self.token, self.name, self.model, self.chat_terms,
+            self.domain.verifying_contract, self.token, self.name, self.model,
+            self.chat_terms if self.chat_unavailable() is None else None,
         )  # fmt: skip
+
+    def chat_unavailable(self) -> str | None:
+        """Why this provider cannot buy a chat turn now (it then leaves `chat` out of what it says of itself,
+        so that no relayer sends it one), or None. Asked of the chat access; one without the method always can."""
+        check = getattr(self.chat_access, "chat_unavailable", None)
+        if self.chat_terms is None or not callable(check):
+            return None if self.chat_terms is not None else "chat turns are not offered"
+        try:
+            reason = check()
+        except Exception as error:  # noqa: BLE001 - a health check that fails says unhealthy
+            return f"the chat access health check failed: {type(error).__name__}"
+        return str(reason) if reason else None
 
     # ---- chat -------------------------------------------------------------------------------
 
@@ -535,6 +552,8 @@ class ProviderNode:
             raise ProviderError("price_above_max", str(refusal), 409) from None
         except TurnTooLate as late:
             raise ProviderError("too_late", str(late), 504) from None
+        except TurnBusy as busy:
+            raise ProviderError("busy", str(busy), 503) from None
         except ModelFailure as failure:
             with self._lock:
                 self.spent_nano += failure.cost_nano
@@ -1138,6 +1157,7 @@ __all__ = [
     "ProviderError",
     "ProviderNode",
     "RecordedAccess",
+    "TurnBusy",
     "TurnOverLimit",
     "TurnTooLate",
     "WatchAlert",

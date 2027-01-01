@@ -519,7 +519,8 @@ class ProviderClient:
 
     def chat(self, request: Mapping[str, Any], max_price: int, seconds: float | None = None) -> ChatReply:
         """One chat turn. The provider refuses before paying for a turn over `max_price` (`price_above_max`)
-        or with too little of `seconds` left (`too_late`). `paid_no_turn`: it paid and got nothing."""
+        or with too little of `seconds` left (`too_late`), or while another turn has its connection (`busy`):
+        nothing was paid in any of the three. `paid_no_turn`: it paid and got nothing."""
         body: dict[str, Any] = {"request": dict(request), "max_price": str(max_price)}
         if seconds is not None:
             body["seconds"] = round(seconds, 1)

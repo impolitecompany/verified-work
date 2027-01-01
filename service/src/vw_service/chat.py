@@ -79,7 +79,9 @@ AUTO = "auto"
 SETTLEMENT = "account credit; chat turns are not settled at the contract"
 MIN_HOLD = 200  # micro-dollars: under this no turn is started
 FAILED_SCOPE, HOUR = "chat_failed", 3600
-# What a provider says when a turn may have cost it money and there is nothing to charge the account for.
+# A turn that may have cost its provider money with nothing to charge the account for: the provider says it paid
+# and got nothing, or it was still working (it may have paid) when the time ran out. `too_late` and `busy` are
+# not among them: the provider says it paid nothing.
 COSTLY = ("paid_no_turn", "timeout")
 
 
@@ -329,7 +331,7 @@ class ChatMarket:
                 # that the provider pays for nothing.
                 reply = self.relayer.provider_client(offer.row, left).chat(turn.request, turn.max_price, left - 0.5)
             except ProtocolError as error:
-                slow = error.code == "too_late" or (error.code == "unreachable" and deadline - self._monotonic() < 1)
+                slow = error.code == "unreachable" and deadline - self._monotonic() < 1
                 errors.append("timeout" if slow else error.code)
                 if errors[-1] in COSTLY:
                     # The model was paid, or may have been. Whatever went wrong may be this request's doing,
@@ -348,7 +350,7 @@ class ChatMarket:
                 "here with this balance; shorten the conversation or lower max_tokens",
                 max_turn_usd=micro_to_usd_str(turn.max_price),
             )  # fmt: skip
-        if "timeout" in errors:
+        if "timeout" in errors or "too_late" in errors:
             raise ApiError(
                 504, "turn_timeout",
                 f"no provider finished the turn within {self.chat.turn_seconds:g} seconds; nothing was charged. "
@@ -517,25 +519,27 @@ def add_chat_routes(app: FastAPI, market: ChatMarket, require_key: Callable[...,
             return JSONResponse(market.run(turn))
         options = body.get("stream_options")
         usage = isinstance(options, dict) and options.get("include_usage") is True
+        # The turn runs beside the response, which sends a comment now and then so that nothing between here
+        # and the caller takes the silence for a dead connection. It is started here and not when the response
+        # is first read: a caller that leaves before then would otherwise keep its hold, and its place among
+        # the account's running turns, until the sweep.
+        box: dict[str, Any] = {}
+        finished = threading.Event()
+
+        def work() -> None:
+            try:
+                box["completion"] = market.run(turn)
+            except ApiError as error:
+                box["error"] = error.body()
+            except Exception:  # the caller is told something, and the log has the rest
+                logger.exception("chat turn failed")
+                box["error"] = {"error": {"code": "internal_error", "message": "the turn failed"}}
+            finally:
+                finished.set()
+
+        threading.Thread(target=work, name="chat-turn", daemon=True).start()
 
         def events() -> Iterator[bytes]:
-            # The turn runs beside the response, which sends a comment now and then so that nothing between
-            # here and the caller takes the silence for a dead connection.
-            box: dict[str, Any] = {}
-            finished = threading.Event()
-
-            def work() -> None:
-                try:
-                    box["completion"] = market.run(turn)
-                except ApiError as error:
-                    box["error"] = error.body()
-                except Exception:  # the caller is told something, and the log has the rest
-                    logger.exception("chat turn failed")
-                    box["error"] = {"error": {"code": "internal_error", "message": "the turn failed"}}
-                finally:
-                    finished.set()
-
-            threading.Thread(target=work, name="chat-turn", daemon=True).start()
             while not finished.wait(market.chat.keepalive_seconds):
                 yield b": waiting\n\n"
             if "completion" in box:

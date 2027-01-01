@@ -91,58 +91,109 @@ def _text(content: Any) -> bool:
     )
 
 
+def _call(call: Any) -> dict[str, Any]:
+    function = call.get("function") if isinstance(call, dict) else None
+    if (
+        not isinstance(function, dict) or not isinstance(call.get("id"), str) or not isinstance(function.get("name"), str)
+        or not function["name"] or not isinstance(function.get("arguments", ""), str)
+    ):  # fmt: skip
+        raise ChatRefused("a tool call must be {id, type: 'function', function: {name, arguments}} with string arguments")
+    return {"id": call["id"], "type": "function", "function": {"name": function["name"], "arguments": function.get("arguments", "")}}
+
+
 def checked_messages(request: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The conversation, rebuilt: of each message only the fields named here, in the forms named here. What a
+    caller adds beside them never reaches a model's service, so nothing can ride along unchecked."""
     messages = request.get("messages")
     if not isinstance(messages, list) or not messages:
         raise ChatRefused("messages must be a non-empty list")
+    rebuilt = []
     for message in messages:
         if not isinstance(message, dict) or message.get("role") not in ROLES:
             raise ChatRefused(f"every message needs a role among {', '.join(ROLES)}")
-        if not _text(message.get("content")):
+        content = message.get("content")
+        if not _text(content):
             raise ChatRefused("message content must be text: a string, or parts of type 'text'")
-        calls = message.get("tool_calls")
-        if calls is not None and not (isinstance(calls, list) and all(isinstance(call, dict) for call in calls)):
-            raise ChatRefused("tool_calls must be a list of objects")
+        out: dict[str, Any] = {"role": message["role"]}
+        out["content"] = [{"type": "text", "text": part["text"]} for part in content] if isinstance(content, list) else content
         for name in ("name", "tool_call_id"):
-            if message.get(name) is not None and not isinstance(message[name], str):
-                raise ChatRefused(f"{name} must be a string")
-    return messages
+            if message.get(name) is not None:
+                if not isinstance(message[name], str) or len(message[name]) > 200:
+                    raise ChatRefused(f"{name} must be a string of at most 200 characters")
+                out[name] = message[name]
+        calls = message.get("tool_calls")
+        if calls is not None:
+            if not isinstance(calls, list) or message["role"] != "assistant":
+                raise ChatRefused("tool_calls must be a list on an assistant message")
+            if calls:
+                out["tool_calls"] = [_call(call) for call in calls]
+        rebuilt.append(out)
+    return rebuilt
 
 
-def checked_options(request: Mapping[str, Any]) -> None:
-    """Refuses a value of a passed-on field that a model's service would answer with an error, which it may
-    do after it was paid."""
+def checked_options(request: Mapping[str, Any]) -> dict[str, Any]:
+    """The passed-on fields, rebuilt in the same way. Refuses a value that a model's service would answer with
+    an error, which it may do after it was paid."""
+    out: dict[str, Any] = {}
     tools = request.get("tools")
     if tools is not None:
         if not isinstance(tools, list) or len(tools) > MAX_TOOLS:
             raise ChatRefused(f"tools must be a list of at most {MAX_TOOLS}")
+        out["tools"] = []
         for tool in tools:
             function = tool.get("function") if isinstance(tool, dict) and tool.get("type") == "function" else None
             if not isinstance(function, dict) or not isinstance(function.get("name"), str) or not 0 < len(function["name"]) <= 64:
                 raise ChatRefused("every tool must be {type: 'function', function: {name, description, parameters}}")
             if not isinstance(function.get("parameters", {}), dict) or not isinstance(function.get("description", ""), str):
                 raise ChatRefused("a tool's parameters must be an object and its description a string")
+            if function.get("strict") is not None and not isinstance(function["strict"], bool):
+                raise ChatRefused("a tool's strict must be true or false")
+            kept = {key: function[key] for key in ("name", "description", "parameters", "strict") if function.get(key) is not None}
+            out["tools"].append({"type": "function", "function": kept})
     choice = request.get("tool_choice")
-    if choice is not None and choice not in ("auto", "none", "required"):
-        function = choice.get("function") if isinstance(choice, dict) and choice.get("type") == "function" else None
-        if not isinstance(function, dict) or not isinstance(function.get("name"), str):
-            raise ChatRefused("tool_choice must be auto, none, required or {type: 'function', function: {name}}")
+    if choice is not None:
+        if choice in ("auto", "none", "required"):
+            out["tool_choice"] = choice
+        else:
+            function = choice.get("function") if isinstance(choice, dict) and choice.get("type") == "function" else None
+            if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+                raise ChatRefused("tool_choice must be auto, none, required or {type: 'function', function: {name}}")
+            out["tool_choice"] = {"type": "function", "function": {"name": function["name"]}}
     for name, low, high in (("temperature", 0, 2), ("top_p", 0, 1), ("presence_penalty", -2, 2), ("frequency_penalty", -2, 2)):
-        if request.get(name) is not None and not _number(request[name], low, high):
-            raise ChatRefused(f"{name} must be a number within {low}..{high}")
+        if request.get(name) is not None:
+            if not _number(request[name], low, high):
+                raise ChatRefused(f"{name} must be a number within {low}..{high}")
+            out[name] = request[name]
     stop = request.get("stop")
     listed = isinstance(stop, list) and len(stop) <= 4 and all(isinstance(item, str) for item in stop)
-    if stop is not None and not isinstance(stop, str) and not listed:
-        raise ChatRefused("stop must be a string or up to four strings")
+    if stop is not None:
+        if not isinstance(stop, str) and not listed:
+            raise ChatRefused("stop must be a string or up to four strings")
+        out["stop"] = stop
     seed = request.get("seed")
-    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
-        raise ChatRefused("seed must be an integer")
+    if seed is not None:
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ChatRefused("seed must be an integer")
+        out["seed"] = seed
     parallel = request.get("parallel_tool_calls")
-    if parallel is not None and not isinstance(parallel, bool):
-        raise ChatRefused("parallel_tool_calls must be true or false")
+    if parallel is not None:
+        if not isinstance(parallel, bool):
+            raise ChatRefused("parallel_tool_calls must be true or false")
+        out["parallel_tool_calls"] = parallel
     form = request.get("response_format")
-    if form is not None and not (isinstance(form, dict) and form.get("type") in ("text", "json_object", "json_schema")):
-        raise ChatRefused("response_format must be {type: 'text' | 'json_object' | 'json_schema'}")
+    if form is not None:
+        kind = form.get("type") if isinstance(form, dict) else None
+        if kind in ("text", "json_object"):
+            out["response_format"] = {"type": kind}
+        else:
+            schema = form.get("json_schema") if kind == "json_schema" else None
+            if not isinstance(schema, dict) or not isinstance(schema.get("name"), str) or not isinstance(schema.get("schema"), dict):
+                raise ChatRefused("response_format must be {type: 'text' | 'json_object'} or a json_schema with a name and a schema")
+            if schema.get("strict") is not None and not isinstance(schema["strict"], bool):
+                raise ChatRefused("a json_schema's strict must be true or false")
+            kept = {key: schema[key] for key in ("name", "description", "schema", "strict") if schema.get(key) is not None}
+            out["response_format"] = {"type": "json_schema", "json_schema": kept}
+    return out
 
 
 def wants_tools(request: Mapping[str, Any]) -> bool:
@@ -167,13 +218,11 @@ def chat_body(
     """The body sent to the model's service: the provider's own model and extra fields, the caller's messages
     and the fields of `PASSED_ON`, one choice, no stream. Raises `ChatRefused` for a request it does not pass on."""
     messages = checked_messages(request)
-    checked_options(request)
-    body: dict[str, Any] = dict(extra or {})
-    body |= {key: request[key] for key in PASSED_ON if request.get(key) is not None}
-    if not request.get("tools"):
+    options = checked_options(request)
+    if not options.get("tools"):
         for key in ("tools", "tool_choice", "parallel_tool_calls"):
-            body.pop(key, None)
-    return body | {"model": model, token_field: max_tokens, "messages": messages}
+            options.pop(key, None)
+    return dict(extra or {}) | options | {"model": model, token_field: max_tokens, "messages": messages}
 
 
 def _count(value: Any) -> int:
