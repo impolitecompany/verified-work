@@ -84,6 +84,7 @@ from pathlib import Path
 from typing import Any
 
 from .bids import BidPolicy, StandingBid
+from .chat import ChatTerms
 from .provider_server import (
     JobCheck,
     Limits,
@@ -348,7 +349,11 @@ def build_node(config: Mapping[str, Any], env: Mapping[str, str], ledger: Any = 
     access, start_nano, _ = build_access(_need(config, "access"), env, ledger)
     policy = BidPolicy(**(config.get("bid") or {}))
     try:
+        chat = config.get("chat")
+        if chat is not None and not isinstance(chat, dict):
+            raise ConfigError("'chat' must be an object: {\"tools\": true, \"max_tokens\": 4096, \"margin_bps\": 2000}")
         return ProviderNode(
+            chat=ChatTerms(**chat) if chat is not None else None,
             signer=signer, domain=domain, token=from_hex(str(_need(config, "token")), 20),
             task_classes=tuple(_need(config, "task_classes")), roles=tuple(_need(config, "roles")),
             family=str(_need(config, "family")), access=access,

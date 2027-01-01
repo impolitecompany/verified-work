@@ -36,6 +36,16 @@ can never be replayed as a settlement message.
                                                                           only the job's trustedProvider answers here
     POST /v1/settled    {job_key}                                      -> a hint that the job was settled; the provider
                                                                           checks the settlement itself
+    POST /v1/chat       {request, max_price}                           -> one turn of a conversation, tool calls
+                                                                          included (`chat.py`): the message, the
+                                                                          token counts and the price. Offered only by
+                                                                          a provider whose `/v1/provider` carries
+                                                                          `chat`. It is not a job: nothing is signed
+                                                                          and the contract settles none of it, so a
+                                                                          provider offers it to a relayer it has its
+                                                                          own arrangement with. A turn that would
+                                                                          cost more than `max_price` is refused
+                                                                          before the model is paid (`price_above_max`)
 
 Errors are `{"error": {"code": ..., "message": ...}}` with a 4xx or 5xx status.
 """
@@ -47,6 +57,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .canonical import keccak256, task_class_id
+from .chat import ChatTerms
 from .model import Address
 from .settlement import Domain, JobAuthorization, from_hex, to_hex, word
 
@@ -345,9 +356,10 @@ class ProviderInfo:
     # Who runs it and which model, for people to read. The market shows them; nothing is decided on them.
     name: str = ""
     model: str = ""
+    chat: ChatTerms | None = None  # set when the provider serves chat turns (`POST /v1/chat`)
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        return ({"chat": self.chat.to_json()} if self.chat else {}) | {
             "protocol": PROTOCOL,
             "address": to_hex(self.address),
             "roles": list(self.roles),
@@ -368,6 +380,45 @@ class ProviderInfo:
             from_hex(data["address"], 20), tuple(data["roles"]), tuple(data["task_classes"]), str(data["family"]),
             int(data["chain_id"]), from_hex(data["settlement"], 20), from_hex(data["token"], 20),
             str(data.get("name") or ""), str(data.get("model") or ""),
+            ChatTerms.from_json(data["chat"]) if isinstance(data.get("chat"), dict) else None,
+        )  # fmt: skip
+
+
+@dataclass(frozen=True)
+class ChatReply:
+    """A provider's answer to `chat`: the turn, what it counted and what it charges for it."""
+
+    message: dict[str, Any]
+    finish_reason: str
+    tokens_in: int
+    tokens_out: int
+    price: int  # in the token's base units
+    cost_nano: int = 0  # what the provider says the turn cost it
+    upstream: tuple[tuple[str, str], ...] = ()
+
+    def to_json(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "message": self.message,
+            "finish_reason": self.finish_reason,
+            "usage": {"prompt_tokens": self.tokens_in, "completion_tokens": self.tokens_out},
+            "price": str(self.price),
+            "cost_nano": self.cost_nano,
+        }
+        if self.upstream:
+            out["upstream"] = dict(self.upstream)
+        return out
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> ChatReply:
+        message, usage = data["message"], data["usage"]
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            raise ProtocolError("bad_reply", "the turn is not an assistant message")
+        price, cost = int(data["price"]), data.get("cost_nano")
+        if price < 0:
+            raise ProtocolError("bad_reply", "a price cannot be negative")
+        return cls(
+            message, str(data["finish_reason"]), max(0, int(usage["prompt_tokens"])), max(0, int(usage["completion_tokens"])),
+            price, cost if isinstance(cost, int) and not isinstance(cost, bool) and cost >= 0 else 0, _upstream(data),
         )  # fmt: skip
 
 
@@ -462,6 +513,11 @@ class ProviderClient:
         body = _job_body(auth, caller_signature, prompt, task_class)
         body["commits"] = {"a": commit_a.to_json(), "b": commit_b.to_json()}
         return self._parse(TrustedReply.from_json, self._request("POST", "/v1/mid", body))  # type: ignore[no-any-return]
+
+    def chat(self, request: Mapping[str, Any], max_price: int) -> ChatReply:
+        """One chat turn. The provider refuses (`price_above_max`) before paying for a turn over `max_price`."""
+        body = {"request": dict(request), "max_price": str(max_price)}
+        return self._parse(ChatReply.from_json, self._request("POST", "/v1/chat", body))  # type: ignore[no-any-return]
 
     def settled(self, job_key: bytes) -> None:
         """Best effort: a provider that cannot be told still finds out from the settlement itself."""

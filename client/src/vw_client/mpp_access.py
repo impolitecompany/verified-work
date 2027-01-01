@@ -30,12 +30,21 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .provider_server import ANSWER_SYSTEM_PROMPT, ModelFailure, ModelReply, bare_answer, output_tail, read_answer
+from .chat import ChatResult, chat_body, read_chat
+from .provider_server import (
+    ANSWER_SYSTEM_PROMPT,
+    ModelFailure,
+    ModelReply,
+    TurnOverLimit,
+    bare_answer,
+    output_tail,
+    read_answer,
+)
 
 TEMPO_MAINNET = 4217
 TOKEN_FIELDS = ("max_tokens", "max_completion_tokens")
@@ -228,6 +237,12 @@ class UpstreamService:
             messages.insert(0, {"role": "system", "content": self.system})
         return body | {"messages": messages}
 
+    def chat_body(self, request: Mapping[str, Any], max_tokens: int) -> dict[str, Any]:
+        """The body of a chat turn: the caller's conversation as it is, without the answer instructions."""
+        if self.shape != "openai":
+            raise ModelFailure("chat turns need a service of the openai shape")
+        return chat_body(request, model=self.model, max_tokens=max_tokens, token_field=self.token_field, extra=dict(self.extra))
+
     def text_of(self, data: Any) -> str | None:
         data = unwrapped(data)
         try:
@@ -349,6 +364,8 @@ class MppAccess:
         self._timeout = timeout
         self._refusal: SpendRefused | None = None
         self._selected: tuple[int, str, str] | None = None  # amount, currency, recipient of the offer being paid
+        self._most: int | None = None  # the most this call may pay, in base units, when its caller set one
+        self._over: int | None = None  # an offer turned down only for being over `_most`
         self._call_lock = threading.Lock()
         parts = urlsplit(service.url)
         self._transport = PaymentTransport(
@@ -382,6 +399,9 @@ class MppAccess:
                 continue
             try:
                 amount = int(request["amount"])
+                if self._most is not None and amount > self._most:
+                    self._over = amount
+                    continue
                 self.ledger.reserve(amount)
             except SpendRefused as error:
                 refusal = error
@@ -434,58 +454,8 @@ class MppAccess:
 
     def answer(self, prompt: str, task_class: str) -> ModelReply:
         with self._call_lock:
-            self._selected = None
-            self._refusal = None
             name = self.service.service
-            self._replace_spent_channels(self.service.body(prompt))
-            try:
-                self.ledger.admit(name)  # an open breaker: not even the unpaid request is made
-            except SpendRefused as error:
-                raise ModelFailure(f"upstream not paid: {error}") from None
-            began = time.monotonic()
-            try:
-                future = asyncio.run_coroutine_threadsafe(self._fetch(self.service.body(prompt)), self._loop)
-                response = future.result(self._timeout + 60)
-            except Exception as error:  # noqa: BLE001 - whatever went wrong, the question is what was paid
-                selected = self._selected
-                if selected is None:
-                    self.ledger.abandoned(name)
-                    reason = str(self._refusal) if self._refusal else type(error).__name__
-                    raise ModelFailure(f"upstream not paid: {reason}") from None
-                # A credential may have been sent: the outcome is unknown, so the amount stays counted.
-                self.ledger.refused(name)
-                unknown = self._record(selected, "", False)
-                raise ModelFailure(
-                    f"upstream failed after payment: {type(error).__name__}", selected[0] * NANO_PER_UNIT, unknown.as_upstream()
-                ) from None
-            selected = self._selected
-            if selected is None:
-                self.ledger.abandoned(name)
-                reason = str(self._refusal) if self._refusal else f"status {response.status_code}, no payable offer"
-                raise ModelFailure(f"upstream not paid: {reason}")
-            receipt = _receipt_fields(response.headers.get("payment-receipt"))
-            confirmed = receipt.get("status") == "success"
-            payment = self._record(selected, str(receipt.get("reference", "")), confirmed)
-            cost_nano = payment.amount * NANO_PER_UNIT
-            if response.status_code == 402 and not confirmed:
-                # The service says it refused the credential. That is its word only: it holds a signed
-                # payment and may have taken it, or may yet. The amount stays counted as spent, so a
-                # service that takes payment and answers 402 runs into the caps like any other spending,
-                # and into the breaker.
-                self.ledger.refused(name)
-                raise ModelFailure("upstream refused the payment after a credential was sent", cost_nano, payment.as_upstream())
-            if response.status_code >= 400:
-                self.ledger.refused(name)
-                raise ModelFailure(f"upstream answered {response.status_code} after payment", cost_nano, payment.as_upstream())
-            try:
-                data = response.json()
-            except ValueError:
-                data = None
-            print(
-                f"model call ({task_class}): {round((time.monotonic() - began) * 1000)} ms, "
-                f"status {response.status_code}, {usage_of(data)}",
-                flush=True,
-            )
+            data, cost_nano, payment = self._paid(self.service.body(prompt), task_class)
             text = self.service.text_of(data)
             if text is None:
                 self.ledger.refused(name)  # paid, and nothing usable came back: the same as any other refusal
@@ -494,6 +464,83 @@ class MppAccess:
                 )
             self.ledger.delivered(name)  # only now: an answer was extracted
             return ModelReply(text, cost_nano, payment.as_upstream())
+
+    def chat(self, request: Mapping[str, Any], max_tokens: int, most_cost_nano: int) -> ChatResult:
+        """One chat turn, paid like an answer. An offer above `most_cost_nano` is not paid (`TurnOverLimit`)."""
+        body = self.service.chat_body(request, max_tokens)
+        with self._call_lock:
+            name = self.service.service
+            data, cost_nano, payment = self._paid(body, "chat", most_cost_nano // NANO_PER_UNIT)
+            read = read_chat(unwrapped(data))
+            if read is None:
+                self.ledger.refused(name)
+                raise ModelFailure("upstream returned no turn", cost_nano, payment.as_upstream())
+            self.ledger.delivered(name)
+            message, finish, tokens_in, tokens_out = read
+            return ChatResult(message, finish, tokens_in, tokens_out, cost_nano, payment.as_upstream())
+
+    def _paid(self, body: dict[str, Any], label: str, most: int | None = None) -> tuple[Any, int, Payment]:
+        """Sends one request and pays for it: (the response body or None, what was paid in nano-dollars, the
+        payment). Called inside the call lock. The caller tells the ledger whether the paid response was of use
+        (`delivered` or `refused`); every way of not getting a paid response is settled with the ledger here."""
+        self._selected = None
+        self._refusal = None
+        self._most, self._over = most, None
+        name = self.service.service
+        self._replace_spent_channels(body)
+        try:
+            self.ledger.admit(name)  # an open breaker: not even the unpaid request is made
+        except SpendRefused as error:
+            raise ModelFailure(f"upstream not paid: {error}") from None
+        began = time.monotonic()
+        try:
+            future = asyncio.run_coroutine_threadsafe(self._fetch(body), self._loop)
+            response = future.result(self._timeout + 60)
+        except Exception as error:  # noqa: BLE001 - whatever went wrong, the question is what was paid
+            selected = self._selected
+            if selected is None:
+                self.ledger.abandoned(name)
+                if self._over is not None and self._refusal is None:
+                    raise TurnOverLimit(f"the service asks {self._over} for this turn, the limit allows {most}") from None
+                reason = str(self._refusal) if self._refusal else type(error).__name__
+                raise ModelFailure(f"upstream not paid: {reason}") from None
+            # A credential may have been sent: the outcome is unknown, so the amount stays counted.
+            self.ledger.refused(name)
+            unknown = self._record(selected, "", False)
+            raise ModelFailure(
+                f"upstream failed after payment: {type(error).__name__}", selected[0] * NANO_PER_UNIT, unknown.as_upstream()
+            ) from None
+        selected = self._selected
+        if selected is None:
+            self.ledger.abandoned(name)
+            if self._over is not None and self._refusal is None:
+                raise TurnOverLimit(f"the service asks {self._over} for this turn, the limit allows {most}")
+            reason = str(self._refusal) if self._refusal else f"status {response.status_code}, no payable offer"
+            raise ModelFailure(f"upstream not paid: {reason}")
+        receipt = _receipt_fields(response.headers.get("payment-receipt"))
+        confirmed = receipt.get("status") == "success"
+        payment = self._record(selected, str(receipt.get("reference", "")), confirmed)
+        cost_nano = payment.amount * NANO_PER_UNIT
+        if response.status_code == 402 and not confirmed:
+            # The service says it refused the credential. That is its word only: it holds a signed
+            # payment and may have taken it, or may yet. The amount stays counted as spent, so a
+            # service that takes payment and answers 402 runs into the caps like any other spending,
+            # and into the breaker.
+            self.ledger.refused(name)
+            raise ModelFailure("upstream refused the payment after a credential was sent", cost_nano, payment.as_upstream())
+        if response.status_code >= 400:
+            self.ledger.refused(name)
+            raise ModelFailure(f"upstream answered {response.status_code} after payment", cost_nano, payment.as_upstream())
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        print(
+            f"model call ({label}): {round((time.monotonic() - began) * 1000)} ms, "
+            f"status {response.status_code}, {usage_of(data)}",
+            flush=True,
+        )
+        return data, cost_nano, payment
 
     def _record(self, selected: tuple[int, str, str], reference: str, confirmed: bool) -> Payment:
         amount, currency, recipient = selected

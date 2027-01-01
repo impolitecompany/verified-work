@@ -33,6 +33,7 @@ from .answer_jobs import AnswerJobs, Outcome, Retry
 from .backing import BackingWatch
 from .benchmarks import ACCESS_TOKEN_PREFIX, BenchmarkSetup, add_benchmark_routes, data_cipher_from_env, setup_from_env
 from .billing import Billing, Hold
+from .chat import ChatMarket, add_chat_routes
 from .checked import CheckedRun, MarketRunner, PipelineRunner, Runner
 from .config import (
     EDGE_KEY_ENV,
@@ -116,9 +117,13 @@ class Envelope:
     """Outermost ASGI layer: request id, body size limit, one JSON log line per request (no bodies). It also
     tells whether the CDN sent the request (`request.state.edge`) and, with `edge_required`, refuses the rest."""
 
-    def __init__(self, app: ASGIApp, max_body_bytes: int, edge_secret: str = "", edge_required: bool = False) -> None:
+    def __init__(
+        self, app: ASGIApp, max_body_bytes: int, edge_secret: str = "", edge_required: bool = False,
+        path_limits: dict[str, int] | None = None,
+    ) -> None:  # fmt: skip
         self.app = app
         self.max_body_bytes = max_body_bytes
+        self.path_limits = path_limits or {}  # paths whose bodies may be longer than the rest
         self.edge_secret, self.edge_required = edge_secret.encode(), edge_required
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -146,8 +151,8 @@ class Envelope:
         if scope["method"] in ("POST", "PUT", "PATCH"):
             if length is None or not length.isdigit():
                 refusal = (411, "length_required", "send a Content-Length header; chunked bodies are not accepted")
-            elif int(length) > self.max_body_bytes:
-                refusal = (413, "body_too_large", f"request body is limited to {self.max_body_bytes} bytes")
+            elif int(length) > (most := self.path_limits.get(scope["path"], self.max_body_bytes)):
+                refusal = (413, "body_too_large", f"request body is limited to {most} bytes")
         if self.edge_required and not edge and scope["path"] not in HEALTH_PATHS:
             refusal = (403, "wrong_address", "call the API at its public address")
         if refusal is not None:
@@ -263,7 +268,8 @@ def create_app(
     if settings.edge_required and len(edge_secret) < 32:
         raise ConfigError(f"VW_EDGE_REQUIRED needs {EDGE_KEY_ENV}, at least 32 characters")
     app.add_middleware(
-        Envelope, max_body_bytes=settings.max_body_bytes, edge_secret=edge_secret, edge_required=settings.edge_required
+        Envelope, max_body_bytes=settings.max_body_bytes, edge_secret=edge_secret, edge_required=settings.edge_required,
+        path_limits={"/v1/chat/completions": settings.chat.max_body_bytes} if settings.chat.enabled else None,
     )
 
     # ---- accounts, billing, shadow jobs ------------------------------------------------------
@@ -655,9 +661,15 @@ def create_app(
     if benchmark is _DEFAULT and settings.benchmark.purge_seconds > 0:
         # Retention must hold on an idle service too: expired reports go on a timer, like the market's watcher.
         app.state.benchmarks.watch_in_thread(settings.benchmark.purge_seconds)
+    chat_market: ChatMarket | None = None
+    if market is not None and settings.chat.enabled:
+        chat_market = ChatMarket(settings, store, market.relayer, after_debit=billing.after_debit)
+        add_chat_routes(app, chat_market, require_key, limit_ip)
+        answer_jobs.every_sweep(chat_market.sweep)
+    app.state.chat = chat_market
     if market is not None:
         add_market_routes(
-            app, settings=settings, store=store, runtime=market, limit_ip=limit_ip, optional_key=optional_key,
+            app, chat_info=chat_market.describe if chat_market is not None else None, settings=settings, store=store, runtime=market, limit_ip=limit_ip, optional_key=optional_key,
             check_prompt=check_prompt, take_trial_runs=take_trial_runs, request_id=_request_id,
             benchmark_info=benchmark_info, gateway=gateway, paid_operations=paid_operations, paid_probes=paid_probes,
             billed=start_billed if settings.billing.per_job else None, metered=metered, answer_jobs=answer_jobs,
