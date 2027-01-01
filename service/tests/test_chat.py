@@ -334,3 +334,84 @@ def test_nothing_serves_chat_when_no_provider_offers_it(tmp_path: Path) -> None:
         assert market.extra["client"].get("/v1/models").json()["data"] == []
         nobody = ask(market, headers)
         assert nobody.status_code == 503 and nobody.json()["error"]["code"] == "chat_unavailable"
+
+
+class _OneProvider:
+    """Stands in for the relayer: one provider that serves chat and answers every turn the same way."""
+
+    def __init__(self, reply: Any) -> None:
+        from vw_service.market_store import ProviderRow
+
+        self.row = ProviderRow("0x" + "ab" * 20, "http://provider", ("arith",), ("low_cost",), "openai", "wrapped", "approved", 1, model="gpt-oss-120b")
+        self.reply = reply
+        self.db = self
+
+    def providers(self, status: str | None = None) -> list[Any]:
+        return [self.row]
+
+    def quotes(self, task_class: str) -> dict[str, Any]:
+        return {}
+
+    def provider_client(self, row: Any, timeout: float) -> Any:
+        return self
+
+    def info(self) -> Any:
+        from vw_client.provider_protocol import ProviderInfo
+
+        return ProviderInfo(bytes(20), ("low_cost",), ("arith",), "openai", 1, bytes(20), bytes(20), chat=ChatTerms())
+
+    def chat(self, request: Any, max_price: int, seconds: float | None = None) -> Any:
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+
+@pytest.mark.parametrize("postgres", [False, True])
+def test_the_ledger_of_a_turn_is_the_same_on_both_databases(tmp_path: Path, postgres: bool) -> None:
+    from conftest import database_url_for_test
+    from vw_client.provider_protocol import ChatReply, ProtocolError
+
+    from vw_service.config import Settings
+    from vw_service.errors import ApiError
+    from vw_service.store import Store
+
+    target = database_url_for_test() if postgres else str(tmp_path / "chat.sqlite3")
+    if not target:
+        pytest.skip("requires local PostgreSQL")
+    clock = [1_800_000_000]
+    store = Store(target, clock=lambda: clock[0])
+    key_id, _ = store.create_key("chat")
+    store.credit(key_id, 100_000, "fixture", funding="paid")
+    key = store.get_key(key_id)
+    assert key is not None
+    relayer = _OneProvider(ChatReply({"role": "assistant", "content": "hello"}, "stop", 900, 5, 540, 450_000))
+    settings = Settings(task_classes=("arith",), chat=ChatSettings(enabled=True, terms_cache_seconds=0))
+    chat = ChatMarket(settings, store, relayer)  # type: ignore[arg-type]
+    ChatMarket(settings, store, relayer)  # type: ignore[arg-type]  # a second copy finds the table there
+    body = {"messages": [{"role": "user", "content": HI}]}
+
+    done = chat.run(chat.open(key, body))
+    assert done["impolite"]["charged_usd"] == "0.000551" and store.balance(key_id) == 100_000 - 551
+
+    relayer.reply = ProtocolError("no_turn", "", 502)
+    with pytest.raises(ApiError) as failed:
+        chat.run(chat.open(key, body))
+    assert failed.value.code == "no_turn" and store.balance(key_id) == 100_000 - 551
+
+    dead = chat.open(key, body)
+    clock[0] += 400
+    assert chat.sweep() == 1 and chat.sweep() == 0 and store.balance(key_id) == 100_000 - 551
+    relayer.reply = ChatReply({"role": "assistant", "content": "late"}, "stop", 900, 4, 540, 450_000)
+    chat.run(dead)  # it was only slow: charged once, and its hold is not given back a second time
+    assert store.balance(key_id) == 100_000 - 2 * 551
+
+    relayer.reply = ProtocolError("paid_no_turn", "", 502)
+    for _ in range(10):
+        with pytest.raises(ApiError):
+            chat.run(chat.open(key, body))
+    with pytest.raises(ApiError) as stopped:
+        chat.open(key, body)
+    assert stopped.value.code == "too_many_failed_turns" and store.balance(key_id) == 100_000 - 2 * 551
+    with store.database.begin(False) as con:
+        statuses = dict(con.execute("SELECT status, COUNT(*) FROM chat_turns GROUP BY status").fetchall())
+    assert {name: int(count) for name, count in statuses.items()} == {"done": 2, "failed": 11}
