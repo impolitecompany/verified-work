@@ -91,6 +91,7 @@ def build(
     runner: Runner | None = None,
     providers: FakeProviders | None = None,
     oauth: Any = None,
+    stripe: Any = None,
     **overrides: Any,
 ) -> World:
     clock = [START]
@@ -105,6 +106,6 @@ def build(
     providers = providers or FakeProviders()
     app = create_app(
         settings, providers=providers, store=store, rng=random.Random(0), data_cipher=cipher, runner=runner, benchmark=None,
-        oauth_transport=oauth,
+        oauth_transport=oauth, stripe_transport=stripe,
     )
     return World(TestClient(app, base_url=BASE), store, settings, providers, clock, app)
