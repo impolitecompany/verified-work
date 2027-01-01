@@ -25,6 +25,8 @@ PASSED_ON = (
 )  # fmt: skip
 ROLES = ("system", "developer", "user", "assistant", "tool")
 DEFAULT_OUTPUT_TOKENS = 2048
+MIN_OUTPUT_TOKENS = 16
+MAX_TOOLS = 128
 NANO_PER_UNIT = 1_000  # a 6-decimal dollar token
 
 
@@ -75,6 +77,20 @@ class ChatResult:
     upstream: tuple[tuple[str, str], ...] = ()
 
 
+def _number(value: Any, low: float, high: float) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and low <= value <= high
+
+
+def _text(content: Any) -> bool:
+    """Text only: a string, or parts that are all text. A picture or a file would be charged by the model's
+    service at a rate nobody here has agreed to."""
+    if content is None or isinstance(content, str):
+        return True
+    return isinstance(content, list) and all(
+        isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str) for part in content
+    )
+
+
 def checked_messages(request: Mapping[str, Any]) -> list[dict[str, Any]]:
     messages = request.get("messages")
     if not isinstance(messages, list) or not messages:
@@ -82,7 +98,51 @@ def checked_messages(request: Mapping[str, Any]) -> list[dict[str, Any]]:
     for message in messages:
         if not isinstance(message, dict) or message.get("role") not in ROLES:
             raise ChatRefused(f"every message needs a role among {', '.join(ROLES)}")
+        if not _text(message.get("content")):
+            raise ChatRefused("message content must be text: a string, or parts of type 'text'")
+        calls = message.get("tool_calls")
+        if calls is not None and not (isinstance(calls, list) and all(isinstance(call, dict) for call in calls)):
+            raise ChatRefused("tool_calls must be a list of objects")
+        for name in ("name", "tool_call_id"):
+            if message.get(name) is not None and not isinstance(message[name], str):
+                raise ChatRefused(f"{name} must be a string")
     return messages
+
+
+def checked_options(request: Mapping[str, Any]) -> None:
+    """Refuses a value of a passed-on field that a model's service would answer with an error, which it may
+    do after it was paid."""
+    tools = request.get("tools")
+    if tools is not None:
+        if not isinstance(tools, list) or len(tools) > MAX_TOOLS:
+            raise ChatRefused(f"tools must be a list of at most {MAX_TOOLS}")
+        for tool in tools:
+            function = tool.get("function") if isinstance(tool, dict) and tool.get("type") == "function" else None
+            if not isinstance(function, dict) or not isinstance(function.get("name"), str) or not 0 < len(function["name"]) <= 64:
+                raise ChatRefused("every tool must be {type: 'function', function: {name, description, parameters}}")
+            if not isinstance(function.get("parameters", {}), dict) or not isinstance(function.get("description", ""), str):
+                raise ChatRefused("a tool's parameters must be an object and its description a string")
+    choice = request.get("tool_choice")
+    if choice is not None and choice not in ("auto", "none", "required"):
+        function = choice.get("function") if isinstance(choice, dict) and choice.get("type") == "function" else None
+        if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+            raise ChatRefused("tool_choice must be auto, none, required or {type: 'function', function: {name}}")
+    for name, low, high in (("temperature", 0, 2), ("top_p", 0, 1), ("presence_penalty", -2, 2), ("frequency_penalty", -2, 2)):
+        if request.get(name) is not None and not _number(request[name], low, high):
+            raise ChatRefused(f"{name} must be a number within {low}..{high}")
+    stop = request.get("stop")
+    listed = isinstance(stop, list) and len(stop) <= 4 and all(isinstance(item, str) for item in stop)
+    if stop is not None and not isinstance(stop, str) and not listed:
+        raise ChatRefused("stop must be a string or up to four strings")
+    seed = request.get("seed")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        raise ChatRefused("seed must be an integer")
+    parallel = request.get("parallel_tool_calls")
+    if parallel is not None and not isinstance(parallel, bool):
+        raise ChatRefused("parallel_tool_calls must be true or false")
+    form = request.get("response_format")
+    if form is not None and not (isinstance(form, dict) and form.get("type") in ("text", "json_object", "json_schema")):
+        raise ChatRefused("response_format must be {type: 'text' | 'json_object' | 'json_schema'}")
 
 
 def wants_tools(request: Mapping[str, Any]) -> bool:
@@ -91,12 +151,12 @@ def wants_tools(request: Mapping[str, Any]) -> bool:
 
 def output_tokens(request: Mapping[str, Any], most: int) -> int:
     """The output limit of a turn: what the request asks (`max_completion_tokens` or `max_tokens`), a default
-    when it asks nothing, and never above `most`."""
+    when it asks nothing, and never above `most`. Under `MIN_OUTPUT_TOKENS` a model is paid and can say nothing."""
     asked = request.get("max_completion_tokens", request.get("max_tokens"))
     if asked is None:
         asked = DEFAULT_OUTPUT_TOKENS
-    if isinstance(asked, bool) or not isinstance(asked, int) or asked < 1:
-        raise ChatRefused("max_tokens must be a positive integer")
+    if isinstance(asked, bool) or not isinstance(asked, int) or asked < MIN_OUTPUT_TOKENS:
+        raise ChatRefused(f"max_tokens must be an integer of at least {MIN_OUTPUT_TOKENS}")
     return min(asked, most)
 
 
@@ -105,13 +165,15 @@ def chat_body(
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     """The body sent to the model's service: the provider's own model and extra fields, the caller's messages
-    and the fields of `PASSED_ON`, one choice, no stream."""
+    and the fields of `PASSED_ON`, one choice, no stream. Raises `ChatRefused` for a request it does not pass on."""
+    messages = checked_messages(request)
+    checked_options(request)
     body: dict[str, Any] = dict(extra or {})
     body |= {key: request[key] for key in PASSED_ON if request.get(key) is not None}
     if not request.get("tools"):
         for key in ("tools", "tool_choice", "parallel_tool_calls"):
             body.pop(key, None)
-    return body | {"model": model, token_field: max_tokens, "messages": checked_messages(request)}
+    return body | {"model": model, token_field: max_tokens, "messages": messages}
 
 
 def _count(value: Any) -> int:

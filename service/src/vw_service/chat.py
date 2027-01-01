@@ -35,7 +35,7 @@ from typing import Annotated, Any
 
 from fastapi import Body, Depends, FastAPI
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from vw_client.chat import ChatRefused, ChatTerms, checked_messages, output_tokens, wants_tools
+from vw_client.chat import ChatRefused, ChatTerms, checked_messages, checked_options, output_tokens, wants_tools
 from vw_client.provider_protocol import ChatReply, ProtocolError
 
 from .config import ChatSettings, Settings, SignupSettings, micro_to_usd_str
@@ -78,6 +78,9 @@ SIZES = ("small", "medium", "large")
 AUTO = "auto"
 SETTLEMENT = "account credit; chat turns are not settled at the contract"
 MIN_HOLD = 200  # micro-dollars: under this no turn is started
+FAILED_SCOPE, HOUR = "chat_failed", 3600
+# What a provider says when a turn may have cost it money and there is nothing to charge the account for.
+COSTLY = ("paid_no_turn", "timeout")
 
 
 def model_id(name: str) -> str:
@@ -100,6 +103,7 @@ class Offer:
 class Turn:
     id: str
     key_id: int
+    wallet: int
     asked: str  # the model the request named
     request: dict[str, Any]
     offers: list[Offer]
@@ -123,6 +127,8 @@ class ChatMarket:
         self._terms: dict[str, tuple[float, int, ChatTerms | None]] = {}  # address -> asked at, issued_at, terms
         self._terms_lock = threading.Lock()
         self._pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="chat-info")
+        self._running: dict[int, int] = {}  # wallet -> its turns running in this process
+        self._running_lock = threading.Lock()
         with store.database.begin(True) as con:
             for statement in SCHEMA.split(";"):
                 con.execute(statement)
@@ -216,23 +222,51 @@ class ChatMarket:
         that can refuse a turn before any provider is asked raises here."""
         try:
             checked_messages(body)
+            checked_options(body)
             limit = output_tokens(body, 65_536)
         except ChatRefused as error:
             raise ApiError(400, "bad_request", str(error)) from None
         if body.get("n") not in (None, 1):
             raise ApiError(400, "bad_request", "one choice per turn: n must be 1")
-        if body.get("tools") is not None and not isinstance(body["tools"], list):
-            raise ApiError(400, "bad_request", "tools must be a list")
         asked = body.get("model")
         if asked is not None and not isinstance(asked, str):
             raise ApiError(400, "bad_request", "model must be a string")
         asked = asked or AUTO
         offers = self.candidates(asked, wants_tools(body))
+        if self.store.window_count(FAILED_SCOPE, str(key.wallet_id), HOUR) >= self.chat.failed_per_key_per_hour:
+            raise ApiError(
+                429, "too_many_failed_turns",
+                "too many of this account's turns in the last hour timed out or came back empty after the model "
+                "was paid; they were not charged, and no more are started until the hour is over",
+                retry_after=HOUR - self.store.now() % HOUR,
+            )  # fmt: skip
         if not self.store.window_hit("chat_key", str(key.wallet_id), 60, self.chat.per_key_per_minute):
             raise ApiError(
                 429, "rate_limited", "too many chat turns for this account in the last minute",
                 retry_after=60 - self.store.now() % 60,
             )  # fmt: skip
+        with self._running_lock:
+            if self._running.get(key.wallet_id, 0) >= self.chat.concurrent_per_key:
+                raise ApiError(
+                    429, "rate_limited", f"this account has {self.chat.concurrent_per_key} turns running; wait for one to end",
+                    retry_after=5,
+                )  # fmt: skip
+            self._running[key.wallet_id] = self._running.get(key.wallet_id, 0) + 1
+        try:
+            return self._hold(key, body, asked, offers, limit)
+        except BaseException:
+            self._ended(key.wallet_id)
+            raise
+
+    def _ended(self, wallet: int) -> None:
+        with self._running_lock:
+            left = self._running.get(wallet, 0) - 1
+            if left > 0:
+                self._running[wallet] = left
+            else:
+                self._running.pop(wallet, None)
+
+    def _hold(self, key: KeyRow, body: Mapping[str, Any], asked: str, offers: list[Offer], limit: int) -> Turn:
         request = {name: value for name, value in body.items() if name not in ("model", "stream", "stream_options", "n", "user")}
         request["max_tokens"] = limit
         request.pop("max_completion_tokens", None)
@@ -271,11 +305,17 @@ class ChatMarket:
         max_price = hold * 10_000 // (10_000 + self.chat.fee_bps)
         while max_price > 0 and max_price + self.fee(max_price) > hold:
             max_price -= 1
-        return Turn(turn_id, key.id, asked, request, offers, reference, hold, max_price, self.store.now())
+        return Turn(turn_id, key.id, key.wallet_id, asked, request, offers, reference, hold, max_price, self.store.now())
 
     def run(self, turn: Turn) -> dict[str, Any]:
         """Asks the providers in order and settles the turn. Returns the chat completion, or raises after the
         hold was given back."""
+        try:
+            return self._run(turn)
+        finally:
+            self._ended(turn.wallet)
+
+    def _run(self, turn: Turn) -> dict[str, Any]:
         began = self._monotonic()
         deadline = began + self.chat.turn_seconds
         errors: list[str] = []
@@ -285,13 +325,21 @@ class ChatMarket:
                 errors.append("timeout")
                 break
             try:
-                reply = self.relayer.provider_client(offer.row, left).chat(turn.request, turn.max_price)
+                # The provider is told how long this side still waits, a little less than it does wait: past
+                # that the provider pays for nothing.
+                reply = self.relayer.provider_client(offer.row, left).chat(turn.request, turn.max_price, left - 0.5)
             except ProtocolError as error:
-                slow = error.code == "unreachable" and deadline - self._monotonic() < 1
+                slow = error.code == "too_late" or (error.code == "unreachable" and deadline - self._monotonic() < 1)
                 errors.append("timeout" if slow else error.code)
+                if errors[-1] in COSTLY:
+                    # The model was paid, or may have been. Whatever went wrong may be this request's doing,
+                    # and the next provider would pay for it again.
+                    break
                 continue
             return self._settle(turn, offer, reply, len(errors) + 1, round((self._monotonic() - began) * 1000))
         self._fail(turn, len(errors))
+        if any(code in COSTLY for code in errors):
+            self.store.window_hit(FAILED_SCOPE, str(turn.wallet), HOUR, 10**9)
         log(logger, "chat_turn_failed", turn=turn.id, key_id=turn.key_id, model=turn.asked[:80], errors=",".join(errors))
         if errors and all(code == "price_above_max" for code in errors):
             raise ApiError(
@@ -410,6 +458,9 @@ class ChatMarket:
             "max_turn_seconds": self.chat.turn_seconds,
             "max_body_bytes": self.chat.max_body_bytes,
             "charged": "once per turn that produced a reply; a turn that fails or times out is not charged",
+            "content": "text only: a message is a string or parts of type 'text'",
+            "failed_turns": f"after {self.chat.failed_per_key_per_hour} turns in an hour that timed out or came back empty "
+            "after the model was paid, an account waits for the hour to end",
             "settlement": SETTLEMENT,
             "providers": "run by the service; an independent provider is not offered chat turns yet",
             "stored": "ids, token counts and amounts; no message, tool or reply",

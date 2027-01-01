@@ -143,6 +143,10 @@ class TurnOverLimit(ModelFailure):
     """A chat turn was not bought because it would cost more than the relayer allows. Nothing was paid."""
 
 
+class TurnTooLate(ModelFailure):
+    """A chat turn was not bought because the relayer's time for it had run out. Nothing was paid."""
+
+
 class ModelAccess(Protocol):
     def answer(self, prompt: str, task_class: str) -> ModelReply: ...
 
@@ -151,7 +155,9 @@ class ChatAccess(Protocol):
     """A model access that can also produce a chat turn. `most_cost_nano` is checked before anything is paid
     where the price is known beforehand (`TurnOverLimit`)."""
 
-    def chat(self, request: Mapping[str, Any], max_tokens: int, most_cost_nano: int) -> ChatResult: ...
+    def chat(
+        self, request: Mapping[str, Any], max_tokens: int, most_cost_nano: int, seconds: float | None = None
+    ) -> ChatResult: ...
 
 
 class RecordedAccess:
@@ -168,7 +174,9 @@ class RecordedAccess:
         text, cost_nano = self._answers[prompt]
         return ModelReply(text, cost_nano)
 
-    def chat(self, request: Mapping[str, Any], max_tokens: int, most_cost_nano: int) -> ChatResult:
+    def chat(
+        self, request: Mapping[str, Any], max_tokens: int, most_cost_nano: int, seconds: float | None = None
+    ) -> ChatResult:
         """The recorded answer to the last user message, as a turn. For tests and trials."""
         self.calls += 1
         last = next((m.get("content") for m in reversed(request["messages"]) if m.get("role") == "user"), None)
@@ -236,16 +244,22 @@ class OpenAICompatibleAccess:
             raise ModelFailure(f"upstream returned no answer: {output_tail(text, finish)}", cost)
         return ModelReply(answer, cost)
 
-    def chat(self, request: Mapping[str, Any], max_tokens: int, most_cost_nano: int) -> ChatResult:
+    def chat(
+        self, request: Mapping[str, Any], max_tokens: int, most_cost_nano: int, seconds: float | None = None
+    ) -> ChatResult:
         body = chat_body(request, model=self._model, max_tokens=max_tokens)
         # The price is only known afterwards here, so the limit is held against the most the call can cost:
-        # every byte of the request as one input token, and the whole output limit.
-        size = len(json.dumps(body["messages"], separators=(",", ":")).encode())
+        # every byte of the whole request (messages, tools and the rest; text only, see `chat.py`) as one
+        # input token, and the whole output limit.
+        size = len(json.dumps(body, separators=(",", ":")).encode())
         worst = -(-(size * self._prices[0] + max_tokens * self._prices[1]) // 1_000_000)
         if worst > most_cost_nano:
             raise TurnOverLimit(f"the turn can cost {worst} nano-dollars, the limit allows {most_cost_nano}")
+        if seconds is not None and seconds < 2:
+            raise TurnTooLate("too little time is left for this turn")
         try:
-            response = self._http.post(self._url, json=body, headers=self._headers, timeout=self._timeout)
+            limit = self._timeout if seconds is None else min(self._timeout, seconds)
+            response = self._http.post(self._url, json=body, headers=self._headers, timeout=limit)
             data = response.json()
         except Exception as error:  # noqa: BLE001 - any failure of the endpoint is a failed call
             raise ModelFailure(f"upstream call failed: {type(error).__name__}") from None
@@ -430,10 +444,16 @@ class ProviderNode:
         name: str = "",
         model: str = "",
         chat: ChatTerms | None = None,
+        chat_access: ChatAccess | None = None,
     ) -> None:
-        if chat is not None and not callable(getattr(access, "chat", None)):
-            raise ValueError("refusing to start: this model access cannot produce chat turns")
+        # Chat turns may be bought through another access than answers are (`chat_access`), so that a long
+        # turn does not keep a job waiting for the same connection. Without one, the answers' access is used.
+        if chat is not None and chat_access is None:
+            if not callable(getattr(access, "chat", None)):
+                raise ValueError("refusing to start: this model access cannot produce chat turns")
+            chat_access = access  # type: ignore[assignment]
         self.chat_terms = chat
+        self.chat_access = chat_access if chat is not None else None
         self._chats: list[float] = []  # times of recent chat turns
         if funds_check is None and not allow_unfunded_jobs:
             raise ValueError(
@@ -485,12 +505,14 @@ class ProviderNode:
 
     # ---- chat -------------------------------------------------------------------------------
 
-    def chat(self, request: Mapping[str, Any], max_price: int) -> ChatReply:
+    def chat(self, request: Mapping[str, Any], max_price: int, seconds: float | None = None) -> ChatReply:
         """One chat turn for a relayer that holds this node's access token. The model is paid only for a turn
-        whose price stays at or under `max_price`; the price is this provider's cost of the turn and its margin.
-        Nothing here is signed and no contract pays for it (see `chat.py`)."""
-        terms = self.chat_terms
-        if terms is None:
+        whose price stays at or under `max_price`, and only while the relayer still waits (`seconds`); the price
+        is this provider's cost of the turn and its margin. Nothing here is signed and no contract pays for it
+        (see `chat.py`). A turn that was paid for and came to nothing is `paid_no_turn`: the relayer then knows
+        that asking another provider would pay a second time for what may be the request's own fault."""
+        terms, access = self.chat_terms, self.chat_access
+        if terms is None or access is None:
             raise ProviderError("chat_not_offered", "this provider does not serve chat turns", 404)
         try:
             if wants_tools(request) and not terms.tools:
@@ -507,15 +529,18 @@ class ProviderNode:
             if len(self._chats) >= self.limits.chats_per_minute:
                 raise ProviderError("rate_limited", "too many chat turns; try again shortly", 429)
             self._chats.append(now)
-        access: ChatAccess = self.access  # type: ignore[assignment]
         try:
-            result = access.chat(request, limit, terms.most_cost_nano(max_price))
+            result = access.chat(request, limit, terms.most_cost_nano(max_price), seconds)
         except TurnOverLimit as refusal:
             raise ProviderError("price_above_max", str(refusal), 409) from None
+        except TurnTooLate as late:
+            raise ProviderError("too_late", str(late), 504) from None
         except ModelFailure as failure:
             with self._lock:
                 self.spent_nano += failure.cost_nano
             _LOG.warning("chat turn failed: %s", failure)
+            if failure.cost_nano > 0:
+                raise ProviderError("paid_no_turn", "the model was paid and returned no turn", 502) from None
             raise ProviderError("no_turn", "the model returned no turn", 502) from None
         with self._lock:
             self.spent_nano += result.cost_nano
@@ -1062,13 +1087,16 @@ def create_provider_app(node: ProviderNode, max_body_bytes: int = 256 * 1024, ma
 
     def chat(body: dict[str, Any]) -> dict[str, Any]:
         request = body.get("request")
+        seconds = body.get("seconds")
         try:
             max_price = int(body["max_price"])
         except (KeyError, TypeError, ValueError):
             raise ProviderError("bad_request", "request and max_price are required") from None
         if not isinstance(request, dict):
             raise ProviderError("bad_request", "request must be an object")
-        return node.chat(request, max_price).to_json()
+        if seconds is not None and (isinstance(seconds, bool) or not isinstance(seconds, int | float) or seconds <= 0):
+            raise ProviderError("bad_request", "seconds must be a positive number")
+        return node.chat(request, max_price, seconds).to_json()
 
     def alerts(_: dict[str, Any]) -> dict[str, Any]:
         node.watch()
@@ -1111,6 +1139,7 @@ __all__ = [
     "ProviderNode",
     "RecordedAccess",
     "TurnOverLimit",
+    "TurnTooLate",
     "WatchAlert",
     "create_provider_app",
 ]

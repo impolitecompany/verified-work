@@ -143,6 +143,10 @@ def provider_config(common: Mapping[str, Any], entry: Mapping[str, Any], directo
     if chat:
         if shape != "openai":
             raise ConfigError(f"{name}: chat turns need a service of the openai shape")
+        if service and "charge" not in service.intents:
+            raise ConfigError(f"{name}: chat turns are paid by charge, which {service.id} does not list")
+        if not int(limits.get("chat_daily_cap", 0)) > 0:
+            raise ConfigError(f"{name}: chat turns need limits.chat_daily_cap, the most they may spend in a day")
         config["chat"] = dict(chat)
     if "bare_answer" in entry:  # this model may leave the ANSWER: marker out
         config["access"]["bare_answer"] = entry["bare_answer"]

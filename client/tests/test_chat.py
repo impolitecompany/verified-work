@@ -11,7 +11,8 @@ from starlette.testclient import TestClient
 from test_market_provider import ADDRESS, KEYS, LIMITS, TOKEN, Clock, FakeService, Market, access_for
 
 from vw_client.bids import StandingBid
-from vw_client.chat import ChatRefused, ChatTerms, chat_body, output_tokens, read_chat
+from vw_client.chat import ChatRefused, ChatResult, ChatTerms, chat_body, output_tokens, read_chat
+from vw_client.mpp_access import SpendLimits
 from vw_client.provider_lineup import provider_config
 from vw_client.provider_protocol import ProtocolError, ProviderClient, ProviderInfo
 from vw_client.provider_server import (
@@ -21,9 +22,11 @@ from vw_client.provider_server import (
     ProviderNode,
     RecordedAccess,
     TurnOverLimit,
+    TurnTooLate,
     create_provider_app,
 )
 
+CHAT_LIMITS = SpendLimits(daily_cap=2_000, per_call_max=500, session_deposit_cap=1_000, chat_daily_cap=900)
 TOOL = {"type": "function", "function": {"name": "queue", "parameters": {"type": "object", "properties": {}}}}
 ASK = {"messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "what is next?"}]}
 
@@ -60,12 +63,41 @@ def test_the_output_limit_is_what_was_asked_and_never_above_the_providers() -> N
     assert output_tokens({}, 4096) == 2048
     assert output_tokens({"max_tokens": 100_000}, 4096) == 4096
     assert output_tokens({"max_completion_tokens": 64, "max_tokens": 900}, 4096) == 64
-    for bad in (0, -1, "10", True, 1.5):
+    assert output_tokens({"max_tokens": 16}, 4096) == 16
+    for bad in (0, -1, 15, "10", True, 1.5):  # under 16 a model is paid and can say nothing
         with pytest.raises(ChatRefused):
             output_tokens({"max_tokens": bad}, 4096)
     for messages in (None, [], "hello", [{"content": "no role"}], [{"role": "owner", "content": "x"}]):
         with pytest.raises(ChatRefused):
             chat_body({"messages": messages}, model="m", max_tokens=1)
+
+
+def test_a_request_a_models_service_would_refuse_after_payment_is_refused_before_it() -> None:
+    picture = [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]
+    bad: list[dict[str, Any]] = [
+        {"messages": [{"role": "user", "content": picture}]},
+        {"messages": [{"role": "user", "content": 7}]},
+        {"messages": [{"role": "assistant", "content": None, "tool_calls": "queue"}]},
+        {"messages": [{"role": "tool", "content": "done", "tool_call_id": 3}]},
+        {"tools": "queue"}, {"tools": [{"type": "function"}]}, {"tools": [{"type": "function", "function": {"name": ""}}]},
+        {"tools": [{"type": "function", "function": {"name": "q", "parameters": "none"}}]}, {"tools": [TOOL] * 129},
+        {"tool_choice": "always"}, {"tool_choice": {"type": "function"}}, {"temperature": 3}, {"temperature": "hot"},
+        {"top_p": 1.5}, {"top_p": True}, {"presence_penalty": -3}, {"stop": ["a", "b", "c", "d", "e"]}, {"stop": 4},
+        {"seed": 1.5}, {"parallel_tool_calls": "yes"}, {"response_format": "json"}, {"response_format": {"type": "xml"}},
+    ]  # fmt: skip
+    for changes in bad:
+        with pytest.raises(ChatRefused):
+            chat_body(ASK | changes, model="m", max_tokens=100)
+    good = {
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c", "type": "function", "function": {"name": "queue", "arguments": "{}"}}]},
+            {"role": "tool", "content": "done", "tool_call_id": "c"},
+        ],
+        "tools": [TOOL], "tool_choice": {"type": "function", "function": {"name": "queue"}}, "temperature": 0, "top_p": 1,
+        "stop": ["\n"], "seed": 7, "parallel_tool_calls": False, "response_format": {"type": "json_object"},
+    }  # fmt: skip
+    assert chat_body(good, model="m", max_tokens=100)["seed"] == 7
 
 
 def test_a_turn_is_rebuilt_from_text_and_tool_calls_only() -> None:
@@ -148,6 +180,34 @@ def test_a_provider_refuses_what_it_does_not_offer() -> None:
         )  # fmt: skip
 
 
+class FailingAccess:
+    """Fails every turn the way it is told to."""
+
+    def __init__(self, failure: Exception) -> None:
+        self.failure = failure
+        self.seconds: list[float | None] = []
+
+    def chat(self, request: Any, max_tokens: int, most_cost_nano: int, seconds: float | None = None) -> ChatResult:
+        self.seconds.append(seconds)
+        raise self.failure
+
+
+def test_a_turn_that_was_paid_for_and_came_to_nothing_is_told_apart_and_so_is_one_that_came_too_late() -> None:
+    paid = FailingAccess(ModelFailure("upstream returned no turn", 450_000))
+    node = chat_node({}, chat_access=paid)
+    with pytest.raises(ProviderError) as gone:
+        node.chat(ASK, 1_000, 12.5)
+    assert gone.value.code == "paid_no_turn" and gone.value.status == 502 and node.spent_nano == 450_000
+    assert paid.seconds == [12.5]  # the time left goes to the access, which pays nothing once it is too short
+    late = chat_node({}, chat_access=FailingAccess(TurnTooLate("too little time is left for this turn")))
+    with pytest.raises(ProviderError) as missed:
+        late.chat(ASK, 1_000, 1.0)
+    assert missed.value.code == "too_late" and missed.value.status == 504 and late.spent_nano == 0
+    # Without a chat access of its own, chat is bought through the answers' access.
+    plain = chat_node({"what is next?": ("Ship it.", 1_000)})
+    assert plain.chat_access is plain.access and chat_node({}, None).chat_access is None
+
+
 def test_chat_turns_are_rate_limited() -> None:
     from vw_client.provider_server import Limits
 
@@ -173,6 +233,10 @@ def test_the_http_server_serves_chat_to_the_token_holder_and_takes_a_long_conver
     bearer = {"Authorization": f"Bearer {node.access_token}"}
     assert http.post("/v1/chat", json={"request": ASK}, headers=bearer).json()["error"]["code"] == "bad_request"
     assert http.post("/v1/chat", json={"request": [], "max_price": 5}, headers=bearer).json()["error"]["code"] == "bad_request"
+    for seconds in (0, -1, "soon", True):
+        late = http.post("/v1/chat", json={"request": ASK, "max_price": 1000, "seconds": seconds}, headers=bearer)
+        assert late.json()["error"]["code"] == "bad_request"
+    assert http.post("/v1/chat", json={"request": ASK, "max_price": 1000, "seconds": 20.5}, headers=bearer).status_code == 200
     assert http.post("/v1/chat", content=b"x" * (5 * 1024 * 1024), headers=bearer).status_code == 413
 
 
@@ -194,12 +258,13 @@ class ChatService(FakeService):
 def test_mpp_chat_pays_once_and_sends_the_conversation_without_the_answer_instructions() -> None:
     call = {"id": "c1", "type": "function", "function": {"name": "queue", "arguments": "{}"}}
     service = ChatService({"role": "assistant", "content": "", "tool_calls": [call]}, amount=450)
-    access = access_for(service, LIMITS, extra=(("provider", {"sort": "price"}),))
+    access = access_for(service, CHAT_LIMITS, extra=(("provider", {"sort": "price"}),))
     try:
         result = access.chat(ASK | {"tools": [TOOL]}, 700, most_cost_nano=450_000)
         assert result.message["tool_calls"] == [call] and result.finish_reason == "tool_calls"
         assert (result.tokens_in, result.tokens_out, result.cost_nano) == (900, 30, 450_000)
         assert dict(result.upstream)["amount"] == "450" and access.ledger.spent_today == 450
+        assert access.ledger.chat_spent_today == 450
         assert len(service.paid) == 1 and len(service.seen) == 2 and service.seen[0] == service.seen[1]
         assert service.seen[0] == {
             "provider": {"sort": "price"}, "model": "openai/gpt-oss-120b", "max_tokens": 700,
@@ -209,13 +274,83 @@ def test_mpp_chat_pays_once_and_sends_the_conversation_without_the_answer_instru
         service.message = {"content": "2 and 2.\nANSWER: 4"}
         assert access.answer("2+2", "arith").text == "4"
         assert service.seen[-1]["messages"][0]["role"] == "system" and service.seen[-1]["max_tokens"] == 1024
+        assert access.ledger.spent_today == 900 and access.ledger.chat_spent_today == 450
+    finally:
+        access.close()
+
+
+def test_chat_has_its_own_ceiling_and_leaves_what_jobs_are_paid_from() -> None:
+    service = ChatService({"content": "hello"}, amount=450)
+    access = access_for(service, CHAT_LIMITS)
+    try:
+        access.chat(ASK, 700, most_cost_nano=10**9)
+        access.chat(ASK, 700, most_cost_nano=10**9)
+        with pytest.raises(ModelFailure, match="chat spend over its cap 900") as stopped:
+            access.chat(ASK, 700, most_cost_nano=10**9)
+        assert stopped.value.cost_nano == 0 and len(service.paid) == 2
+        service.message = {"content": "ANSWER: 4"}
+        assert access.answer("2+2", "arith").text == "4"  # a job is still paid: the chat ceiling is not the daily cap
+        assert access.ledger.spent_today == 1_350 and access.ledger.chat_spent_today == 900
+    finally:
+        access.close()
+    # With no chat ceiling no chat turn is paid for.
+    none = access_for(ChatService({"content": "hello"}), LIMITS)
+    try:
+        with pytest.raises(ModelFailure, match="chat spend over its cap 0"):
+            none.chat(ASK, 700, most_cost_nano=10**9)
+        assert none.ledger.spent_today == 0
+    finally:
+        none.close()
+    for broken in ({"chat_daily_cap": -1}, {"chat_daily_cap": 2_001}, {"chat_daily_cap": True}):
+        with pytest.raises(ValueError, match="refusing to start"):
+            SpendLimits(**{"daily_cap": 2_000, "per_call_max": 500, "session_deposit_cap": 1_000, **broken})
+
+
+def test_a_chat_turn_never_opens_the_breaker_jobs_go_by() -> None:
+    service = ChatService({"content": "   "}, amount=10)
+    limits = SpendLimits(daily_cap=2_000, per_call_max=500, session_deposit_cap=1_000, chat_daily_cap=1_000)
+    access = access_for(service, limits)
+    try:
+        # Paid turns with nothing in them, and errors the request may have caused: no breaker counts them.
+        for _ in range(5):
+            with pytest.raises(ModelFailure, match="no turn"):
+                access.chat(ASK, 700, most_cost_nano=10**9)
+        service.status = 400
+        for _ in range(5):
+            with pytest.raises(ModelFailure, match="answered 400 after payment"):
+                access.chat(ASK, 700, most_cost_nano=10**9)
+        assert access.ledger.consecutive_refusals("openrouter") == 0 == access.ledger.consecutive_refusals("openrouter#chat")
+        # The service's own errors open the chat breaker, and only that one.
+        service.status = 503
+        for _ in range(3):
+            with pytest.raises(ModelFailure, match="answered 503 after payment"):
+                access.chat(ASK, 700, most_cost_nano=10**9)
+        assert access.ledger.consecutive_refusals("openrouter#chat") == 3
+        paid = len(service.paid)
+        with pytest.raises(ModelFailure, match="upstream not paid: openrouter#chat took 3 payments"):
+            access.chat(ASK, 700, most_cost_nano=10**9)
+        assert len(service.paid) == paid and access.unavailable() is None
+        service.status, service.message = 200, {"content": "ANSWER: 4"}
+        assert access.answer("2+2", "arith").text == "4"
+    finally:
+        access.close()
+
+
+def test_a_chat_turn_is_not_paid_for_once_its_time_has_run_out() -> None:
+    service = ChatService({"content": "hello"}, amount=450)
+    access = access_for(service, CHAT_LIMITS)
+    try:
+        with pytest.raises(TurnTooLate):
+            access.chat(ASK, 700, most_cost_nano=10**9, seconds=1.9)
+        assert service.requests == 0 and access.ledger.spent_today == 0
+        assert access.chat(ASK, 700, most_cost_nano=10**9, seconds=20).message["content"] == "hello"
     finally:
         access.close()
 
 
 def test_mpp_chat_pays_nothing_for_a_turn_over_the_limit_and_the_breaker_stays_shut() -> None:
     service = ChatService({"content": "hello"}, amount=450)
-    access = access_for(service, LIMITS)
+    access = access_for(service, CHAT_LIMITS)
     try:
         for _ in range(4):
             with pytest.raises(TurnOverLimit, match="asks 450"):
@@ -233,14 +368,14 @@ def test_mpp_chat_pays_nothing_for_a_turn_over_the_limit_and_the_breaker_stays_s
 
 def test_mpp_chat_counts_a_paid_turn_with_nothing_in_it() -> None:
     service = ChatService({"content": "   "}, amount=450)
-    access = access_for(service, LIMITS)
+    access = access_for(service, CHAT_LIMITS)
     try:
         with pytest.raises(ModelFailure, match="no turn") as failure:
             access.chat(ASK, 700, most_cost_nano=10**9)
-        assert failure.value.cost_nano == 450_000 and access.ledger.consecutive_refusals("openrouter") == 1
+        assert failure.value.cost_nano == 450_000 and access.ledger.chat_spent_today == 450
     finally:
         access.close()
-    other = access_for(ChatService({"content": "x"}), LIMITS, shape="anthropic")
+    other = access_for(ChatService({"content": "x"}), CHAT_LIMITS, shape="anthropic")
     try:
         with pytest.raises(ModelFailure, match="openai shape"):
             other.chat(ASK, 10, most_cost_nano=10**9)
@@ -262,12 +397,17 @@ def test_openai_compatible_access_holds_a_turn_to_the_most_it_can_cost() -> None
         base_url="https://model.example/v1", api_key="k", model="m", in_nano_per_mtok=1_000_000_000,
         out_nano_per_mtok=2_000_000_000, http=httpx.Client(transport=httpx.MockTransport(handler)),
     )  # fmt: skip
-    size = len(json.dumps(ASK["messages"], separators=(",", ":")).encode())
+    # Every byte of what is sent counts as an input token: the tools too, which can be longer than the messages.
+    asked = ASK | {"tools": [TOOL]}
+    size = len(json.dumps(chat_body(asked, model="m", max_tokens=50), separators=(",", ":")).encode())
+    assert size > len(json.dumps(ASK["messages"])) + len(json.dumps(TOOL)) - 10
     worst = size * 1_000 + 50 * 2_000
     with pytest.raises(TurnOverLimit):
-        access.chat(ASK, 50, most_cost_nano=worst - 1)
+        access.chat(asked, 50, most_cost_nano=worst - 1)
+    with pytest.raises(TurnTooLate):
+        access.chat(asked, 50, most_cost_nano=worst, seconds=1.0)
     assert not sent
-    result = access.chat(ASK, 50, most_cost_nano=worst)
+    result = access.chat(asked, 50, most_cost_nano=worst)
     assert result.cost_nano == 1_000 * 1_000 + 100 * 2_000 and sent[0]["model"] == "m" and sent[0]["max_tokens"] == 50
     assert "system" not in json.dumps(sent[0]["messages"][1])
 
@@ -278,7 +418,7 @@ def test_a_lineup_entry_serves_chat_only_when_it_says_so() -> None:
     common = {
         "chain_id": 4217, "settlement": "0x" + "11" * 20, "token": OUSD_LIKE, "task_classes": ["default"],
         "payer_key_env": "VW_PAYER_KEY", "currencies": [OUSD_LIKE], "chat": {"tools": True, "max_tokens": 4096, "margin_bps": 2000},
-        "limits": {"daily_cap": 2_000_000, "per_call_max": 20_000, "session_deposit_cap": 1_000_000},
+        "limits": {"daily_cap": 2_000_000, "per_call_max": 20_000, "session_deposit_cap": 1_000_000, "chat_daily_cap": 500_000},
     }  # fmt: skip
     entry = {"name": "a", "service": "openrouter", "model": "openai/gpt-oss-120b", "family": "openai", "roles": ["low_cost"],
              "max_tokens": 1024, "port": 9101, "kms_key": "alias/a"}  # fmt: skip
@@ -289,6 +429,47 @@ def test_a_lineup_entry_serves_chat_only_when_it_says_so() -> None:
     own = {"tools": False, "max_tokens": 512, "margin_bps": 0}
     assert provider_config(common, entry | {"chat": own}, directory, quiet)["chat"] == own
     assert ChatTerms(**provider_config(common, entry | {"chat": own}, directory, quiet)["chat"]) == ChatTerms(False, 512, 0)
+    from vw_client.provider_cli import ConfigError
+
+    no_ceiling = common | {"limits": {"daily_cap": 2_000_000, "per_call_max": 20_000, "session_deposit_cap": 1_000_000}}
+    with pytest.raises(ConfigError, match="chat_daily_cap"):
+        provider_config(no_ceiling, entry | {"chat": True}, directory, quiet)
+    with pytest.raises(ConfigError, match="openai shape"):
+        provider_config(common, entry | {"chat": True, "service": "anthropic", "model": "claude-haiku-5-5", "shape": "anthropic"}, directory, quiet)
 
 
 OUSD_LIKE = "0x20c0000000000000000000006a37da5c996874be"
+
+
+def test_a_wrapped_provider_buys_chat_through_its_own_charge_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vw_client.mpp_access import MppAccess
+    from vw_client.provider_cli import build_node
+
+    env = {"VW_PAYER_KEY": "0x" + "11" * 32, "PROVIDER_KEY": "0x" + "22" * 32}
+    monkeypatch.setenv("VW_PAYER_KEY", env["VW_PAYER_KEY"])  # pympp reads it itself
+    config = {
+        "key_env": "PROVIDER_KEY", "settlement": "0x" + "11" * 20, "chain_id": 4217, "token": OUSD_LIKE,
+        "task_classes": ["default"], "roles": ["low_cost"], "family": "openai", "allow_unfunded_jobs": True,
+        "chat": {"tools": True, "max_tokens": 4096, "margin_bps": 2000},
+        "access": {
+            "kind": "mpp", "service": "openrouter", "model": "openai/gpt-oss-120b", "intent": "session",
+            "payer_key_env": "VW_PAYER_KEY", "currencies": [OUSD_LIKE],
+            "limits": {"daily_cap": 2_000_000, "per_call_max": 20_000, "session_deposit_cap": 1_000_000, "chat_daily_cap": 500_000},
+        },
+    }  # fmt: skip
+    node = build_node(config, env)
+    try:
+        answers, chat = node.access, node.chat_access
+        assert isinstance(answers, MppAccess) and isinstance(chat, MppAccess) and chat is not answers
+        # A long turn holds neither the answers' connection nor a session channel; the money is one ledger's.
+        assert (answers.service.intent, chat.service.intent) == ("session", "charge")
+        assert chat.channels is None and chat.ledger is answers.ledger and chat.ledger.limits.chat_daily_cap == 500_000
+        assert node.info().chat == ChatTerms()
+    finally:
+        node.access.close()  # type: ignore[attr-defined]
+        node.chat_access.close()  # type: ignore[union-attr]
+    plain = build_node({key: value for key, value in config.items() if key != "chat"}, env)
+    try:
+        assert plain.chat_access is None and plain.info().chat is None
+    finally:
+        plain.access.close()  # type: ignore[attr-defined]

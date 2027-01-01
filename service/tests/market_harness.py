@@ -70,6 +70,7 @@ class TableAccess:
         self.fail = False
         self.chats: list[dict[str, Any]] = []  # the chat requests this access was given
         self.delay = 0.0
+        self.seconds: list[float | None] = []  # how long each chat request said its relayer still waits
 
     def answer(self, prompt: str, task_class: str) -> ModelReply:
         self.calls += 1
@@ -88,11 +89,14 @@ class TableAccess:
             raise ModelFailure("the recorded call has no answer", cost, upstream)
         return ModelReply(text, cost, upstream)
 
-    def chat(self, request: Mapping[str, Any], max_tokens: int, most_cost_nano: int) -> ChatResult:
+    def chat(
+        self, request: Mapping[str, Any], max_tokens: int, most_cost_nano: int, seconds: float | None = None
+    ) -> ChatResult:
         """A turn from the same table, keyed by the last user message. A recorded text that starts with
         "CALL " is a tool call: the name, then the arguments. `delay` makes the model slow."""
         self.calls += 1
         self.chats.append(dict(request) | {"max_tokens": max_tokens})
+        self.seconds.append(seconds)
         last = next((m.get("content") for m in reversed(request["messages"]) if m.get("role") == "user"), None)
         if self.fail or not isinstance(last, str) or last not in self.answers:
             raise ModelFailure("no recorded turn")

@@ -41,6 +41,7 @@ from .provider_server import (
     ModelFailure,
     ModelReply,
     TurnOverLimit,
+    TurnTooLate,
     bare_answer,
     output_tail,
     read_answer,
@@ -53,6 +54,8 @@ OUSD = "0x20c0000000000000000000006a37da5c996874be"
 USDC_E = "0x20c000000000000000000000b9537d11c60e8b50"
 NANO_PER_UNIT = 1_000  # 6-decimal dollar tokens
 INTENTS = ("charge", "session")
+CHAT_BREAKER = "#chat"  # added to a service's name: the breaker chat turns go by
+MIN_CHAT_SECONDS = 2.0  # with less time left than this, a chat turn is not paid for
 
 
 class SpendRefused(Exception):
@@ -66,14 +69,22 @@ class SpendLimits:
     daily_cap: int
     per_call_max: int
     session_deposit_cap: int
+    # How much of the daily cap chat turns may take. Chat is asked for by whoever holds an account, in
+    # conversations of any length, so it has its own ceiling and cannot use up what jobs are paid from.
+    chat_daily_cap: int = 0  # 0: no chat turn is paid for
 
     def __post_init__(self) -> None:
+        chat = self.chat_daily_cap
+        if not isinstance(chat, int) or isinstance(chat, bool) or chat < 0:
+            raise ValueError("refusing to start: chat_daily_cap must be a whole number of base units, 0 or more")
         for name in ("daily_cap", "per_call_max", "session_deposit_cap"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f"refusing to start: {name} must be a positive integer of base units")
-        if self.per_call_max > self.daily_cap or self.session_deposit_cap > self.daily_cap:
-            raise ValueError("refusing to start: per_call_max and session_deposit_cap must not exceed daily_cap")
+        if self.per_call_max > self.daily_cap or self.session_deposit_cap > self.daily_cap or chat > self.daily_cap:
+            raise ValueError(
+                "refusing to start: per_call_max, session_deposit_cap and chat_daily_cap must not exceed daily_cap"
+            )
 
 
 class SpendLedger:
@@ -101,25 +112,30 @@ class SpendLedger:
         self._lock = threading.Lock()
         self._day = -1
         self._spent = 0
+        self._chat_spent = 0  # the part of `_spent` that paid for chat turns
         self.total = 0
         self._refusals: dict[str, tuple[int, float]] = {}  # service -> consecutive refusals, time of the last
 
     def _roll(self) -> None:
         day = int(self._clock()) // 86_400
         if day != self._day:
-            self._day, self._spent = day, 0
+            self._day, self._spent, self._chat_spent = day, 0, 0
 
-    def reserve(self, amount: int) -> None:
-        """Counts `amount` as spent, or raises. Called before a credential is created."""
+    def reserve(self, amount: int, chat: bool = False) -> None:
+        """Counts `amount` as spent, or raises. Called before a credential is created. A payment for a chat
+        turn (`chat`) must also fit under the chat ceiling."""
         with self._lock:
             self._roll()
             if amount <= 0:
                 raise SpendRefused("a payment must have a positive amount")
             if amount > self.limits.per_call_max:
                 raise SpendRefused(f"{amount} is over the per-call maximum {self.limits.per_call_max}")
+            if chat and self._chat_spent + amount > self.limits.chat_daily_cap:
+                raise SpendRefused(f"{amount} would take today's chat spend over its cap {self.limits.chat_daily_cap}")
             if self._spent + amount > self.limits.daily_cap:
                 raise SpendRefused(f"{amount} would take today's spend over the daily cap {self.limits.daily_cap}")
             self._spent += amount
+            self._chat_spent += amount if chat else 0
             self.total += amount
 
     # There is no way to give a reservation back, on purpose. Once a credential has been created the
@@ -192,6 +208,12 @@ class SpendLedger:
         with self._lock:
             self._roll()
             return self._spent
+
+    @property
+    def chat_spent_today(self) -> int:
+        with self._lock:
+            self._roll()
+            return self._chat_spent
 
 
 @dataclass(frozen=True)
@@ -366,6 +388,7 @@ class MppAccess:
         self._selected: tuple[int, str, str] | None = None  # amount, currency, recipient of the offer being paid
         self._most: int | None = None  # the most this call may pay, in base units, when its caller set one
         self._over: int | None = None  # an offer turned down only for being over `_most`
+        self._chat = False  # the call being made is a chat turn: it is held to the chat ceiling as well
         self._call_lock = threading.Lock()
         parts = urlsplit(service.url)
         self._transport = PaymentTransport(
@@ -402,7 +425,7 @@ class MppAccess:
                 if self._most is not None and amount > self._most:
                     self._over = amount
                     continue
-                self.ledger.reserve(amount)
+                self.ledger.reserve(amount, self._chat)
             except SpendRefused as error:
                 refusal = error
                 continue
@@ -413,13 +436,13 @@ class MppAccess:
         self._refusal = refusal
         return []
 
-    async def _fetch(self, body: dict[str, Any]) -> Any:
+    async def _fetch(self, body: dict[str, Any], timeout: float | None = None) -> Any:
         import httpx
 
         # One value per call: the unpaid request and its paid retry carry the same.
         headers = {self.service.nonce_header: secrets.token_hex(16)} if self.service.nonce_header else {}
         async with httpx.AsyncClient(transport=self._transport) as client:
-            return await client.post(self.service.url, json=body, headers=headers, timeout=self._timeout)
+            return await client.post(self.service.url, json=body, headers=headers, timeout=timeout or self._timeout)
 
     async def _send_unpaid(self, request: Any) -> Any:
         """Sends a request without payment handling: a 402 is returned, never answered."""
@@ -465,28 +488,46 @@ class MppAccess:
             self.ledger.delivered(name)  # only now: an answer was extracted
             return ModelReply(text, cost_nano, payment.as_upstream())
 
-    def chat(self, request: Mapping[str, Any], max_tokens: int, most_cost_nano: int) -> ChatResult:
-        """One chat turn, paid like an answer. An offer above `most_cost_nano` is not paid (`TurnOverLimit`)."""
+    def chat(
+        self, request: Mapping[str, Any], max_tokens: int, most_cost_nano: int, seconds: float | None = None
+    ) -> ChatResult:
+        """One chat turn, paid like an answer. An offer above `most_cost_nano` is not paid (`TurnOverLimit`),
+        and nothing is paid once fewer than `MIN_CHAT_SECONDS` of `seconds` are left (`TurnTooLate`).
+
+        What a chat turn does to the breaker is kept apart from jobs (its own name, `<service>#chat`), and only
+        what the service does wrong counts there: a refused payment, or an error of its own (5xx). An error
+        the request may have caused, a turn with nothing in it and a timeout do not. The conversation is the
+        caller's, so a caller could otherwise shut the service off for everybody."""
         body = self.service.chat_body(request, max_tokens)
+        deadline = None if seconds is None else time.monotonic() + seconds
         with self._call_lock:
-            name = self.service.service
-            data, cost_nano, payment = self._paid(body, "chat", most_cost_nano // NANO_PER_UNIT)
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left < MIN_CHAT_SECONDS:
+                raise TurnTooLate("too little time is left for this turn")
+            breaker = self.service.service + CHAT_BREAKER
+            data, cost_nano, payment = self._paid(body, "chat", most_cost_nano // NANO_PER_UNIT, breaker, left)
             read = read_chat(unwrapped(data))
             if read is None:
-                self.ledger.refused(name)
+                self.ledger.abandoned(breaker)
                 raise ModelFailure("upstream returned no turn", cost_nano, payment.as_upstream())
-            self.ledger.delivered(name)
+            self.ledger.delivered(breaker)
             message, finish, tokens_in, tokens_out = read
             return ChatResult(message, finish, tokens_in, tokens_out, cost_nano, payment.as_upstream())
 
-    def _paid(self, body: dict[str, Any], label: str, most: int | None = None) -> tuple[Any, int, Payment]:
+    def _paid(
+        self, body: dict[str, Any], label: str, most: int | None = None, breaker: str | None = None,
+        timeout: float | None = None,
+    ) -> tuple[Any, int, Payment]:  # fmt: skip
         """Sends one request and pays for it: (the response body or None, what was paid in nano-dollars, the
         payment). Called inside the call lock. The caller tells the ledger whether the paid response was of use
-        (`delivered` or `refused`); every way of not getting a paid response is settled with the ledger here."""
+        (`delivered` or `refused`); every way of not getting a paid response is settled with the ledger here.
+        `breaker` is set for a chat turn: the name its breaker goes by (see `chat`)."""
+        chat = breaker is not None
+        self._chat = chat
         self._selected = None
         self._refusal = None
         self._most, self._over = most, None
-        name = self.service.service
+        name = breaker or self.service.service
         self._replace_spent_channels(body)
         try:
             self.ledger.admit(name)  # an open breaker: not even the unpaid request is made
@@ -494,8 +535,8 @@ class MppAccess:
             raise ModelFailure(f"upstream not paid: {error}") from None
         began = time.monotonic()
         try:
-            future = asyncio.run_coroutine_threadsafe(self._fetch(body), self._loop)
-            response = future.result(self._timeout + 60)
+            future = asyncio.run_coroutine_threadsafe(self._fetch(body, timeout), self._loop)
+            response = future.result((timeout or self._timeout) + (5 if chat else 60))
         except Exception as error:  # noqa: BLE001 - whatever went wrong, the question is what was paid
             selected = self._selected
             if selected is None:
@@ -505,7 +546,10 @@ class MppAccess:
                 reason = str(self._refusal) if self._refusal else type(error).__name__
                 raise ModelFailure(f"upstream not paid: {reason}") from None
             # A credential may have been sent: the outcome is unknown, so the amount stays counted.
-            self.ledger.refused(name)
+            if chat:
+                self.ledger.abandoned(name)  # most likely the turn ran out of time, which the request decides
+            else:
+                self.ledger.refused(name)
             unknown = self._record(selected, "", False)
             raise ModelFailure(
                 f"upstream failed after payment: {type(error).__name__}", selected[0] * NANO_PER_UNIT, unknown.as_upstream()
@@ -529,7 +573,10 @@ class MppAccess:
             self.ledger.refused(name)
             raise ModelFailure("upstream refused the payment after a credential was sent", cost_nano, payment.as_upstream())
         if response.status_code >= 400:
-            self.ledger.refused(name)
+            if chat and response.status_code < 500:
+                self.ledger.abandoned(name)  # the service did not like the request, which is the caller's
+            else:
+                self.ledger.refused(name)
             raise ModelFailure(f"upstream answered {response.status_code} after payment", cost_nano, payment.as_upstream())
         try:
             data = response.json()

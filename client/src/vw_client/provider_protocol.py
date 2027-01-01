@@ -36,7 +36,7 @@ can never be replayed as a settlement message.
                                                                           only the job's trustedProvider answers here
     POST /v1/settled    {job_key}                                      -> a hint that the job was settled; the provider
                                                                           checks the settlement itself
-    POST /v1/chat       {request, max_price}                           -> one turn of a conversation, tool calls
+    POST /v1/chat       {request, max_price, seconds?}                 -> one turn of a conversation, tool calls
                                                                           included (`chat.py`): the message, the
                                                                           token counts and the price. Offered only by
                                                                           a provider whose `/v1/provider` carries
@@ -45,7 +45,10 @@ can never be replayed as a settlement message.
                                                                           provider offers it to a relayer it has its
                                                                           own arrangement with. A turn that would
                                                                           cost more than `max_price` is refused
-                                                                          before the model is paid (`price_above_max`)
+                                                                          before the model is paid (`price_above_max`),
+                                                                          and so is one with too little of `seconds`
+                                                                          left (`too_late`). `paid_no_turn`: the model
+                                                                          was paid and gave nothing
 
 Errors are `{"error": {"code": ..., "message": ...}}` with a 4xx or 5xx status.
 """
@@ -514,9 +517,12 @@ class ProviderClient:
         body["commits"] = {"a": commit_a.to_json(), "b": commit_b.to_json()}
         return self._parse(TrustedReply.from_json, self._request("POST", "/v1/mid", body))  # type: ignore[no-any-return]
 
-    def chat(self, request: Mapping[str, Any], max_price: int) -> ChatReply:
-        """One chat turn. The provider refuses (`price_above_max`) before paying for a turn over `max_price`."""
-        body = {"request": dict(request), "max_price": str(max_price)}
+    def chat(self, request: Mapping[str, Any], max_price: int, seconds: float | None = None) -> ChatReply:
+        """One chat turn. The provider refuses before paying for a turn over `max_price` (`price_above_max`)
+        or with too little of `seconds` left (`too_late`). `paid_no_turn`: it paid and got nothing."""
+        body: dict[str, Any] = {"request": dict(request), "max_price": str(max_price)}
+        if seconds is not None:
+            body["seconds"] = round(seconds, 1)
         return self._parse(ChatReply.from_json, self._request("POST", "/v1/chat", body))  # type: ignore[no-any-return]
 
     def settled(self, job_key: bytes) -> None:

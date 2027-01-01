@@ -350,6 +350,8 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bearer $VW_
 - Passed on to the model: `messages`, `tools`, `tool_choice`, `parallel_tool_calls`, `max_tokens` or
   `max_completion_tokens`, `temperature`, `top_p`, `stop`, `response_format`, `presence_penalty`,
   `frequency_penalty`, `seed`. Anything else is dropped. One choice per turn.
+- Text only: a message's content is a string or parts of type `text`. `max_tokens` is at least 16. A value a model's
+  service would refuse (a malformed tool, a temperature out of range) is refused here first, `400 bad_request`.
 - `stream: true` answers with server-sent events. The turn is produced whole and then sent as events: the text in one
   piece, each tool call whole. A comment line is sent every 10 seconds while the model works.
 - The reply carries `usage` and an `impolite` object: the provider, its price, the fee and what was charged.
@@ -365,8 +367,15 @@ contract settles none of it. It is paid from account credit in this service's le
 operator runs are offered chat turns. `GET /v1/info` says the same under `chat`. No message, tool or reply is stored
 or logged: `chat_turns` holds ids, token counts and amounts.
 
-A request body may be up to `VW_CHAT_MAX_BODY_BYTES` (default 2 MiB). Turns are limited per account
-(`VW_CHAT_PER_KEY_PER_MINUTE`, default 60).
+A request body may be up to `VW_CHAT_MAX_BODY_BYTES` (default 2 MiB). Turns are limited per account: 60 a minute
+(`VW_CHAT_PER_KEY_PER_MINUTE`), 4 running at once (`VW_CHAT_CONCURRENT_PER_KEY`), and 10 an hour that time out or come
+back empty after the model was paid (`VW_CHAT_FAILED_PER_KEY_PER_HOUR`; `429 too_many_failed_turns`). Such a turn
+costs its provider money and the account none, and it is not offered to a second provider.
+
+A provider pays for chat turns through a connection of its own, by charge, under a ceiling of its own
+(`limits.chat_daily_cap` in the lineup), and with a breaker of its own. So a long turn keeps no job waiting, chat
+cannot spend what jobs are paid from, and a conversation that a model's service rejects cannot stop that service
+for jobs.
 
 ### GET /v1/account
 

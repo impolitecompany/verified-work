@@ -169,6 +169,47 @@ def test_a_turn_nobody_produced_costs_nothing(world: Market) -> None:
     assert [(row["status"], row["charged_micro"], row["attempts"]) for row in rows(world)] == [("failed", 0, 3), ("failed", 0, 3)]
 
 
+def test_a_turn_the_model_was_paid_for_and_lost_is_not_tried_again_and_not_free_without_end(tmp_path: Path) -> None:
+    with running_market(tmp_path, specs(), task_classes=("arith",)) as market:
+        market.extra["client"] = build(market, failed_per_key_per_hour=2)
+        key_id, headers = account(market)
+        first = ask(market, headers, EMPTY)  # the cheapest provider pays 450 and gets an empty turn
+        assert first.status_code == 502 and first.json()["error"]["code"] == "no_turn"
+        assert len(market.providers["cheap"].access.chats) == 1 and not market.providers["same"].access.chats
+        assert ask(market, headers, EMPTY).status_code == 502
+        stopped = ask(market, headers)
+        assert stopped.status_code == 429 and stopped.json()["error"]["code"] == "too_many_failed_turns"
+        assert market.store.balance(key_id) == 1_000_000 and len(rows(market)) == 2
+        _, other = account(market)
+        assert ask(market, other).status_code == 200  # another account is not held up
+        market.clock.advance(3600)
+        assert ask(market, headers).status_code == 200
+        # The provider was told how long the service still waits, a little under its own limit.
+        waited = market.providers["cheap"].access.seconds
+        assert all(seconds is not None and 25 < seconds < 27 for seconds in waited)
+
+
+def test_an_account_runs_a_few_turns_at_once_and_no_more(tmp_path: Path) -> None:
+    with running_market(tmp_path, specs(), task_classes=("arith",)) as market:
+        market.extra["client"] = build(market, concurrent_per_key=2)
+        key_id, headers = account(market)
+        chat: ChatMarket = market.extra["app"].state.chat
+        key = market.store.get_key(key_id)
+        assert key is not None
+        body = {"messages": [{"role": "user", "content": HI}]}
+        first, second = chat.open(key, body), chat.open(key, body)
+        busy = ask(market, headers)
+        assert busy.status_code == 429 and "2 turns running" in busy.json()["error"]["message"]
+        chat.run(first)
+        assert ask(market, headers).status_code == 200
+        chat.run(second)
+        # A request refused after its place was taken gives the place back.
+        poor, poor_headers = account(market, paid=100)
+        for _ in range(3):
+            assert ask(market, poor_headers).status_code == 402
+        assert market.store.balance(poor) == 100
+
+
 def test_a_turn_over_the_limit_is_refused_by_every_provider_before_any_model_is_paid(world: Market) -> None:
     key_id, headers = account(world)
     refused = ask(world, headers, BIG)
@@ -217,8 +258,10 @@ def test_requests_that_are_not_chat_turns_are_refused_before_anything_is_held(wo
     key_id, headers = account(world)
     client = world.extra["client"]
     assert client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": HI}]}).status_code == 401
+    picture = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]
     for bad in ({"messages": []}, {"messages": [{"content": "x"}]}, {"messages": "hi"}, {"n": 2}, {"max_tokens": 0},
-                {"tools": "queue"}, {"model": 7}):  # fmt: skip
+                {"max_tokens": 8}, {"tools": "queue"}, {"model": 7}, {"messages": picture}, {"temperature": 9},
+                {"tool_choice": "always"}, {"response_format": "json"}):  # fmt: skip
         body = {"messages": [{"role": "user", "content": HI}]} | bad
         refused = client.post("/v1/chat/completions", json=body, headers=headers)
         assert refused.status_code == 400 and refused.json()["error"]["code"] == "bad_request", bad
