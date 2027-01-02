@@ -84,6 +84,7 @@ from pathlib import Path
 from typing import Any
 
 from .bids import BidPolicy, StandingBid
+from .chat import ChatTerms
 from .provider_server import (
     JobCheck,
     Limits,
@@ -209,7 +210,8 @@ def build_access(
     limits_raw = access.get("limits") or {}
     try:
         caps: list[Any] = [limits_raw.get(name) for name in ("daily_cap", "per_call_max", "session_deposit_cap")]
-        limits = SpendLimits(*caps)  # refuses anything but three positive integers
+        # Refuses anything but three positive integers; chat turns are paid only with a chat ceiling set.
+        limits = SpendLimits(caps[0], caps[1], caps[2], limits_raw.get("chat_daily_cap", 0))
     except (TypeError, ValueError) as error:
         raise ConfigError(str(error)) from None
     name, shape = str(_need(access, "service")), str(access.get("shape", "openai"))
@@ -348,7 +350,18 @@ def build_node(config: Mapping[str, Any], env: Mapping[str, str], ledger: Any = 
     access, start_nano, _ = build_access(_need(config, "access"), env, ledger)
     policy = BidPolicy(**(config.get("bid") or {}))
     try:
+        chat = config.get("chat")
+        if chat is not None and not isinstance(chat, dict):
+            raise ConfigError("'chat' must be an object: {\"tools\": true, \"max_tokens\": 4096, \"margin_bps\": 2000}")
+        chat_access = None
+        if chat is not None and config["access"].get("kind") == "mpp":
+            # Its own connection, paid by charge: a long turn then keeps no job waiting, and no voucher of a
+            # session channel is signed by two calls at once. The spending limits are the same ledger's.
+            own = dict(config["access"]) | {"intent": "charge", "quote_at_start": False}
+            own.pop("channel_store", None)
+            chat_access, _, _ = build_access(own, env, ledger if ledger is not None else getattr(access, "ledger", None))
         return ProviderNode(
+            chat=ChatTerms(**chat) if chat is not None else None, chat_access=chat_access,  # type: ignore[arg-type]
             signer=signer, domain=domain, token=from_hex(str(_need(config, "token")), 20),
             task_classes=tuple(_need(config, "task_classes")), roles=tuple(_need(config, "roles")),
             family=str(_need(config, "family")), access=access,

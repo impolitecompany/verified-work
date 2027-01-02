@@ -334,6 +334,49 @@ Receipts of keyed jobs need that key (404 otherwise); trial receipts are readabl
 curl -s http://127.0.0.1:8000/v1/receipts/rcpt_... -H "Authorization: Bearer $VW_KEY"
 ```
 
+### POST /v1/chat/completions and GET /v1/models (market mode, `VW_CHAT=1`)
+
+One turn of a conversation, tool calls included, in the shape of an OpenAI chat completion, so that a program
+that drives an agent can be pointed here by its base URL and an account key:
+
+```
+curl -s http://127.0.0.1:8000/v1/chat/completions -H "Authorization: Bearer $VW_KEY" -H 'content-type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"What is next?"}],"max_tokens":300}'
+```
+
+- `model` is `auto` (the cheapest provider that can take the turn), a size (`small`, `medium`, `large`) or one id from
+  `GET /v1/models`. Where several operators serve one model, the cheapest standing bid gets the turn; when it fails,
+  the next is asked (`VW_CHAT_ATTEMPTS`, default 3).
+- Passed on to the model: `messages`, `tools`, `tool_choice`, `parallel_tool_calls`, `max_tokens` or
+  `max_completion_tokens`, `temperature`, `top_p`, `stop`, `response_format`, `presence_penalty`,
+  `frequency_penalty`, `seed`. Anything else is dropped. One choice per turn.
+- Text only: a message's content is a string or parts of type `text`. `max_tokens` is at least 16. A value a model's
+  service would refuse (a malformed tool, a temperature out of range) is refused here first, `400 bad_request`.
+- `stream: true` answers with server-sent events. The turn is produced whole and then sent as events: the text in one
+  piece, each tool call whole. A comment line is sent every 10 seconds while the model works.
+- The reply carries `usage` and an `impolite` object: the provider, its price, the fee and what was charged.
+
+**What a turn costs.** The provider's price (what the model call cost it, and its margin) plus the service's fee
+(`VW_CHAT_FEE_BPS`, default 2%). The most a provider may be paid for one turn is `VW_CHAT_MAX_TURN_USD` (default 0.05);
+that and the fee are held before the turn and the difference comes back after it. A provider refuses a turn that
+would cost more before it pays for the model (`402 turn_over_limit`). A turn that fails, or that no provider finishes
+within `VW_CHAT_TURN_SECONDS` (default 27; `504 turn_timeout`), is not charged. Trial credit is spent first.
+
+**What it is not.** A chat turn is not a job: one provider answers and nothing is compared, so the settlement
+contract settles none of it. It is paid from account credit in this service's ledger, and only providers the
+operator runs are offered chat turns. `GET /v1/info` says the same under `chat`. No message, tool or reply is stored
+or logged: `chat_turns` holds ids, token counts and amounts.
+
+A request body may be up to `VW_CHAT_MAX_BODY_BYTES` (default 2 MiB). Turns are limited per account: 60 a minute
+(`VW_CHAT_PER_KEY_PER_MINUTE`), 4 running at once (`VW_CHAT_CONCURRENT_PER_KEY`), and 10 an hour that time out or come
+back empty after the model was paid (`VW_CHAT_FAILED_PER_KEY_PER_HOUR`; `429 too_many_failed_turns`). Such a turn
+costs its provider money and the account none, and it is not offered to a second provider.
+
+A provider pays for chat turns through a connection of its own, by charge, under a ceiling of its own
+(`limits.chat_daily_cap` in the lineup), and with a breaker of its own. So a long turn keeps no job waiting, chat
+cannot spend what jobs are paid from, and a conversation that a model's service rejects cannot stop that service
+for jobs.
+
 ### GET /v1/account
 
 ```
@@ -1009,6 +1052,7 @@ reference server is `vw_client/provider_server.py`, run with `python -m vw_clien
 | `POST /v1/reveal` | the other provider's signed commit in; a signed `ProviderReveal` and the answer out |
 | `POST /v1/trusted` | both signed commits in; a signed `TrustedAnswer` over both commitments and the answer out |
 | `POST /v1/settled` | a hint that a job settled, so the provider can update its pass rate |
+| `POST /v1/chat` | a conversation and a maximum price in; one turn, its token counts and its price out. Only from a provider whose `/v1/provider` carries `chat`. Not a job: nothing is signed or settled (`vw_client/chat.py`) |
 
 Registration is `POST /v1/providers` with address, endpoint, task classes, roles and family, signed by the
 provider's key (EIP-712, domain `VerifiedWorkMarket`). It is kept in this service's database; there is no

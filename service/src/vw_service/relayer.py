@@ -369,6 +369,11 @@ class Relayer:
         timeout = self.market.provider_timeout if left is None else min(self.market.provider_timeout, max(0.1, left))
         return ProviderClient(endpoint, self._http, timeout, token)
 
+    def provider_client(self, row: ProviderRow, timeout: float) -> ProviderClient:
+        """A client for one provider with its own time limit, through the same guarded connection as every
+        other call to a provider. For work outside a job (chat.py)."""
+        return ProviderClient(row.endpoint, self._http, timeout, row.access_token)
+
     def _ask_early(self, trace: _Trace, row: ProviderRow, quote: Quote, caller: Address, prompt: str, task_class: str) -> None:
         """Has a provider start on its answer, once per request, without waiting for it."""
         if quote.provider in trace.early:

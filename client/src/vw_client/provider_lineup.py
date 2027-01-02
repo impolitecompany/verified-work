@@ -20,6 +20,9 @@ The lineup has the settings every provider shares and one short entry per provid
       ]
     }
 
+An entry with `"chat": true` also serves chat turns on the terms of `common.chat` (`{"tools": true, "max_tokens":
+4096, "margin_bps": 2000}`); an entry may give its own terms instead. Chat needs a service of the openai shape.
+
 `service` is a directory id or the service's URL. For a service the directory does not list, give the chat
 endpoint as `url` and any name as `service`; its quote is then read at start. An entry may override `currencies`, `limits`, `shape`
 and `access_token_env`, and may name `key_env` instead of `kms_key` for a local key. `operator` is the name the market's list shows: who runs the model. Each provider gets
@@ -48,7 +51,7 @@ from .provider_runner import load_runner
 
 PASSED_THROUGH = ("allow_mainnet", "chain_id", "settlement", "token", "fee_bps", "task_classes", "rpc_url_env",
                   "relayer", "bid", "limits_per_caller", "watch_interval_seconds", "watch_margin_seconds")  # fmt: skip
-UPSTREAM_ONLY = ("payer_key_env", "upstream_chain_id", "currencies", "limits", "root_account", "request_extra")
+UPSTREAM_ONLY = ("payer_key_env", "upstream_chain_id", "currencies", "limits", "root_account", "request_extra", "chat")
 
 
 def resolve_service(directory: Directory, given: str) -> Service:
@@ -132,6 +135,19 @@ def provider_config(common: Mapping[str, Any], entry: Mapping[str, Any], directo
     if url:
         config["access"]["url"] = url
     config["access"] |= {key: entry[key] for key in ("token_field", "nonce_header") if entry.get(key)}
+    # Chat turns (`chat.py`): an entry's own `chat` terms, or the common ones for an entry that says `"chat": true`.
+    # Never by default: whether a model takes tools, and how much output it may be asked for, is per model.
+    chat = entry.get("chat")
+    if chat is True:
+        chat = need(common, "chat")
+    if chat:
+        if shape != "openai":
+            raise ConfigError(f"{name}: chat turns need a service of the openai shape")
+        if service and "charge" not in service.intents:
+            raise ConfigError(f"{name}: chat turns are paid by charge, which {service.id} does not list")
+        if not int(limits.get("chat_daily_cap", 0)) > 0:
+            raise ConfigError(f"{name}: chat turns need limits.chat_daily_cap, the most they may spend in a day")
+        config["chat"] = dict(chat)
     if "bare_answer" in entry:  # this model may leave the ANSWER: marker out
         config["access"]["bare_answer"] = entry["bare_answer"]
     return config

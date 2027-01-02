@@ -18,7 +18,16 @@ import httpx
 import uvicorn
 from vw_client.bids import BidPolicy, StandingBid
 from vw_client.canonical import keccak256
-from vw_client.provider_server import JobCheck, Limits, ModelFailure, ModelReply, ProviderNode, create_provider_app
+from vw_client.chat import ChatResult, ChatTerms
+from vw_client.provider_server import (
+    JobCheck,
+    Limits,
+    ModelFailure,
+    ModelReply,
+    ProviderNode,
+    TurnOverLimit,
+    create_provider_app,
+)
 from vw_client.settlement import LocalSigner, Signer
 from vw_client.settlement_backend import MemorySettlement
 
@@ -59,6 +68,9 @@ class TableAccess:
         self.calls = 0
         self.purchases: dict[str, tuple[int, bool]] = {}
         self.fail = False
+        self.chats: list[dict[str, Any]] = []  # the chat requests this access was given
+        self.delay = 0.0
+        self.seconds: list[float | None] = []  # how long each chat request said its relayer still waits
 
     def answer(self, prompt: str, task_class: str) -> ModelReply:
         self.calls += 1
@@ -77,6 +89,30 @@ class TableAccess:
             raise ModelFailure("the recorded call has no answer", cost, upstream)
         return ModelReply(text, cost, upstream)
 
+    def chat(
+        self, request: Mapping[str, Any], max_tokens: int, most_cost_nano: int, seconds: float | None = None
+    ) -> ChatResult:
+        """A turn from the same table, keyed by the last user message. A recorded text that starts with
+        "CALL " is a tool call: the name, then the arguments. `delay` makes the model slow."""
+        self.calls += 1
+        self.chats.append(dict(request) | {"max_tokens": max_tokens})
+        self.seconds.append(seconds)
+        last = next((m.get("content") for m in reversed(request["messages"]) if m.get("role") == "user"), None)
+        if self.fail or not isinstance(last, str) or last not in self.answers:
+            raise ModelFailure("no recorded turn")
+        text, cost = self.answers[last]
+        if cost > most_cost_nano:
+            raise TurnOverLimit(f"the turn costs {cost}, the limit allows {most_cost_nano}")
+        if self.delay:
+            time.sleep(self.delay)
+        if not text:
+            raise ModelFailure("the recorded turn is empty", cost)
+        if text.startswith("CALL "):
+            name, _, arguments = text[5:].partition(" ")
+            call = {"id": "call_1", "type": "function", "function": {"name": name, "arguments": arguments or "{}"}}
+            return ChatResult({"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls", 900, 20, cost)
+        return ChatResult({"role": "assistant", "content": text}, "stop", 900, len(text), cost)
+
 
 @dataclass
 class ProviderSpec:
@@ -87,6 +123,9 @@ class ProviderSpec:
     initial_cost_nano: int
     kind: str = "wrapped"
     service: str | None = "recorded"
+    chat: ChatTerms | None = None  # set: the provider serves chat turns
+    model: str = ""
+    operator: str = ""
 
 
 @dataclass
@@ -184,6 +223,7 @@ def running_market(
                 family=spec.family, access=access, bid=StandingBid(FEE_BPS, spec.initial_cost_nano, bid_policy),
                 clock=clock, outcome_source=backend.settled_event,
                 funds_check=JobCheck(backend), limits=Limits(max_open_exposure=10**9, max_open_jobs=10**6),
+                chat=spec.chat, model=spec.model, name=spec.operator,
             )  # fmt: skip
             server, thread, endpoint = serve(create_provider_app(node))
             running[spec.name] = RunningProvider(spec, signer, node, access, endpoint, server, thread)

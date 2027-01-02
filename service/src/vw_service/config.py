@@ -318,6 +318,37 @@ class BillingSettings:
 
 
 @dataclass(frozen=True)
+class ChatSettings:
+    """Chat turns (`chat.py`): `POST /v1/chat/completions`, paid from account credit. Market mode only."""
+
+    enabled: bool = False  # VW_CHAT=1
+    fee_bps: int = 200  # what the service adds to the provider's price of a turn
+    max_turn_micro: int = 50_000  # the most a provider may be paid for one turn; the hold is this and the fee
+    max_body_bytes: int = 2 * 1024 * 1024  # a conversation is longer than any other request
+    per_key_per_minute: int = 60  # turns per account
+    concurrent_per_key: int = 4  # turns one account may have running at once, in one process
+    # Turns per account and hour that may end with a provider paid and nothing to charge for (the model was
+    # paid and gave nothing, or the turn timed out). Past that the account waits: such turns cost the
+    # provider money and the account none, so they must not be free without end.
+    failed_per_key_per_hour: int = 10
+    # How long a turn may take before the caller is told it timed out. A gateway in front of the service cuts
+    # requests off (AWS API Gateway at 30 seconds), so this stays below.
+    turn_seconds: float = 27.0
+    attempts: int = 3  # providers asked for one turn, cheapest first, before giving up
+    info_seconds: float = 3.0  # how long a provider has to say whether it serves chat
+    terms_cache_seconds: float = 60.0  # how long that answer is used
+    keepalive_seconds: float = 10.0  # a streamed turn sends a comment this often while the model works
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.fee_bps <= 10_000 or self.max_turn_micro <= 0 or self.max_body_bytes <= 0:
+            raise ConfigError("VW_CHAT_FEE_BPS must be within 0..10000; VW_CHAT_MAX_TURN_USD and VW_CHAT_MAX_BODY_BYTES above zero")
+        if min(self.per_key_per_minute, self.attempts, self.concurrent_per_key, self.failed_per_key_per_hour) <= 0:
+            raise ConfigError("the chat limits per account and VW_CHAT_ATTEMPTS must be positive")
+        if min(self.turn_seconds, self.info_seconds, self.keepalive_seconds) <= 0 or self.terms_cache_seconds < 0:
+            raise ConfigError("the chat time settings must be above zero")
+
+
+@dataclass(frozen=True)
 class SignupSettings:
     """Self-service signup (`POST /v1/signup`) and the trial credit a verified address gets."""
 
@@ -486,6 +517,7 @@ class Settings:
     mpp: MppSettings = field(default_factory=MppSettings)
     billing: BillingSettings = field(default_factory=BillingSettings)
     signup: SignupSettings = field(default_factory=SignupSettings)
+    chat: ChatSettings = field(default_factory=ChatSettings)
     shadow: ShadowSettings = field(default_factory=ShadowSettings)
 
     def __post_init__(self) -> None:
@@ -625,6 +657,17 @@ class Settings:
                 purge_seconds=_int(env, "VW_BENCHMARK_PURGE_SECONDS", BenchmarkSettings.purge_seconds),
             ),
             billing=_billing_from_env(env),
+            chat=ChatSettings(
+                enabled=_flag(env, "VW_CHAT"),
+                fee_bps=_int(env, "VW_CHAT_FEE_BPS", ChatSettings.fee_bps),
+                max_turn_micro=usd_to_micro(env.get("VW_CHAT_MAX_TURN_USD", "0.05")),
+                max_body_bytes=_int(env, "VW_CHAT_MAX_BODY_BYTES", ChatSettings.max_body_bytes),
+                per_key_per_minute=_int(env, "VW_CHAT_PER_KEY_PER_MINUTE", ChatSettings.per_key_per_minute),
+                concurrent_per_key=_int(env, "VW_CHAT_CONCURRENT_PER_KEY", ChatSettings.concurrent_per_key),
+                failed_per_key_per_hour=_int(env, "VW_CHAT_FAILED_PER_KEY_PER_HOUR", ChatSettings.failed_per_key_per_hour),
+                turn_seconds=_seconds(env, "VW_CHAT_TURN_SECONDS", ChatSettings.turn_seconds),
+                attempts=_int(env, "VW_CHAT_ATTEMPTS", ChatSettings.attempts),
+            ),
             signup=SignupSettings(
                 switched_on=env.get("VW_SIGNUP", "1").strip().lower() not in ("0", "false", "no", "off"),
                 public_url=env.get("VW_PUBLIC_URL", SignupSettings.public_url).strip().rstrip("/"),

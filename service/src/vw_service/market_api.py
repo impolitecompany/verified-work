@@ -314,6 +314,7 @@ def add_market_routes(
     take_trial_runs: Callable[[str], int],
     request_id: Callable[[Request], str],
     benchmark_info: Callable[[], dict[str, Any]] | None = None,
+    chat_info: Callable[[], dict[str, Any]] | None = None,
     gateway: MppGateway | None = None,
     paid_operations: dict[str, PaymentInfo] | None = None,
     paid_probes: dict[str, Callable[[Request], Response]] | None = None,
@@ -592,6 +593,7 @@ def add_market_routes(
                 "ladder": relayer.market.ladder,
             },
             "benchmark": benchmark_info() if benchmark_info else None,
+            "chat": chat_info() if chat_info else None,
             "mpp": mpp_info(),
             "public_pricing": public_pricing(settings),
             "paths": {
